@@ -11,6 +11,9 @@ mode, root = sys.argv[1], Path(sys.argv[2])
 signal.alarm(10)
 (root / "parent.pid").write_text(str(os.getpid()))
 if mode != "empty":
+    # Before the child starts, so that its line is always the last one.
+    print("diagnostic marker", file=sys.stderr, flush=True)
+    print("Authorization: Bearer secret-mcp-token", file=sys.stderr, flush=True)
     child_code = """
 import signal, sys, time
 signal.alarm(10)
@@ -26,8 +29,6 @@ if sys.argv[2] == 'finite':
         start_new_session=mode == "escaped",
     )
     (root / "holder.pid").write_text(str(child.pid))
-    print("diagnostic marker", file=sys.stderr, flush=True)
-    print("Authorization: Bearer secret-mcp-token", file=sys.stderr, flush=True)
 
 
 def reply(message_id, result):

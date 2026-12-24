@@ -34,6 +34,9 @@ Verdicts:
 - Fix: a failure stays open until a run proves it fixed. Deleting, renaming, or
   skipping the test, deleting the file with the compile error, a test binary
   that exits early, or many reruns no longer clear it.
+- Fix: a SARIF error whose level is set only on its rule, a JUnit failure outside
+  a test case, and a JUnit result or total prog does not understand no longer read
+  as `clean`.
 - Fix: a failing report recipe or JUnit file gives a `failing` receipt, a green
   run with "failed" in a test name or skip reason is not `failing`, and a
   receipt says "output cut off" instead of "full output kept" when it was.
