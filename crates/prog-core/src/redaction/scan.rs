@@ -418,12 +418,23 @@ pub(super) fn vendor_token_ranges(input: &str) -> Vec<TextSecretRange> {
         let candidate = secret.as_str();
         if candidate.bytes().any(|byte| byte.is_ascii_uppercase())
             && candidate.bytes().any(|byte| byte.is_ascii_lowercase())
+            && !is_path_of_words(candidate)
         {
             ranges.push(TextSecretRange::new(secret.start(), secret.end()));
         }
         search = secret.end().max(whole.start() + 1);
     }
     ranges
+}
+
+/// `tmpX/target/debug/deps/libinstalled`. A key is random: none of three
+/// million generated ones had three whole lowercase words between slashes.
+fn is_path_of_words(candidate: &str) -> bool {
+    candidate
+        .split('/')
+        .filter(|part| part.len() >= 4 && part.bytes().all(|byte| byte.is_ascii_lowercase()))
+        .count()
+        >= 3
 }
 
 /// At most the last `limit` bytes of `text`.

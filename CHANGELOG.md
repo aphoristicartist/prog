@@ -69,6 +69,8 @@ Secrets:
   credentials, also in base URLs and in the server URL of an imported document.
 - Security: a text argument of a CLI source can no longer be read as an option by
   the command.
+- Fix: a 40-character build path below a folder whose name contains `aws` is no
+  longer taken for an AWS secret key.
 - Fix: only the secret is replaced. One token no longer wipes a whole log, and
   a module named `session` or `token` no longer makes a verdict NOT PROVEN.
 

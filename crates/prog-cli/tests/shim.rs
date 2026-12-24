@@ -1165,9 +1165,28 @@ fn terminal_session(fixture: &Fixture, command: &[&str], steps: Value) -> String
 import fcntl, json, os, pty, select, signal, struct, sys, termios, time
 steps = json.loads(sys.argv[1])
 command = sys.argv[2:]
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvp(command[0], command)
+KEYS = (signal.SIGINT, signal.SIGQUIT)
+report, reported = os.pipe()
+leader, fd = pty.fork()
+if leader == 0:
+    # Like a shell, stay behind the command: macOS throws away what was not
+    # read yet about a second after the first process of a terminal ends.
+    for key in KEYS:
+        signal.signal(key, signal.SIG_IGN)
+    pid = os.fork()
+    if pid == 0:
+        for key in KEYS:
+            signal.signal(key, signal.SIG_DFL)
+        os.execvp(command[0], command)
+    os.write(reported, b"%d\n" % pid)
+    os.write(reported, b"%d\n" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    signal.pause()
+def number():
+    line = b""
+    while not line.endswith(b"\n"):
+        line += os.read(report, 1)
+    return int(line)
+pid, status = number(), None
 data, seen = b"", 0
 deadline = time.monotonic() + 60
 while True:
@@ -1181,11 +1200,14 @@ while True:
         else:
             os.kill(pid, getattr(signal, value))
     if time.monotonic() > deadline:
-        os.killpg(pid, signal.SIGKILL)
         data += b"TIMEOUT"
         break
-    if not select.select([fd], [], [], 0.1)[0]:
-        continue
+    if status is None and select.select([report], [], [], 0)[0]:
+        status = number()
+    if not select.select([fd], [], [], 0.1 if status is None else 0)[0]:
+        if status is None:
+            continue
+        break
     try:
         chunk = os.read(fd, 4096)
     except OSError:
@@ -1193,8 +1215,8 @@ while True:
     if not chunk:
         break
     data += chunk
-status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-sys.stdout.write(data.decode() + "exit=%d\n" % status)
+os.killpg(leader, signal.SIGKILL)
+sys.stdout.write(data.decode() + "exit=%s\n" % status)
 "#;
     let output = Command::new("/usr/bin/env")
         .args(["python3", "-c", driver, &steps.to_string()])
