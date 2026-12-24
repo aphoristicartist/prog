@@ -76,16 +76,21 @@ impl CliOperation {
             .collect()
     }
 
-    /// `${HOME}` and `HEAD@{upstream}` belong to the command, so a brace right
-    /// after `$` or `@` is literal unless the input schema declares the name.
+    /// `${HOME}` and Git's `HEAD@{upstream}` belong to the command, so they
+    /// are literal unless the input schema declares the name. `user@{host}` is
+    /// a placeholder.
     fn parts<'t>(&self, template: &'t str) -> Vec<Part<'t>> {
         let declared = |name: &str| {
             self.input_schema
                 .get("properties")
                 .is_some_and(|properties| properties.get(name).is_some())
         };
+        let belongs_to_command = |before: &str, name: &str| {
+            before.ends_with('$')
+                || before.ends_with('@') && matches!(name, "upstream" | "u" | "push")
+        };
         parts_in_context(template, |before, name| {
-            is_placeholder_name(name) && (!before.ends_with(['$', '@']) || declared(name))
+            is_placeholder_name(name) && (!belongs_to_command(before, name) || declared(name))
         })
     }
 

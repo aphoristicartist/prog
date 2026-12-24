@@ -618,24 +618,20 @@ fn shell_and_git_braces_in_a_command_are_not_arguments() {
         stdout(&output)
     );
 
-    // Declared in a seed, the same form is an argument.
-    let seed = json!({"operations": [{
-        "name": "login", "command": "echo", "args": ["deploy@{host}"],
-        "input_schema": {
-            "type": "object", "properties": {"host": {"type": "string"}}
-        }
-    }]});
-    let discovered = prog(&[
+    // Any other name after `@` is an argument.
+    let added = prog(&[
         "--dir",
         dir_arg,
-        "discover",
+        "source",
+        "add-cli",
         "ssh",
-        "--kind",
-        "cli",
-        "--seed",
-        &seed.to_string(),
+        "--operation",
+        "login",
+        "--",
+        "echo",
+        "deploy@{host}",
     ]);
-    assert!(discovered.status.success(), "{}", stdout(&discovered));
+    assert!(added.status.success(), "{}", stdout(&added));
     let args = r#"{"host":"db1"}"#;
     let output = prog(&[
         "--dir", dir_arg, "call", "ssh", "login", "--args", args, "--yes",

@@ -129,9 +129,9 @@ prog call local inspect --args '{}' --yes
 
 A `{name}` in an argument is a required argument here too, and stays one argv
 element whatever its value contains. Braces that are not a plain name, such as
-those of a JSON literal, are passed through. So are braces right after `$` or
-`@`, as in `${HOME}` and `HEAD@{upstream}`; for an argument in that place, as in
-`user@{host}`, use a seed whose `input_schema` declares the name.
+those of a JSON literal, are passed through. So are shell variables such as
+`${HOME}`, and Git's `@{upstream}`, `@{u}`, and `@{push}`. In `user@{host}`, `host`
+is an argument.
 
 A text value that would start an argument with `-` is refused, because the
 command could read it as an option. Register the command with `--` before the

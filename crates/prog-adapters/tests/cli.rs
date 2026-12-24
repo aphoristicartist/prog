@@ -156,7 +156,7 @@ async fn an_argument_value_cannot_become_an_option() {
 }
 
 #[tokio::test]
-async fn braces_after_a_dollar_or_at_sign_belong_to_the_command() {
+async fn shell_variables_and_git_revisions_belong_to_the_command() {
     let source = echo(&["HEAD@{upstream}", "${HOME}", "x${n}", "{n}"]);
     let result = source.execute("echo", &json!({"n": "1"})).await.unwrap();
     assert_eq!(
@@ -164,15 +164,23 @@ async fn braces_after_a_dollar_or_at_sign_belong_to_the_command() {
         json!(["HEAD@{upstream}", "${HOME}", "x${n}", "1"])
     );
 
-    // A seed that declares the name means it.
-    let mut declared = echo(&["deploy@{host}"]);
-    declared.operations[0].input_schema =
-        json!({"type": "object", "properties": {"host": {"type": "string"}}});
-    let result = declared
+    // Any other name after `@` is a placeholder.
+    let login = echo(&["deploy@{host}"]);
+    let result = login
         .execute("echo", &json!({"host": "db1"}))
         .await
         .unwrap();
     assert_eq!(result.data, json!(["deploy@db1"]));
+
+    // A seed that declares the name means it.
+    let mut declared = echo(&["main@{upstream}"]);
+    declared.operations[0].input_schema =
+        json!({"type": "object", "properties": {"upstream": {"type": "string"}}});
+    let result = declared
+        .execute("echo", &json!({"upstream": "x"}))
+        .await
+        .unwrap();
+    assert_eq!(result.data, json!(["main@x"]));
     assert_eq!(
         declared
             .execute("echo", &json!({}))
