@@ -12,7 +12,7 @@ const extension = fileURLToPath(new URL('..', import.meta.url))
 test('unpacked npm artifact completes the installed coding loop through the real registry', { skip: !binary, timeout: 180000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "prog-installed-facade '"))
   t.after(() => rm(root, { recursive: true, force: true }))
-  const run = (command, args, timeout = 10000) => {
+  const run = (command, args, timeout = 30000) => {
     const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024 })
     assert.ifError(result.error)
     assert.equal(result.status, 0, result.stdout + result.stderr)

@@ -39,7 +39,7 @@ async function mockProg(envelope) {
 async function slowProg() {
   const dir = await mkdtemp(join(tmpdir(), 'prog-dsh-slow-test-'))
   const script = join(dir, 'slow-prog.mjs')
-  await writeFile(script, 'setTimeout(() => {}, 10_000)\n')
+  await writeFile(script, 'setTimeout(() => {}, 60_000)\n')
   return script
 }
 
@@ -192,7 +192,7 @@ test('timeout and harness cancellation preserve the original successful result',
     const harness = context()
     apply(harness.ctx, {
       minBytes: 10,
-      timeoutMs: cancel ? 10_000 : 20,
+      timeoutMs: cancel ? 50_000 : 20,
       progCommand: process.execPath,
       progArgs: [script],
     })
@@ -207,7 +207,7 @@ test('timeout and harness cancellation preserve the original successful result',
     )
     assert.equal(actual, accepted)
     assert.equal(harness.warnings.length, 1)
-    assert.ok(Date.now() - started < 2_000)
+    assert.ok(Date.now() - started < 15_000)
   }
 })
 

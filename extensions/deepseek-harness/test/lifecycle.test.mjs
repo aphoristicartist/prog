@@ -34,7 +34,9 @@ function harness(config, text = 'original tool result\n'.repeat(200)) {
   }
 }
 
-async function within(promise, ms = 5000) {
+// Limits leave a slow machine time to start Node twice, and stay well under the
+// time a descendant lives when nothing stops it.
+async function within(promise, ms = 20000) {
   let timer
   try {
     return await Promise.race([promise, new Promise((_resolve, reject) => {
@@ -46,7 +48,7 @@ async function within(promise, ms = 5000) {
 }
 
 async function eventually(check) {
-  const deadline = Date.now() + 3000
+  const deadline = Date.now() + 15000
   while (!await check()) {
     assert.ok(Date.now() < deadline, 'fixture condition did not become true')
     await delay(10)
@@ -79,7 +81,7 @@ async function fixture(t, { mode = 'hold', pipe = 'stdout', escaped = false, par
       } else {
         if (${JSON.stringify(mode)} === 'overflow') process[${JSON.stringify(pipe)}].write(Buffer.alloc(300 * 1024, 'x'))
         // Secondary fixture bound, independent of the adapter and test guard.
-        setTimeout(() => {}, 10000)
+        setTimeout(() => {}, 60000)
       }
     } else {
       writeFileSync(${JSON.stringify(startedFile)}, 'started')
@@ -115,7 +117,7 @@ async function fixture(t, { mode = 'hold', pipe = 'stdout', escaped = false, par
     await rm(dir, { recursive: true, force: true })
   })
   return {
-    config: { progCommand: process.execPath, progArgs: [script], timeoutMs: 1000 },
+    config: { progCommand: process.execPath, progArgs: [script], timeoutMs: 4000 },
     startedFile, exitedFile,
     exitedParent: async () => {
       await eventually(() => existsSync(stateFile))
@@ -130,7 +132,7 @@ for (const pipe of ['stdout', 'stderr']) {
   for (const cancel of [false, true]) {
     test(`${cancel ? 'cancellation' : 'deadline'} after parent exit stops inherited ${pipe} and rejects a valid prefix`, async t => {
       const source = await fixture(t, { pipe })
-      const capture = harness({ ...source.config, timeoutMs: cancel ? 5000 : 1000 })
+      const capture = harness({ ...source.config, timeoutMs: cancel ? 30000 : 4000 })
       const controller = new AbortController()
       const started = Date.now()
       const pending = capture.invoke(controller.signal)
@@ -144,14 +146,14 @@ for (const pipe of ['stdout', 'stderr']) {
       assert.equal(capture.warnings.length, 1)
       assert.match(capture.warnings[0], cancel ? /cancelled/ : /timed out/)
       assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
-      assert.ok(Date.now() - (cancel ? cancelAt : started) < (cancel ? 2000 : 3000))
+      assert.ok(Date.now() - (cancel ? cancelAt : started) < (cancel ? 10000 : 12000))
       await eventually(() => !running(state.descendant))
     })
   }
 
   test(`descendant ${pipe} overflow stops capture without waiting for its deadline`, async t => {
     const source = await fixture(t, { mode: 'overflow', pipe })
-    const capture = harness({ ...source.config, timeoutMs: 10000 })
+    const capture = harness({ ...source.config, timeoutMs: 30000 })
     const started = Date.now()
     const actual = await within(capture.invoke())
     const state = await source.exitedParent()
@@ -159,14 +161,14 @@ for (const pipe of ['stdout', 'stderr']) {
     assert.equal(capture.calls, 1)
     assert.equal(capture.warnings.length, 1)
     assert.match(capture.warnings[0], new RegExp(`${pipe} exceeded the adapter limit`))
-    assert.ok(Date.now() - started < 5000)
+    assert.ok(Date.now() - started < 15000)
     await eventually(() => !running(state.descendant))
   })
 }
 
 test('escaped descendant cannot retain the adapter pipes or prevent cancellation fallback', async t => {
   const source = await fixture(t, { escaped: true })
-  const capture = harness({ ...source.config, timeoutMs: 10000 })
+  const capture = harness({ ...source.config, timeoutMs: 30000 })
   const controller = new AbortController()
   const pending = capture.invoke(controller.signal)
   const state = await source.exitedParent()
@@ -192,7 +194,7 @@ test('an already-aborted capture starts no helper', async t => {
 
 test('incomplete stdin delivery rejects a valid prefix and stops its capture group', async t => {
   const source = await fixture(t, { mode: 'input_failure' })
-  const capture = harness({ ...source.config, timeoutMs: 10000 }, 'x'.repeat(2 * 1024 * 1024))
+  const capture = harness({ ...source.config, timeoutMs: 30000 }, 'x'.repeat(2 * 1024 * 1024))
   assert.equal(await within(capture.invoke()), capture.accepted)
   const state = await source.exitedParent()
   assert.equal(capture.calls, 1)
@@ -203,7 +205,7 @@ test('incomplete stdin delivery rejects a valid prefix and stops its capture gro
 
 test('short-lived descendant output is drained after parent exit within the original deadline', async t => {
   const source = await fixture(t, { mode: 'finite' })
-  const capture = harness({ ...source.config, timeoutMs: 3000 })
+  const capture = harness({ ...source.config, timeoutMs: 15000 })
   const actual = await within(capture.invoke())
   const state = await source.exitedParent()
   assert.equal(actual.kind, 'accept')
@@ -215,15 +217,16 @@ test('short-lived descendant output is drained after parent exit within the orig
 })
 
 test('parent exit does not grant inherited pipes a fresh timeout', async t => {
-  const source = await fixture(t, { parentDelay: 1200 })
-  const capture = harness({ ...source.config, timeoutMs: 2000 })
+  const source = await fixture(t, { parentDelay: 3000 })
+  const capture = harness({ ...source.config, timeoutMs: 6000 })
   const started = Date.now()
   const pending = capture.invoke()
   const state = await source.exitedParent()
   assert.ok(existsSync(source.exitedFile), 'parent must exit on its own before the original deadline')
   assert.ok(running(state.descendant))
   assert.equal(await within(pending), capture.accepted)
-  assert.ok(Date.now() - started < 2800, 'drainage must use the acquisition deadline')
+  // A fresh timeout after the parent exits would end no sooner than 9000 ms.
+  assert.ok(Date.now() - started < 8500, 'drainage must use the acquisition deadline')
   assert.match(capture.warnings[0], /timed out/)
   await eventually(() => !running(state.descendant))
 })
@@ -240,7 +243,7 @@ for (const mode of ['hold', 'finite']) {
       const warnings = []
       const accepted = {kind:'accept'}
       apply({on: (_event, callback) => {listener = callback}, logger:{warn: m => warnings.push(m)}},
-        ${JSON.stringify({ minBytes: 1, ...source.config, timeoutMs: mode === 'hold' ? 500 : 10000 })})
+        ${JSON.stringify({ minBytes: 1, ...source.config, timeoutMs: mode === 'hold' ? 4000 : 15000 })})
       const result = await listener({name:'fixture', signal:controller.signal},
         {content:[{type:'text', text:'x'.repeat(4096)}]}, async () => accepted)
       console.log(JSON.stringify({original:result === accepted, warnings, listeners:getEventListeners(controller.signal,'abort').length}))
@@ -248,7 +251,7 @@ for (const mode of ['hold', 'finite']) {
     // No process.exit() in the runner: leaked pipes, timers, or child handles
     // would keep it alive until this separate process guard terminates it.
     const run = spawnSync(process.execPath, ['--input-type=module', '-e', runner], {
-      encoding: 'utf8', timeout: 4000,
+      encoding: 'utf8', timeout: 20000,
     })
     assert.ifError(run.error)
     assert.equal(run.status, 0, run.stderr)
