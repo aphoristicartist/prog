@@ -592,15 +592,22 @@ fn secret_split_across_fragments_is_redacted_for_every_rule() {
 #[test]
 fn long_single_line_captures_scan_in_linear_time() {
     let record = r#"{\"token\":\"abc\",\"n\":1} token=abc session: x9 -u a:b "session": "y","#;
-    let text = record.repeat(2_000_000 / record.len());
-    let started = std::time::Instant::now();
-    let (_, count) = redact_sensitive_text(&text);
-    assert!(count > 1000);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
-        "{:?}",
-        started.elapsed()
-    );
+    let time = |bytes: usize| {
+        let text = record.repeat(bytes / record.len());
+        (0..2)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let (_, count) = redact_sensitive_text(&text);
+                assert!(count > 1000);
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    // Four times the text takes 4 times as long, or 16 times when a rule reads
+    // the line again for every name. How fast the machine is does not matter.
+    let (small, large) = (time(250_000), time(1_000_000));
+    assert!(large < small * 9, "not linear: {small:?} -> {large:?}");
 }
 
 proptest! {
