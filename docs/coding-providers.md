@@ -127,7 +127,7 @@ counts no failure and exits 0. A test that regularly prints lines like
 `✔ done (3ms)`, or a title with a line break, needs `--test-reporter=tap`. A
 file Node could not load is listed like a test, by its path. prog counts it as
 an error and names no test for it, so no later run can prove that failure
-fixed; like a compile error, it stays open for eight runs, and for as long as
+fixed; like a compile error, it stays open for nine runs, and for as long as
 the file is missing.
 
 A package script (`npm test`, `pnpm test`, `bun run unit`) counts as

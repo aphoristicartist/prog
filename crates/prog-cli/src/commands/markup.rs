@@ -6,13 +6,16 @@
 //! and processing instructions, so text that merely looks like markup is
 //! never mistaken for it.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use serde_json::{Map, Value, json};
 
 /// Failure text kept per case in the parsed view. The full text always stays
 /// in the artifact's own lines.
 const MAX_CASE_TEXT_CHARS: usize = 2_000;
+/// Project name kept per case. Cases whose names agree up to here count as
+/// tests with one name.
+const MAX_PROJECT_CHARS: usize = 200;
 
 /// Byte offset to 1-based line number in O(log n).
 pub(crate) struct LineIndex(Vec<usize>);
@@ -341,6 +344,34 @@ impl Outcome {
     }
 }
 
+/// What tools write in `status`, `result`, or `success` for a test that did
+/// not run or was expected to fail, in lower case without separators.
+const NOT_RUN: &[&str] = &[
+    "skipped",
+    "skip",
+    "disabled",
+    "notrun",
+    "suppressed",
+    "ignored",
+    "pending",
+    "todo",
+    "xfail",
+    "xfailed",
+];
+/// The same for a test that passed. Any other word may mean a failure.
+const PASSED: &[&str] = &[
+    "",
+    "run",
+    "completed",
+    "passed",
+    "pass",
+    "success",
+    "successful",
+    "succeeded",
+    "ok",
+    "true",
+];
+
 struct Case<'a> {
     attributes: &'a str,
     start: usize,
@@ -348,6 +379,8 @@ struct Case<'a> {
     error: Outcome,
     skipped: bool,
     flaky: bool,
+    /// A failure or a test is nested below one of its children.
+    nested: bool,
     /// Open elements below the case; only its direct children decide.
     path: Vec<&'a str>,
     /// How many of them have each name.
@@ -363,6 +396,7 @@ impl<'a> Case<'a> {
             error: Outcome::default(),
             skipped: false,
             flaky: false,
+            nested: false,
             path: Vec::new(),
             open: BTreeMap::new(),
         }
@@ -396,8 +430,16 @@ impl<'a> Case<'a> {
             "skipped" => self.skipped = true,
             // Surefire: failed at least once, then passed on a retry.
             "flakyFailure" | "flakyError" => self.flaky = true,
+            "testcase" => self.nested = true,
             _ => {}
         }
+    }
+
+    fn descendant(&mut self, name: &str) {
+        self.nested |= matches!(
+            local(name),
+            "failure" | "rerunFailure" | "error" | "rerunError" | "testcase"
+        );
     }
 
     fn text(&mut self, text: &str) {
@@ -410,10 +452,10 @@ impl<'a> Case<'a> {
 
     fn status(&self, complete: bool) -> &'static str {
         // GoogleTest states both: `status="run" result="skipped"`.
-        let declared = ["status", "result"].map(|name| {
-            attribute(self.attributes, name)
-                .unwrap_or_default()
-                .to_ascii_lowercase()
+        let declared = ["status", "result", "success"].map(|name| {
+            let mut value = attribute(self.attributes, name).unwrap_or_default();
+            value.retain(|ch| ch.is_ascii_alphanumeric());
+            value.to_ascii_lowercase()
         });
         let declares = |values: &[&str]| {
             declared
@@ -424,14 +466,17 @@ impl<'a> Case<'a> {
             "error"
         } else if self.failure.present || declares(&["fail", "failed", "failure"]) {
             "failed"
-        } else if !complete {
+        } else if !complete || self.nested {
             "incomplete"
-        } else if self.skipped
-            || declares(&["skipped", "disabled", "notrun", "suppressed", "ignored"])
-        {
+        } else if self.skipped || declares(NOT_RUN) {
             "skipped"
-        } else {
+        } else if declared
+            .iter()
+            .all(|declared| PASSED.contains(&declared.as_str()))
+        {
             "passed"
+        } else {
+            "incomplete"
         }
     }
 
@@ -462,6 +507,88 @@ impl<'a> Case<'a> {
     }
 }
 
+/// An open suite, or the document around the outermost ones.
+#[derive(Default)]
+struct Suite {
+    /// The tests it states, and its failures plus errors.
+    declared: (Option<u64>, Option<u64>),
+    /// Every case below it, and how many of them failed.
+    cases: (u64, u64),
+    /// Its direct children, cases and suites, and how many of them failed.
+    children: (u64, u64),
+    /// A direct child states no total, so nothing says it is complete.
+    unstated: bool,
+}
+
+impl Suite {
+    fn new(attributes: &str) -> Self {
+        let number = |name| attribute(attributes, name)?.trim().parse::<u64>().ok();
+        let (tests, failures, errors) = (number("tests"), number("failures"), number("errors"));
+        let failing = tests.or(failures).or(errors).is_some();
+        Self {
+            declared: (
+                tests,
+                failing.then(|| failures.unwrap_or(0).saturating_add(errors.unwrap_or(0))),
+            ),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, failed: bool) {
+        for (count, failures) in [&mut self.cases, &mut self.children] {
+            *count += 1;
+            *failures += u64::from(failed);
+        }
+    }
+
+    /// Count a finished suite and what is below it.
+    fn add_suite(&mut self, inner: &Self) {
+        self.cases.0 += inner.cases.0;
+        self.cases.1 += inner.cases.1;
+        self.children.0 += 1;
+        self.children.1 += u64::from(inner.cases.1 > 0 || inner.declared.1 > Some(0));
+        self.unstated |= inner.declared.0.is_none();
+    }
+
+    /// Why its totals do not fit what it holds. Most tools count every case
+    /// below a suite. Node counts its direct children.
+    fn mismatches(&self) -> Vec<String> {
+        let (tests, failing) = self.declared;
+        let same_tests = |listed: &(u64, u64)| tests.is_none_or(|tests| tests == listed.0);
+        let same = |listed: &(u64, u64)| {
+            same_tests(listed) && failing.is_none_or(|failing| failing == listed.1)
+        };
+        let direct = (!self.unstated).then_some(self.children);
+        let readings = std::iter::once(self.cases).chain(direct);
+        if readings.clone().any(|listed| same(&listed)) {
+            return Vec::new();
+        }
+        let fitting = { readings }.find(same_tests);
+        let listed = fitting.unwrap_or(self.cases);
+        let mut mismatches = Vec::new();
+        if let Some(tests) = tests.filter(|tests| *tests != listed.0) {
+            mismatches.push(format!(
+                "the JUnit report declares {tests} tests but lists {}",
+                listed.0
+            ));
+        }
+        if let Some(failing) = failing.filter(|failing| *failing != listed.1) {
+            mismatches.push(format!(
+                "the JUnit report declares {failing} failing tests but lists {}",
+                listed.1
+            ));
+        }
+        mismatches
+    }
+}
+
+/// Node writes its own totals as comments at the end. A parent test that
+/// fails by itself is counted there and nowhere else.
+fn node_failures(text: &str) -> Option<u64> {
+    let (_, rest) = text.rsplit_once("<!-- fail ")?;
+    rest.split_once(" -->")?.0.parse().ok()
+}
+
 /// Whether the first element is a JUnit suite, with or without a namespace.
 pub(crate) fn has_junit_root(text: &str) -> bool {
     let root = Scanner::new(text).find_map(|span| match span.token {
@@ -471,17 +598,32 @@ pub(crate) fn has_junit_root(text: &str) -> bool {
     matches!(root, Some("testsuites" | "testsuite"))
 }
 
-/// Parse the test cases of a JUnit report. A case the document ends inside is
-/// `incomplete`, never `passed`.
+/// Parse the test cases of a JUnit report. A case the document ends inside, or
+/// whose result is not understood, is `incomplete`, never `passed`.
 pub(crate) fn parse_junit(text: &str) -> JunitReport {
     let lines = LineIndex::new(text);
     let mut cases = Vec::new();
     let mut open: Option<Case<'_>> = None;
-    let mut suites = 0usize;
+    let mut document = Suite::default();
+    let mut suites = Vec::<Suite>::new();
+    let mut mismatches = Vec::new();
     let mut failure_outside = false;
     let mut cut_off = false;
-    let mut declared: Option<(u64, u64)> = None;
-    let mut root_declares = false;
+    let mut finish = |case: Case<'_>, end: usize, complete: bool, suite: &mut Suite| {
+        let case = case.finish(end, complete, &lines);
+        suite.add(matches!(case["status"].as_str(), Some("failed" | "error")));
+        cases.push(case);
+    };
+    let mut close = |suites: &mut Vec<Suite>, document: &mut Suite| {
+        if let Some(suite) = suites.pop() {
+            suites.last_mut().unwrap_or(document).add_suite(&suite);
+            // The outermost suite closes last and says it best.
+            let found = suite.mismatches();
+            if !found.is_empty() {
+                mismatches = found;
+            }
+        }
+    };
     let mut scanner = Scanner::new(text);
     for Span { token, start, end } in scanner.by_ref() {
         match token {
@@ -493,6 +635,8 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
                 if let Some(case) = open.as_mut() {
                     if case.path.is_empty() {
                         case.child(name, attributes);
+                    } else {
+                        case.descendant(name);
                     }
                     if !self_closing {
                         case.open(name);
@@ -503,24 +647,16 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
                     "testcase" => {
                         let case = Case::new(attributes, start);
                         if self_closing {
-                            cases.push(case.finish(end, true, &lines));
+                            let suite = suites.last_mut().unwrap_or(&mut document);
+                            finish(case, end, true, suite);
                         } else {
                             open = Some(case);
                         }
                     }
-                    root @ ("testsuites" | "testsuite") => {
-                        // Totals come from the outermost element that states
-                        // them; a parent suite already includes its children.
-                        if let Some(totals) = declared_totals(attributes)
-                            && !root_declares
-                            && (suites == 0 || (root == "testsuite" && suites == 1))
-                        {
-                            let (tests, failing) = declared.unwrap_or_default();
-                            declared = Some((tests + totals.0, failing + totals.1));
-                            root_declares = suites == 0 && root == "testsuites";
-                        }
-                        if !self_closing {
-                            suites += 1;
+                    "testsuites" | "testsuite" => {
+                        suites.push(Suite::new(attributes));
+                        if self_closing {
+                            close(&mut suites, &mut document);
                         }
                     }
                     "error" | "failure" => failure_outside = true,
@@ -533,10 +669,10 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
                         && local(name) == "testcase"
                         && let Some(case) = open.take()
                     {
-                        cases.push(case.finish(end, true, &lines));
+                        finish(case, end, true, suites.last_mut().unwrap_or(&mut document));
                     }
                 } else if matches!(local(name), "testsuites" | "testsuite") {
-                    suites = suites.saturating_sub(1);
+                    close(&mut suites, &mut document);
                 }
             }
             Token::Text(raw) => {
@@ -554,13 +690,18 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
     }
     if let Some(case) = open.take() {
         cut_off = true;
-        cases.push(case.finish(text.len(), false, &lines));
+        let suite = suites.last_mut().unwrap_or(&mut document);
+        finish(case, text.len(), false, suite);
+    }
+    cut_off |= !suites.is_empty();
+    while !suites.is_empty() {
+        close(&mut suites, &mut document);
     }
 
     let count = |status: &str| cases.iter().filter(|case| case["status"] == status).count() as u64;
     let (failed, errors) = (count("failed"), count("error"));
     let mut warnings = Vec::new();
-    if cut_off || suites > 0 {
+    if cut_off {
         warnings.push(
             "the JUnit report ends before its last element is closed; later results are missing"
                 .to_string(),
@@ -573,19 +714,18 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
         warnings
             .push("the JUnit report defines XML entities, which prog does not expand".to_string());
     }
-    if let Some((tests, failing)) = declared {
-        let parsed = cases.len() as u64;
-        if tests != parsed {
-            warnings.push(format!(
-                "the JUnit report declares {tests} tests but lists {parsed}"
-            ));
-        }
-        if failing != failed + errors {
-            warnings.push(format!(
-                "the JUnit report declares {failing} failing tests but lists {}",
-                failed + errors
-            ));
-        }
+    if !cut_off && count("incomplete") > 0 {
+        warnings
+            .push("a test in the JUnit report has a result prog does not understand".to_string());
+    }
+    warnings.extend(mismatches);
+    if let Some(failures) = node_failures(text)
+        && failures > 0
+        && failed + errors == 0
+    {
+        warnings.push(format!(
+            "the JUnit report counts {failures} failed tests that it does not list"
+        ));
     }
     let counts = json!({
         "passed": count("passed"),
@@ -604,7 +744,7 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
 /// Playwright writes the project of a test only as the `hostname` of its
 /// suite. Other tools write the machine's name there.
 pub(crate) fn name_playwright_projects(payload: &mut Value, text: &str) {
-    let mut suites = Vec::new();
+    let mut suites = Vec::<Option<Rc<str>>>::new();
     let mut projects = Vec::new();
     for Span { token, .. } in Scanner::new(text) {
         match token {
@@ -614,9 +754,14 @@ pub(crate) fn name_playwright_projects(payload: &mut Value, text: &str) {
                 self_closing,
             } => match local(name) {
                 "testsuites" | "testsuite" if !self_closing => {
-                    suites.push(attribute(attributes, "hostname").filter(|name| !name.is_empty()));
+                    let own = attribute(attributes, "hostname").filter(|name| !name.is_empty());
+                    let own = own.map(|name| {
+                        let name = name.chars().take(MAX_PROJECT_CHARS);
+                        Rc::from(name.collect::<String>())
+                    });
+                    suites.push(own.or_else(|| suites.last().cloned().flatten()));
                 }
-                "testcase" => projects.push(suites.iter().rev().flatten().next().cloned()),
+                "testcase" => projects.push(suites.last().cloned().flatten()),
                 _ => {}
             },
             Token::Close { name } if matches!(local(name), "testsuites" | "testsuite") => {
@@ -629,19 +774,9 @@ pub(crate) fn name_playwright_projects(payload: &mut Value, text: &str) {
     let cases = cases.filter(|cases| cases.len() == projects.len());
     for (case, project) in cases.into_iter().flatten().zip(projects) {
         if let Some(project) = project {
-            case["project"] = json!(project);
+            case["project"] = json!(&*project);
         }
     }
-}
-
-/// A suite's own totals: (tests, failures + errors).
-fn declared_totals(attributes: &str) -> Option<(u64, u64)> {
-    let number = |name| attribute(attributes, name)?.trim().parse::<u64>().ok();
-    let tests = number("tests")?;
-    Some((
-        tests,
-        number("failures").unwrap_or(0) + number("errors").unwrap_or(0),
-    ))
 }
 
 /// Text content of every `tag` element, nested markup removed.
@@ -904,6 +1039,24 @@ mod tests {
         // The unclosed elements hide the end of the case.
         let report = parse_junit(&text);
         assert_eq!(report.cases.len(), 1);
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn deeply_nested_suites_are_read_in_one_pass() {
+        let started = std::time::Instant::now();
+        let deep = 200_000;
+        let text = format!(
+            "<testsuite hostname=\"chromium\">{}{}{}</testsuite>",
+            "<testsuite>".repeat(deep),
+            "<testcase name=\"a\"/>".repeat(deep),
+            "</testsuite>".repeat(deep),
+        );
+        let report = parse_junit(&text);
+        assert_eq!(report.warnings, Vec::<String>::new());
+        let mut payload = json!({ "testcases": report.cases });
+        name_playwright_projects(&mut payload, &text);
+        assert_eq!(payload["testcases"][deep - 1]["project"], "chromium");
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 

@@ -338,20 +338,21 @@ pub(crate) fn failing_report_item(payload: &Value) -> Option<String> {
     }
     let runs = payload.get("runs")?.as_array()?;
     runs.iter().enumerate().find_map(|(run, value)| {
+        let rules = SarifRules::new(value);
         value["results"]
             .as_array()?
             .iter()
-            .position(is_error)
+            .position(|result| rules.level(result) == "error" && !is_suppressed(result))
             .map(|result| format!("/runs/{run}/results/{result}"))
     })
 }
 
 /// Unsuppressed SARIF results at level `error`: how many, and the first as
-/// `a.py:1:8: error[F401]: message`. A missing level means `warning`.
+/// `a.py:1:8: error[F401]: message`.
 pub(crate) fn sarif_errors(payload: &Value) -> (usize, Option<String>) {
     let mut count = 0;
     let mut first = None;
-    for result in sarif_results(payload).filter(|result| is_error(result)) {
+    for (result, _) in sarif_results(payload).filter(|(_, level)| *level == "error") {
         count += 1;
         first.get_or_insert_with(|| sarif_line(result));
     }
@@ -377,7 +378,8 @@ fn incomplete_sarif(payload: &Value) -> bool {
 pub(crate) fn sarif_error_files(payload: &Value) -> FailedSources {
     let mut files = FailedSources::default();
     let errors_only = sarif_errors(payload).0 > 0;
-    for result in sarif_results(payload).filter(|result| !errors_only || is_error(result)) {
+    for (result, _) in sarif_results(payload).filter(|(_, level)| !errors_only || *level == "error")
+    {
         match result
             .pointer("/locations/0/physicalLocation/artifactLocation/uri")
             .and_then(Value::as_str)
@@ -391,25 +393,115 @@ pub(crate) fn sarif_error_files(payload: &Value) -> FailedSources {
     files
 }
 
-fn is_error(result: &Value) -> bool {
-    result["level"] == "error" && !is_suppressed(result)
-}
-
+/// A suppression that is under review or rejected does not count.
 fn is_suppressed(result: &Value) -> bool {
     result["suppressions"]
         .as_array()
-        .is_some_and(|suppressions| !suppressions.is_empty())
+        .is_some_and(|suppressions| {
+            !suppressions.is_empty()
+                && suppressions.iter().all(|one| {
+                    one["status"]
+                        .as_str()
+                        .is_none_or(|status| status == "accepted")
+                })
+        })
 }
 
-/// Results of any level that the source does not suppress.
-fn sarif_results(payload: &Value) -> impl Iterator<Item = &Value> {
-    payload["runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|run| run["results"].as_array())
-        .flatten()
-        .filter(|result| !is_suppressed(result))
+/// Results of any level that the source does not suppress, with their level.
+fn sarif_results(payload: &Value) -> impl Iterator<Item = (&Value, &str)> {
+    let runs = payload["runs"].as_array().into_iter().flatten();
+    runs.flat_map(|run| {
+        let rules = SarifRules::new(run);
+        let results = run["results"].as_array().into_iter().flatten();
+        results.map(move |result| (result, rules.level(result)))
+    })
+    .filter(|(result, _)| !is_suppressed(result))
+}
+
+/// The rules of a SARIF run. A result may leave its level to its rule.
+pub(crate) struct SarifRules<'a> {
+    driver: Option<&'a Value>,
+    extensions: &'a [Value],
+    /// Default levels by rule id. `error` wins between rules of one id.
+    levels: BTreeMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> SarifRules<'a> {
+    pub(crate) fn new(run: &'a Value) -> Self {
+        let driver = run.pointer("/tool/driver");
+        let extensions = run
+            .pointer("/tool/extensions")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let mut levels = BTreeMap::new();
+        for rule in driver
+            .into_iter()
+            .chain(extensions)
+            .filter_map(|component| component.get("rules")?.as_array())
+            .flatten()
+        {
+            if let Some(id) = rule.get("id").and_then(Value::as_str)
+                && levels.get(id) != Some(&Some("error"))
+            {
+                levels.insert(id, default_level(rule));
+            }
+        }
+        Self {
+            driver,
+            extensions,
+            levels,
+        }
+    }
+
+    /// The level of `result`: its own, its rule's default, or `warning`. A
+    /// result that is not a failure (`kind: pass`) has the level `none`.
+    pub(crate) fn level(&self, result: &'a Value) -> &'a str {
+        let text = |pointer: &str| result.pointer(pointer).and_then(Value::as_str);
+        if let Some(level) = text("/level") {
+            return level;
+        }
+        if text("/kind").is_some_and(|kind| kind != "fail") {
+            return "none";
+        }
+        let level = match self.indexed(result) {
+            Some(rule) => default_level(rule),
+            None => text("/ruleId").or_else(|| text("/rule/id")).and_then(|id| {
+                // `CA1000/1` is a part of rule `CA1000`.
+                let parent = || self.levels.get(id.rsplit_once('/')?.0);
+                self.levels.get(id).or_else(parent).copied().flatten()
+            }),
+        };
+        level.unwrap_or("warning")
+    }
+
+    /// The rule a result names by its position.
+    fn indexed(&self, result: &Value) -> Option<&'a Value> {
+        let index = |value: &Value| value.as_u64().and_then(|index| usize::try_from(index).ok());
+        let rule = result
+            .get("ruleIndex")
+            .and_then(index)
+            .or_else(|| index(result.pointer("/rule/index")?))?;
+        let component = match result.pointer("/rule/toolComponent") {
+            None => self.driver?,
+            Some(named) => match named.get("index").and_then(index) {
+                Some(position) => self.extensions.get(position)?,
+                None => self
+                    .driver
+                    .into_iter()
+                    .chain(self.extensions)
+                    .find(|component| {
+                        ["guid", "name"]
+                            .iter()
+                            .any(|key| named[key].is_string() && named[key] == component[key])
+                    })?,
+            },
+        };
+        component.get("rules")?.get(rule)
+    }
+}
+
+fn default_level(rule: &Value) -> Option<&str> {
+    rule.pointer("/defaultConfiguration/level")?.as_str()
 }
 
 fn sarif_line(result: &Value) -> String {

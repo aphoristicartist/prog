@@ -17,7 +17,7 @@ use crate::{
         states_zero_after, window_before,
     },
     pointer,
-    report::incomplete_report,
+    report::{SarifRules, incomplete_report},
 };
 
 const DEFAULT_LIMIT: usize = 10;
@@ -1800,7 +1800,7 @@ impl<'a, 'o> Scanner<'a, 'o> {
         };
         for (index, run) in runs.iter().enumerate() {
             let run_path = pointer::push(path, &index.to_string());
-            let defaults = sarif_rule_levels(run);
+            let rules = SarifRules::new(run);
             let results = run.get("results").and_then(Value::as_array);
             let results_path = pointer::push(&run_path, "results");
             for (index, result) in results.into_iter().flatten().enumerate() {
@@ -1809,7 +1809,7 @@ impl<'a, 'o> Scanner<'a, 'o> {
                     return;
                 }
                 if covers(scope, &result_path)
-                    && let Some(signal) = sarif_result_signal(result, &defaults)
+                    && let Some(signal) = sarif_result_signal(result, &rules)
                 {
                     self.push(&result_path, Evidence::Value(result), signal);
                 }
@@ -1898,41 +1898,12 @@ fn sarif_result_is_suppressed(result: &Value) -> bool {
         })
 }
 
-/// Default levels of the rules a SARIF run declares, by rule id.
-fn sarif_rule_levels(run: &Value) -> BTreeMap<&str, &str> {
-    let driver = run.pointer("/tool/driver");
-    let extensions = run
-        .pointer("/tool/extensions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    driver
-        .into_iter()
-        .chain(extensions)
-        .filter_map(|component| component.get("rules").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|rule| {
-            Some((
-                rule.get("id")?.as_str()?,
-                rule.pointer("/defaultConfiguration/level")?.as_str()?,
-            ))
-        })
-        .collect()
-}
-
-/// Severity of one SARIF result. An omitted `level` takes the rule's default,
-/// then `warning`; a result that is not a failure (`kind: pass`) has none.
-fn sarif_result_signal(result: &Value, defaults: &BTreeMap<&str, &str>) -> Option<Signal> {
-    let text = |pointer: &str| result.pointer(pointer).and_then(Value::as_str);
+/// Severity of one SARIF result. A result that is not a failure has none.
+fn sarif_result_signal<'a>(result: &'a Value, rules: &SarifRules<'a>) -> Option<Signal> {
     if !sarif_result_applies(result) {
         return None;
     }
-    let level = text("/level").unwrap_or_else(|| {
-        text("/ruleId")
-            .or_else(|| text("/rule/id"))
-            .and_then(|rule| defaults.get(rule).copied())
-            .unwrap_or("warning")
-    });
+    let level = rules.level(result);
     let suppressed = sarif_result_is_suppressed(result);
     let (kind, confidence, reason, title, severity) = match level {
         "error" | "warning" if suppressed => (

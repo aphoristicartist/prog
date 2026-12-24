@@ -136,8 +136,9 @@ and results with `baselineState: "absent"` are not findings.
 A parsed JUnit report is judged by the `status` of its cases. What a passing test
 printed, and why a test was skipped, is not a failure. Text outside every case,
 such as a suite-level `<system-err>`, is still examined. A case the report ends
-inside is `incomplete`: the `junit` lens reports it as a warning, and such a
-report never proves that a finding is gone.
+inside, or whose result prog does not know (`status="crashed"`), is
+`incomplete`: the `junit` lens reports it as a warning, and such a report never
+proves that a finding is gone.
 
 **Precedence note.** `rust_compile_error` (`error[`) is checked *before*
 `compile_error`, so `error[E0308]: mismatched types` classifies as

@@ -542,7 +542,86 @@ fn a_junit_file_with_unusual_markup_is_never_clean_by_mistake() {
         (format!("{entities}{failed}"), "failing", "1 failed"),
         (format!("{long}{failed}"), "failing", "1 failed"),
         (format!("<!DOCTYPE testsuite>{ok}"), "clean", "1 passed"),
-    ] {
+        // Totals without `tests`, at any level.
+        (
+            ok.replacen(" name", " failures=\"3\" name", 1),
+            "not_proven",
+            "declares 3 failing tests but lists 0",
+        ),
+        (
+            format!(
+                "<testsuites tests=\"1\">{}</testsuites>",
+                ok.replacen(" name", " errors=\"1\" name", 1)
+            ),
+            "not_proven",
+            "declares 1 failing tests but lists 0",
+        ),
+        (
+            format!("<testsuites tests=\"1\">{ok}<testsuite name=\"b\" tests=\"2\"/></testsuites>"),
+            "not_proven",
+            "declares 2 tests but lists 0",
+        ),
+        // A failure or a test below a child of the case.
+        (
+            with(r#"<testcase name="t"><x><failure message="boom"/></x></testcase>"#),
+            "not_proven",
+            "a result prog does not understand",
+        ),
+        (
+            with(r#"<testcase name="t"><testcase name="v" status="failed"/></testcase>"#),
+            "not_proven",
+            "a result prog does not understand",
+        ),
+        (
+            with(r#"<testcase name="t"><x><failure/></x><failure/></testcase>"#),
+            "failing",
+            "1 failed",
+        ),
+        (
+            with(r#"<testcase name="t" status="crashed"/><testcase name="v" status="failed"/>"#),
+            "failing",
+            "1 failed",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        [
+            r#"status="crashed""#,
+            r#"status="timedout""#,
+            r#"status="Timed Out""#,
+            r#"status="aborted""#,
+            r#"status="errored""#,
+            r#"status="run" result="broken""#,
+            r#"success="false""#,
+        ]
+        .map(|status| {
+            (
+                with(&format!(r#"<testcase name="t" {status}/>"#)),
+                "not_proven",
+                "a result prog does not understand",
+            )
+        }),
+    )
+    .chain(
+        [
+            r#"status="run""#,
+            r#"status="run" result="completed""#,
+            r#"status="PASSED""#,
+            r#"result="Success""#,
+            r#"status="ok""#,
+            r#"success="True""#,
+            r#"status="notrun""#,
+            r#"status="not_run""#,
+            r#"status="pending""#,
+        ]
+        .map(|status| {
+            (
+                with(&format!(r#"<testcase name="t" {status}/>"#)),
+                "clean",
+                "0 failed",
+            )
+        }),
+    ) {
         let observed = Runner::new("pytest");
         let file = observed.project().join("report.xml");
         fs::write(&file, &report).unwrap();
@@ -550,6 +629,173 @@ fn a_junit_file_with_unusual_markup_is_never_clean_by_mistake() {
         let receipt = observed.receipt();
         assert_eq!(receipt.verdict, verdict, "{report}: {}", receipt.text);
         receipt.is(verdict, text);
+    }
+}
+
+/// Node counts the direct children of a suite, other tools every case below
+/// it. A parent test that fails by itself is only in Node's closing comments.
+#[test]
+fn a_nested_node_report_is_judged_by_nodes_own_counts() {
+    let suite = |name: &str, tests: u64, failures: u64, inner: &str| {
+        format!(
+            "<testsuite name=\"{name}\" errors=\"0\" tests=\"{tests}\" failures=\"{failures}\" skipped=\"0\">{inner}</testsuite>"
+        )
+    };
+    let case = |name: &str| format!("<testcase name=\"{name}\" classname=\"test\"/>");
+    let failed = "<testcase name=\"b\"><failure type=\"testCodeFailure\"/></testcase>";
+    let report = |suites: &str, fail: u64| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites>{suites}<!-- tests 5 --><!-- pass 5 --><!-- fail {fail} --><!-- cancelled 0 --></testsuites>\n"
+        )
+    };
+    let inner = suite("inner", 2, 0, &(case("b") + &case("c")));
+    let red = suite("inner", 2, 1, &(failed.to_string() + &case("c")));
+    for (report, verdict, text) in [
+        (
+            report(&suite("outer", 2, 0, &(case("a") + &inner)), 0),
+            "clean",
+            "3 passed, 0 failed",
+        ),
+        // Every case below, as Bun counts.
+        (
+            report(&suite("outer", 3, 0, &(case("a") + &inner)), 0),
+            "clean",
+            "3 passed, 0 failed",
+        ),
+        (
+            report(&suite("outer", 4, 0, &(case("a") + &inner)), 0),
+            "not_proven",
+            "declares 4 tests but lists 3",
+        ),
+        (
+            report(&suite("outer", 2, 1, &(case("a") + &inner)), 0),
+            "not_proven",
+            "declares 1 failing tests but lists 0",
+        ),
+        // The outer suite agrees with its children, the inner one does not.
+        (
+            report(
+                &suite(
+                    "outer",
+                    2,
+                    0,
+                    &(case("a") + &suite("inner", 2, 0, &case("b"))),
+                ),
+                0,
+            ),
+            "not_proven",
+            "declares 2 tests but lists 1",
+        ),
+        // An empty suite without totals may have lost its tests.
+        (
+            report(
+                &suite("outer", 2, 0, &(case("a") + "<testsuite name=\"b\"/>")),
+                0,
+            ),
+            "not_proven",
+            "declares 2 tests but lists 1",
+        ),
+        (
+            report(&suite("outer", 2, 1, &(case("a") + &red)), 1),
+            "failing",
+            "2 passed, 1 failed",
+        ),
+        // `test('parent', async (t) => { await t.test('s'); throw … })`
+        (
+            report(&suite("parent", 1, 0, &case("s")), 1),
+            "not_proven",
+            "counts 1 failed tests that it does not list",
+        ),
+    ] {
+        let observed = Runner::new("node");
+        let file = observed.project().join("report.xml");
+        fs::write(&file, &report).unwrap();
+        observed.prog(&["observe", "--file", file.to_str().unwrap()]);
+        let receipt = observed.receipt();
+        assert_eq!(receipt.verdict, verdict, "{report}: {}", receipt.text);
+        receipt.is(verdict, text);
+    }
+}
+
+/// A SARIF result may leave its level to the rule it names, by id or index.
+#[test]
+fn a_sarif_error_whose_level_is_set_on_the_rule_is_an_error() {
+    let rule = |id: &str, level: &str| serde_json::json!({"id": id, "defaultConfiguration": {"level": level}});
+    let sarif = |result: serde_json::Value| {
+        let mut result = result;
+        result["message"] = serde_json::json!({"text": "boom"});
+        result["locations"] = serde_json::json!([{"physicalLocation": {
+            "artifactLocation": {"uri": "a.py"}, "region": {"startLine": 3}}}]);
+        serde_json::json!({"version": "2.1.0", "runs": [{
+            "tool": {
+                "driver": {"name": "semgrep", "rules": [rule("warns", "warning"), rule("fails", "error"), {"id": "plain"}]},
+                "extensions": [{"name": "extra", "guid": "g-1", "rules": [rule("more", "error")]}],
+            },
+            "results": [result],
+        }]})
+        .to_string()
+    };
+    for (result, verdict) in [
+        (serde_json::json!({"ruleId": "fails"}), "failing"),
+        (serde_json::json!({"ruleId": "fails/sub"}), "failing"),
+        (serde_json::json!({"rule": {"id": "fails"}}), "failing"),
+        (serde_json::json!({"ruleIndex": 1}), "failing"),
+        (
+            serde_json::json!({"ruleId": "x", "ruleIndex": 1}),
+            "failing",
+        ),
+        (serde_json::json!({"rule": {"index": 1}}), "failing"),
+        (serde_json::json!({"ruleId": "more"}), "failing"),
+        (
+            serde_json::json!({"rule": {"index": 0, "toolComponent": {"index": 0}}}),
+            "failing",
+        ),
+        (
+            serde_json::json!({"rule": {"index": 0, "toolComponent": {"name": "extra"}}}),
+            "failing",
+        ),
+        (
+            serde_json::json!({"rule": {"index": 0, "toolComponent": {"guid": "g-1"}}}),
+            "failing",
+        ),
+        (
+            serde_json::json!({"ruleId": "warns", "level": "error"}),
+            "failing",
+        ),
+        (
+            serde_json::json!({"ruleId": "fails", "level": "warning"}),
+            "clean",
+        ),
+        (
+            serde_json::json!({"ruleId": "fails", "kind": "pass"}),
+            "clean",
+        ),
+        (
+            serde_json::json!({"ruleId": "fails", "suppressions": [{"kind": "inSource"}]}),
+            "clean",
+        ),
+        (
+            serde_json::json!({"ruleId": "fails", "suppressions": [{"kind": "external", "status": "rejected"}]}),
+            "failing",
+        ),
+        (serde_json::json!({"ruleId": "warns"}), "clean"),
+        (serde_json::json!({"ruleId": "plain"}), "clean"),
+        (serde_json::json!({"ruleIndex": -1}), "clean"),
+        (serde_json::json!({"ruleIndex": 99}), "clean"),
+        (serde_json::json!({}), "clean"),
+    ] {
+        let observed = Runner::new("semgrep");
+        let file = observed.project().join("report.sarif");
+        fs::write(&file, sarif(result.clone())).unwrap();
+        let output = observed.prog(&["observe", "--file", file.to_str().unwrap()]);
+        let receipt = observed.receipt();
+        assert_eq!(receipt.verdict, verdict, "{result}: {}", receipt.text);
+        let mut findings = output["findings"].as_array().into_iter().flatten();
+        let error = findings.any(|finding| finding["severity"] == "error");
+        assert_eq!(error, verdict == "failing", "{result}: {output:#}");
+        if error {
+            receipt.is("failing", "a.py:3: error");
+        }
     }
 }
 

@@ -9,9 +9,10 @@ use serde_json::Value;
 
 use crate::{TestPopulation, payload_reports_failure, report::sarif_error_files};
 
-/// Passing runs after which a failure is let go when nothing says that a
-/// failing test or file went missing: a timeout, a crash, or a failure whose
-/// tests have passed by name in runs that prove less for another reason.
+/// Runs that do not show a failing test or file missing, after which a failure
+/// is let go: a timeout or crash that names no test, tests that passed by name
+/// in runs that prove less for another reason, or a runner that names no
+/// passing test and ran as many tests as before.
 const MAX_RUNS_WITHOUT_PROOF: u32 = 8;
 /// Failing test names kept per run. More are only known from its payload.
 const MAX_OPEN_TESTS: usize = 512;
@@ -37,19 +38,24 @@ pub struct OpenFailure {
     /// Existing files its build or lint errors point at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
-    /// Runs recorded since.
+    /// How many tests it ran, by its own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed: Option<u64>,
+    /// Runs recorded since that do not show a test or file missing.
     #[serde(default)]
     pub runs: u32,
 }
 
 impl OpenFailure {
     pub fn new(observation_id: &str, payload: &Value, sources: Vec<String>) -> Self {
-        let mut tests = failing_tests(TestPopulation::from_payload(payload).as_ref());
+        let population = TestPopulation::from_payload(payload);
+        let mut tests = failing_tests(population.as_ref());
         tests.truncate(MAX_OPEN_TESTS);
         Self {
             observation_id: observation_id.to_string(),
             tests,
             sources,
+            executed: population.and_then(|population| population.executed),
             runs: 0,
         }
     }
@@ -64,8 +70,24 @@ impl OpenFailure {
                 .map(|id| (id.clone(), "failed".to_string()))
                 .collect(),
             failing: Some(self.tests.len() as u64),
+            executed: self.executed,
             ..TestPopulation::default()
         }
+    }
+
+    /// Whether the failing run counts failed tests this record does not name.
+    /// A run that names its passing tests but no failing one crashed.
+    fn has_unnamed_tests(&self, baseline: &TestPopulation) -> bool {
+        let crashed = self.tests.is_empty() && baseline.names_passing_tests();
+        !crashed && baseline.failing.unwrap_or(0) > self.tests.len() as u64
+    }
+
+    /// Whether `run` ran fewer tests than the failing run, so a failing test
+    /// it does not name may be gone.
+    fn ran_fewer(&self, baseline: &TestPopulation, run: &FinishedRun<'_>) -> bool {
+        let before = self.executed.max(baseline.executed);
+        let now = run.tests.and_then(|tests| tests.executed);
+        before.zip(now).is_some_and(|(before, now)| now < before)
     }
 
     /// A merged record also holds tests and files of another run than the one
@@ -87,7 +109,6 @@ impl OpenFailure {
     /// This failure after `run`, which did not prove it fixed. `None` when it
     /// is no longer open. `baseline` is the failing run's own population.
     fn after(mut self, baseline: &TestPopulation, run: &FinishedRun<'_>) -> Option<Self> {
-        self.runs = self.runs.saturating_add(1);
         let rerun = run.tests.map(|tests| tests.compared_with(baseline));
         let after = |test: &String| rerun.as_ref()?.status_of(test);
         // The newest run that still fails these tests keeps them open.
@@ -102,11 +123,16 @@ impl OpenFailure {
         {
             return None;
         }
+        let fewer = self.ran_fewer(baseline, run);
         let missing = self.lost_a_source(run)
+            || fewer && self.has_unnamed_tests(baseline)
             || self.tests.iter().any(|test| match after(test) {
                 Some(status) => status != "passed",
-                None => run.names_missing_tests(),
+                None => fewer || run.names_missing_tests(),
             });
+        if !missing {
+            self.runs = self.runs.saturating_add(1);
+        }
         (missing || self.runs <= MAX_RUNS_WITHOUT_PROOF).then_some(self)
     }
 }
@@ -167,6 +193,7 @@ impl OpenFailures {
                 into.sort();
                 into.dedup();
             }
+            first.executed = first.executed.max(second.executed);
         }
         Self {
             failures,
@@ -254,6 +281,7 @@ mod tests {
             observation_id: "obs_1".to_string(),
             tests: tests.iter().map(|test| (*test).to_string()).collect(),
             sources: Vec::new(),
+            executed: None,
             runs,
         }
     }
@@ -280,6 +308,18 @@ mod tests {
         let without_a = population(&[("b", "passed")]);
         let skipped = population(&[("a", "skipped"), ("b", "passed")]);
         let quiet = population(&[]);
+        let ran = |executed: u64| TestPopulation {
+            executed: Some(executed),
+            ..TestPopulation::default()
+        };
+        let passed_of_two = TestPopulation {
+            executed: Some(2),
+            ..passed.clone()
+        };
+        let counted = |tests: &[&str], executed: u64| OpenFailure {
+            executed: Some(executed),
+            ..open(tests, 99)
+        };
         for (failure, tests, expected) in [
             (open(&["a"], 7), Some(&passed), true),
             (open(&["a"], 8), Some(&passed), false),
@@ -288,6 +328,13 @@ mod tests {
             (open(&["a"], 99), None, true),
             // Jest's text output cannot name it, whatever happened to it.
             (open(&["a"], 99), Some(&quiet), false),
+            // Unless it ran fewer tests than the failing run.
+            (counted(&["a"], 3), Some(&ran(2)), true),
+            (counted(&["a"], 3), Some(&ran(3)), false),
+            (counted(&["a"], 3), Some(&ran(4)), false),
+            (counted(&["a"], 3), Some(&passed_of_two), false),
+            // A crash that names no test.
+            (counted(&[], 3), Some(&ran(2)), false),
             (open(&[], 7), Some(&passed), true),
             (open(&[], 99), Some(&passed), false),
             (
@@ -308,6 +355,37 @@ mod tests {
             ),
         ] {
             assert_eq!(still_open(&failure, tests, false), expected, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_is_only_counted_stays_open_while_fewer_tests_run() {
+        let fewer = TestPopulation {
+            executed: Some(2),
+            ..TestPopulation::default()
+        };
+        let run = || FinishedRun {
+            observation_id: "obs_2",
+            payload: &Value::Null,
+            tests: Some(&fewer),
+            failed: false,
+            provider: Some("pytest.v1"),
+            sources: Vec::new(),
+            missing_sources: Vec::new(),
+        };
+        let failing = |names: &[(&str, &str)], failing: u64| TestPopulation {
+            executed: Some(3),
+            failing: Some(failing),
+            ..population(names)
+        };
+        for (baseline, expected) in [
+            (failing(&[], 1), true),
+            // A crash: no test failed, or every test it names passed.
+            (failing(&[], 0), false),
+            (failing(&[("a", "passed"), ("b", "passed")], 1), false),
+        ] {
+            let after = open(&[], 99).after(&baseline, &run());
+            assert_eq!(after.is_some(), expected, "{baseline:?}");
         }
     }
 

@@ -151,6 +151,109 @@ fn a_failure_that_passed_by_name_is_not_open_forever() {
     cargo.test(&fewer).is("clean", "2 passed");
 }
 
+/// Bun, Jest, and Vitest text names no passing test, but it counts them. While
+/// fewer tests run than in the failing run, the failing one may be deleted.
+#[test]
+fn a_failure_stays_open_while_a_runner_without_names_runs_fewer_tests() {
+    let bun = |failed: u64, passed: u64| {
+        let failures = if failed > 0 {
+            "(fail) adds [0.11ms]\n"
+        } else {
+            ""
+        };
+        let ran = failed + passed;
+        (
+            "bun test v1.3.14 (0d9b296a)\n".to_string(),
+            format!(
+                "\nt.test.ts:\n{failures}\n {passed} pass\n {failed} fail\nRan {ran} tests across 1 file. [5.00ms]\n"
+            ),
+        )
+    };
+    let jest = |failed: u64, passed: u64| {
+        let (file, tests) = if failed > 0 {
+            (
+                "FAIL ./t.test.js\n  \u{25cf} adds\n\n    expect(received).toBe(expected)\n\n",
+                format!("{failed} failed, {passed} passed"),
+            )
+        } else {
+            ("PASS ./t.test.js\n", format!("{passed} passed"))
+        };
+        let suites = if failed > 0 {
+            "1 failed, 1 total"
+        } else {
+            "1 passed, 1 total"
+        };
+        let ran = failed + passed;
+        (
+            String::new(),
+            format!(
+                "{file}\nTest Suites: {suites}\nTests:       {tests}, {ran} total\nSnapshots:   0 total\nTime:        0.2 s\n"
+            ),
+        )
+    };
+    let vitest = |failed: u64, passed: u64| {
+        let ran = failed + passed;
+        let out = if failed > 0 {
+            format!(
+                " \u{276f} t.test.js ({ran} tests | {failed} failed) 5ms\n   \u{d7} adds 3ms\n\n FAIL  t.test.js > adds\nAssertionError: expected 1 to be 2\n\n Test Files  1 failed (1)\n      Tests  {failed} failed | {passed} passed ({ran})\n"
+            )
+        } else {
+            format!(
+                " \u{2713} t.test.js ({ran} tests) 2ms\n\n Test Files  1 passed (1)\n      Tests  {passed} passed ({ran})\n"
+            )
+        };
+        (out, String::new())
+    };
+    // `-rN` leaves out the names of failed tests as well.
+    let pytest = |failed: u64, passed: u64| {
+        let out = if failed > 0 {
+            format!("F..                    [100%]\n{failed} failed, {passed} passed in 0.02s\n")
+        } else {
+            format!("...                    [100%]\n{passed} passed in 0.02s\n")
+        };
+        (out, String::new())
+    };
+    type Output<'a> = &'a dyn Fn(u64, u64) -> (String, String);
+    let runners: [(&str, &[&str], Output<'_>); 4] = [
+        ("bun", &["test"], &bun),
+        ("jest", &[], &jest),
+        ("vitest", &["run"], &vitest),
+        ("pytest", &["-q", "-rN", "--tb=no"], &pytest),
+    ];
+    for (program, args, output) in runners {
+        let runner = Runner::new(program);
+        let run = |failed: u64, passed: u64| {
+            let (out, err) = output(failed, passed);
+            runner.run(args, &out, &err, i32::from(failed > 0))
+        };
+        run(1, 2).is("failing", "1 failed");
+        for _ in 0..MANY {
+            run(0, 2).is("not_proven", "NOT PROVEN");
+        }
+        // As many tests as before: nothing says that one is missing. The runs
+        // that did say so do not count towards letting it go.
+        for _ in 0..9 {
+            run(0, 3).is("not_proven", "NOT PROVEN");
+        }
+        run(0, 3).is("clean", "3 passed");
+    }
+}
+
+/// Nothing says that a test went missing after a crash that names none.
+#[test]
+fn a_crash_without_a_named_test_is_let_go() {
+    let bun = Runner::new("bun");
+    let passed = "\nt.test.ts:\n\n 2 pass\n 0 fail\nRan 2 tests across 1 file. [5.00ms]\n";
+    let crashed = "\nt.test.ts:\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed.\n";
+    let receipt = bun.run(&["test"], "", crashed, 132);
+    assert_eq!(receipt.verdict, "failing", "{}", receipt.text);
+    for _ in 0..9 {
+        bun.run(&["test"], "", passed, 0)
+            .is("not_proven", "NOT PROVEN");
+    }
+    bun.run(&["test"], "", passed, 0).is("clean", "2 passed");
+}
+
 /// Defect 8: a compile error is gone when its file is, and that said `fixed`.
 #[test]
 fn a_compile_error_is_not_fixed_by_deleting_its_file() {

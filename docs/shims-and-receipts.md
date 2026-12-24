@@ -221,10 +221,18 @@ when a run names the test passing, or when the file is back and the run
 passes. The same holds for quiet pytest, unittest, and `go test` output; the
 same command with `-v` settles it.
 
-A failure that nothing shows to be missing is let go after eight more runs:
-a timeout or crash that no test owns, a test that passes by name in runs that
-prove less for another reason (fewer tests ran, `-- --nocapture`), or a runner
-whose text output never names passing tests.
+The text output of Bun, Jest, and Vitest names no passing test. There the
+failure stays open as long as fewer tests run than in the failing run.
+
+A failure is let go after nine runs that do not show a test or file missing.
+This happens to:
+
+- a timeout or crash that names no failed test;
+- a test that passes by name in runs that prove less for another reason (fewer
+  tests ran, `-- --nocapture`);
+- a failure in Bun, Jest, or Vitest text when as many tests run as before. So a
+  deleted test is let go when another test was added; use a JSON or JUnit report
+  to have it noticed.
 
 There is no command to accept an intended deletion. `prog cache purge --all`
 forgets the project's history, and with it every open failure.
