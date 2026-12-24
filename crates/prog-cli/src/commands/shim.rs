@@ -575,12 +575,10 @@ pub(crate) async fn shim_exec(call: ShimCall) -> ExitCode {
         return ExitCode::from(126);
     }
 
-    // Recording is best effort: a store problem must never change what the
-    // caller sees, so every failure here is silent.
+    // Recording is best effort: neither a store problem nor a panic may change
+    // what the caller sees, so every failure here is silent.
     let recording = async {
-        let Ok(store) = Store::open_silently(&dir) else {
-            return;
-        };
+        let store = Store::open_silently(&dir)?;
         let run_args = RunArgs {
             timeout_ms: 0,
             max_stdout_bytes: SHIM_CAPTURE_BYTES,
@@ -606,21 +604,20 @@ pub(crate) async fn shim_exec(call: ShimCall) -> ExitCode {
                 started_instant,
             }),
         )
-        .await;
-        if let Ok(recorded) = recorded
-            && let Some(id) = recorded
-                .envelope
-                .observation
-                .as_ref()
-                .and_then(|observation| observation.observation_id.as_ref())
+        .await?;
+        if let Some(id) = recorded
+            .envelope
+            .observation
+            .as_ref()
+            .and_then(|observation| observation.observation_id.as_ref())
         {
             let pending = dir.join(PENDING_RECEIPTS_DIR);
-            if fs::create_dir_all(&pending).is_ok() {
-                let _ = fs::write(pending.join(id), b"");
-            }
+            fs::create_dir_all(&pending)?;
+            fs::write(pending.join(id), b"")?;
         }
+        Ok(())
     };
-    let _ = crate::storage_guard::guard_async(recording).await;
+    let _ = crate::storage_guard::guard_recording(recording).await;
     finish_like_child(outcome)
 }
 
