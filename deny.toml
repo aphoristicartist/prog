@@ -4,7 +4,12 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# chrono is flagged as unmaintained, not as vulnerable, and no version fixes it.
+# prog uses it for timestamps in all three crates. Remove this entry when chrono
+# is replaced (jiff and time are the alternatives the advisory names).
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained: no known vulnerability and no fixed version; to be replaced" },
+]
 
 [licenses]
 version = 2
