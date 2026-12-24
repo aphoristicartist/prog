@@ -124,3 +124,26 @@ fn csv_leading_utf8_bom_is_stripped_from_header() {
     assert_eq!(table.columns[0], "name");
     assert_eq!(table.rows[0][0], "Ada");
 }
+
+#[test]
+fn a_carriage_return_inside_a_cell_is_kept() {
+    let table = parse_table(
+        "name,note\r\nada,one\rtwo\r\nbob,\"three\r\"\n",
+        TableFormat::Csv,
+    )
+    .unwrap();
+    assert_eq!(table.columns, ["name", "note"]);
+    assert_eq!(table.rows, [["ada", "one\rtwo"], ["bob", "three\r"]]);
+    assert!(!table.lossy);
+}
+
+#[test]
+fn empty_markdown_cells_at_the_edge_of_a_row_keep_their_column() {
+    let table = parse_table(
+        "| id | name | note |\n|---|---|---|\n|| ada | x |\n| 2 | bob ||\n",
+        TableFormat::Markdown,
+    )
+    .unwrap();
+    assert_eq!(table.rows, [["", "ada", "x"], ["2", "bob", ""]]);
+    assert!(!table.lossy);
+}

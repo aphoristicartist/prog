@@ -63,6 +63,7 @@
       "fixtures/json-items.json"
     ],
     "negative": [
+      "fixtures/passing/json.items.triage.json",
       "fixtures/counterexamples/text-log-normalized.json"
     ]
   }

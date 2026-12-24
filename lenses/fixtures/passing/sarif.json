@@ -1,0 +1,32 @@
+{
+ "runs": [
+  {
+   "tool": {
+    "driver": {
+     "name": "a",
+     "rules": [
+      {
+       "id": "R1",
+       "fullDescription": {
+        "text": "an error occurs when the build failed"
+       },
+       "defaultConfiguration": {
+        "level": "error"
+       }
+      }
+     ]
+    }
+   },
+   "results": []
+  },
+  {
+   "tool": {
+    "driver": {
+     "name": "b"
+    }
+   },
+   "results": []
+  }
+ ],
+ "version": "2.1.0"
+}

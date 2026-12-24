@@ -399,7 +399,7 @@ fn default_install_shims_interpreters_only_when_they_exist() {
     let dir = root.path().join("shims");
     let tools = root.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
-    for tool in ["python3", "npx"] {
+    for tool in ["python3", "npx", "node"] {
         let path = tools.join(tool);
         fs::write(&path, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -428,6 +428,7 @@ fn default_install_shims_interpreters_only_when_they_exist() {
     let first = install(None);
     assert_eq!(action(&first, "python3").as_deref(), Some("created"));
     assert_eq!(action(&first, "npx").as_deref(), Some("created"));
+    assert_eq!(action(&first, "node").as_deref(), Some("created"));
     assert_eq!(action(&first, "cargo").as_deref(), Some("created"));
     assert_eq!(action(&first, "python"), None, "{first:#}");
     assert!(!dir.join("python").exists());
@@ -611,4 +612,199 @@ fn a_shimmed_virtualenv_python_keeps_its_environment() {
             "{script} ran outside the venv"
         );
     }
+}
+
+/// Install `script` as the real `cargo` behind the shim.
+fn replace_cargo(fixture: &Fixture, script: &str) {
+    let cargo = fixture.tools.join("cargo");
+    fs::write(&cargo, script).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A test command can leave a server running that inherited its stdout. The
+/// command is over when it exits, not when the server is: the caller gets its
+/// prompt back, the server keeps a working stdout, and the capture says that
+/// it may have missed output.
+#[test]
+fn a_background_child_neither_blocks_the_caller_nor_loses_its_output() {
+    let fixture = Fixture::new();
+    let go = fixture._root.path().join("go");
+    // The background process writes only once `go` exists, which happens only
+    // after the shim returned: no wall-clock limit that a busy machine breaks.
+    replace_cargo(
+        &fixture,
+        &format!(
+            "#!/bin/sh\necho 'test a ... ok'\necho 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n(i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; [ $i -lt 600 ] && echo late; echo later) &\nexit 0\n",
+            go.display()
+        ),
+    );
+    let log = fixture._root.path().join("log");
+    let script = format!("cargo test > '{}' 2>&1", log.display());
+    let seen = fixture.bash(&script, true, &fixture.store);
+    assert!(seen.contains("status=0"), "{seen}");
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(
+        !text.contains("later"),
+        "the shim waited for the background process: {text}"
+    );
+    fs::write(&go, b"").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if text.ends_with("late\nlater\n") {
+            assert!(text.starts_with("test a ... ok\n"), "{text}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background process lost its output: {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let observation = fixture.latest_observation();
+    assert_eq!(
+        observation["capture"]["can_prove_absence"], false,
+        "{observation:#}"
+    );
+    assert_ne!(
+        observation["capture"]["stop_reason"], "byte_limit",
+        "{observation:#}"
+    );
+}
+
+/// Output from a child that outlives the command for a moment is still part
+/// of a complete capture.
+#[test]
+fn a_short_lived_child_does_not_make_the_capture_incomplete() {
+    let fixture = Fixture::new();
+    replace_cargo(
+        &fixture,
+        "#!/bin/sh\n(sleep 0.1; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s') &\nexit 0\n",
+    );
+    let seen = fixture.bash("cargo test | cat", true, &fixture.store);
+    assert!(seen.contains("test result: ok"), "{seen}");
+    let observation = fixture.latest_observation();
+    assert_eq!(
+        observation["capture"]["stop_reason"], "complete",
+        "{observation:#}"
+    );
+}
+
+/// Run `argv` with stdin, stdout, and stderr on a pseudo-terminal, as an
+/// interactive shell would, and return what the terminal received.
+fn on_terminal(fixture: &Fixture, with_shims: bool, args: &[&str]) -> String {
+    let program = if with_shims {
+        fixture.shims.join("cargo")
+    } else {
+        fixture.tools.join("cargo")
+    };
+    let driver = r#"
+import fcntl, os, pty, struct, sys, termios
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 111, 0, 0))
+data = b""
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data += chunk
+status = os.waitpid(pid, 0)[1]
+sys.stdout.write(data.decode() + "exit=%d\n" % os.waitstatus_to_exitcode(status))
+"#;
+    let output = Command::new("/usr/bin/env")
+        .args(["python3", "-c", driver, program.to_str().unwrap()])
+        .args(args)
+        .current_dir(fixture._root.path())
+        .env("PATH", fixture.path(with_shims))
+        .env("PROG_DIR", &fixture.store)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// With a terminal on the other side, the tool still sees one: same colours,
+/// same size, same bytes, and the run is captured and parsed.
+#[test]
+fn a_terminal_stays_a_terminal_and_is_still_captured() {
+    let fixture = Fixture::new();
+    replace_cargo(
+        &fixture,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+time.sleep(0.3)
+tty = [stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)]
+size = tuple(os.get_terminal_size(1)) if tty[1] else None
+print("tty=%s size=%s" % (tty, size))
+green = "\x1b[32mok\x1b[0m" if tty[1] else "ok"
+print("test t::a ... " + green)
+print("test t::b ... \x1b[31mFAILED\x1b[0m")
+sys.stderr.write("error: test failed\n")
+print("\ntest result: \x1b[31mFAILED\x1b[0m. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s")
+sys.exit(101)
+"#,
+    );
+    let raw = on_terminal(&fixture, false, &["test"]);
+    assert!(
+        raw.contains("tty=[True, True, True] size=(111, 33)"),
+        "{raw}"
+    );
+    assert_eq!(fixture.captures(), 0);
+    let shimmed = on_terminal(&fixture, true, &["test"]);
+    assert_eq!(raw, shimmed);
+    assert_eq!(fixture.captures(), 1);
+    let receipt = prog(&[
+        "--dir",
+        fixture.store.to_str().unwrap(),
+        "receipt",
+        "--pending",
+    ]);
+    let receipt: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    let text = receipt["text"].as_str().unwrap();
+    assert!(text.contains("1 passed, 1 failed: t::b"), "{text}");
+}
+
+/// The receipt names the cause, not the coloured result line, when the tool
+/// saw a terminal or was told to colour.
+#[test]
+fn a_coloured_report_is_attributed_like_a_plain_one() {
+    let fixture = Fixture::new();
+    replace_cargo(
+        &fixture,
+        r#"#!/usr/bin/env python3
+import sys
+print("\x1b[1mrunning 2 tests\x1b[0m")
+print("test t::keeps ... \x1b[32mok\x1b(B\x1b[m")
+print("test t::adds ... \x1b[31mFAILED\x1b(B\x1b[m")
+print("\n---- t::adds stdout ----\n\nthread 't::adds' panicked at \x1b[1msrc/lib.rs:6:25\x1b[0m:\n\x1b[31massertion failed: 1 == 2\x1b[0m\n")
+print("test result: \x1b[31mFAILED\x1b(B\x1b[m. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s")
+sys.stderr.write("\x1b[1m\x1b[91merror\x1b[0m: test failed, to rerun pass `--lib`\n")
+sys.exit(101)
+"#,
+    );
+    let seen = fixture.bash("cargo test", true, &fixture.store);
+    assert!(seen.contains("status=101"), "{seen}");
+    let pending = prog(&[
+        "--dir",
+        fixture.store.to_str().unwrap(),
+        "receipt",
+        "--pending",
+    ]);
+    let pending: Value = serde_json::from_slice(&pending.stdout).unwrap();
+    let receipt = pending["text"].as_str().unwrap();
+    assert!(receipt.contains("1 passed, 1 failed: t::adds"), "{receipt}");
+    assert!(
+        receipt.contains("first failure: t::adds panicked at src/lib.rs:6:25"),
+        "{receipt}"
+    );
+    assert!(!receipt.contains('\u{1b}'), "{receipt}");
 }

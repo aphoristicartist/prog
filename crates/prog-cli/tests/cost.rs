@@ -86,7 +86,8 @@ fn cost_planner_reports_profile_driven_savings_and_repeated_cache_hits() {
         .unwrap();
     assert!(targeted["input_tokens"].as_u64().unwrap() < raw_tokens);
     assert!(targeted["savings_ratio"].as_f64().unwrap() > 1.0);
-    assert_eq!(targeted["lossless"], true);
+    // One of 80 bodies was expanded, and only its beginning is shown.
+    assert_eq!(targeted["lossless"], false);
     let repeated = scenarios
         .iter()
         .find(|scenario| scenario["name"] == "repeated_cache_hits")

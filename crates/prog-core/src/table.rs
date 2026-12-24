@@ -253,13 +253,11 @@ fn read_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
                 record.push(std::mem::take(&mut field));
             }
             '\n' => {
-                if field.ends_with('\r') {
-                    field.pop();
-                }
                 record.push(std::mem::take(&mut field));
                 records.push(std::mem::take(&mut record));
             }
-            '\r' => {}
+            // Part of the line break, not of the cell.
+            '\r' if matches!(chars.peek(), None | Some('\n')) => {}
             _ => field.push(ch),
         }
     }
@@ -331,7 +329,9 @@ fn parse_markdown(text: &str) -> Option<ParsedTable> {
 
 fn split_markdown_cells(line: &str) -> Vec<String> {
     let trimmed = line.trim();
-    let stripped = trimmed.trim_matches('|');
+    // One pipe at each end is the border; another one closes an empty cell.
+    let stripped = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
     stripped
         .split('|')
         .map(|cell| cell.trim().to_string())

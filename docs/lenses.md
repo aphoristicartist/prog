@@ -101,12 +101,24 @@ The public contract is exposed through `prog meta LensManifest`.
 - `view.limit` and `view.depth` override default preview policy for the lens.
 - `view.fields` maps output field names to JSON Pointer selectors relative to
   each item under the root. A `*` segment collects values from arrays or
-  objects.
-- `omit` adds explicit omitted regions and reasons to the envelope.
+  objects. Columns that share a wildcard stay aligned: a missing value is an
+  explicit `null`, so entry N of every column describes the same record.
+- When the payload has nothing at `view.root`, the whole document is shown and a
+  warning says that the lens view and its finding rules did not apply. A clean
+  report is therefore readable instead of an error.
+- `omit` adds explicit omitted regions and reasons to the envelope. Only regions
+  that exist in the payload are listed; a wildcard path also carries `example`,
+  the first concrete path it matches, which can be expanded as is.
 - `next_actions` adds planner-facing actions before generated omission actions.
+  Actions whose path the payload does not have are left out.
 - `findings` declares data-only finding providers. Paths may use `*`; rules
-  emit only for existing redacted payload paths. `contains_any` can
-  conservatively restrict a rule by case-insensitive terms.
+  emit only for existing redacted payload paths. `contains_any` restricts a rule
+  by case-insensitive terms. Terms are matched against **values, never object
+  keys**: a `failures` field on a passing report is not a failure. Negated and
+  empty values (`0 failed`, `error: none`) do not match.
+- `contains_in` limits `contains_any` to JSON Pointers relative to the matched
+  value, for example `["/level"]`. Use it when the format has a field that states
+  the outcome, so that words in names or messages cannot decide it.
 - Expansion still uses the original redacted cached payload, not the synthetic
   preview.
 - The canonical first-party pack lives in `lenses/` and is bundled in every

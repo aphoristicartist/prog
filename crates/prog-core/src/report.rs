@@ -1,0 +1,641 @@
+//! Test and lint results inside generated reports (`prog observe`,
+//! `prog recipe`): JUnit cases as a [`TestPopulation`], SARIF errors as lines.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::{
+    FailedSources, ReadSource, TestPopulation,
+    coding_provider::{
+        js_source::{Inverted, inverted_tests},
+        js_test::strip_ansi,
+    },
+};
+
+/// Why a generated report cannot prove a fix although its cases pass.
+const UNPROVEN: &str = "/report/unproven";
+/// Why a report cannot list everything that ran: it is cut off, or its own
+/// totals disagree with its cases. Written by the parser.
+const INCOMPLETE: &str = "/report/incomplete";
+
+/// The tool a report recipe ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportTool {
+    Vitest,
+    Playwright,
+    Bun,
+    Deno,
+    /// Ruff, Biome, and Semgrep write SARIF.
+    Linter,
+}
+
+/// What `prog recipe` knows about the command that wrote a report.
+pub struct GeneratedReport<'a> {
+    pub tool: ReportTool,
+    /// The `/command` fields of the command's own capture.
+    pub command: Value,
+    pub stdout: &'a str,
+    /// The report as written.
+    pub text: &'a str,
+    pub read_source: ReadSource<'a>,
+}
+
+/// Attach the command's outcome to the payload of a report it generated, and
+/// decide whether the report can prove a fix. Returns whether it can.
+///
+/// JUnit has no field for a retry or for a test that is expected to fail, so
+/// a pass in it is only worth what the tool shows elsewhere: Bun writes one
+/// case per attempt, Deno and Playwright print a summary with a `flaky`
+/// count, Playwright writes a `fail` property. Vitest shows neither.
+pub fn attach_report_command(payload: &mut Value, report: GeneratedReport<'_>) -> bool {
+    let unproven = unproven(payload, &report);
+    let proven = unproven.is_none();
+    let mut facts = json!({ "unproven": unproven });
+    if let Some(reason) = incomplete_report(payload) {
+        facts["incomplete"] = json!(reason);
+    }
+    if let Some(payload) = payload.as_object_mut() {
+        payload.insert("command".to_string(), report.command);
+        payload.insert("report".to_string(), facts);
+    }
+    proven
+}
+
+fn unproven(payload: &mut Value, report: &GeneratedReport<'_>) -> Option<String> {
+    let failures = match report.tool {
+        // A linter also exits 1 for warnings, and may exit 0 with errors.
+        ReportTool::Linter => sarif_results(payload).count() as u64,
+        _ => {
+            let end = report.text.trim_end();
+            if !end.ends_with("</testsuites>") && !end.ends_with("</testsuite>") {
+                return Some("the report is cut off".to_string());
+            }
+            if let Some(reason) = incomplete_report(payload) {
+                return Some(reason.to_string());
+            }
+            // The command is attached later, so this counts the cases alone.
+            junit_population(payload)?.failing.unwrap_or(0)
+        }
+    };
+    let succeeded = report.command["success"] == json!(true);
+    if succeeded && failures > 0 && report.tool != ReportTool::Linter {
+        return Some("the command succeeded but its report lists failures".to_string());
+    }
+    if !succeeded && failures == 0 {
+        return Some("the command failed but its report lists no failure".to_string());
+    }
+    if !succeeded && report.command["exit_code"] != json!(1) {
+        return Some("the command ended abnormally, so its report may be incomplete".to_string());
+    }
+    let summary = strip_ansi(report.stdout);
+    let mut summary = summary.lines().map(str::trim);
+    match report.tool {
+        ReportTool::Vitest => Some(
+            "Vitest's JUnit report does not show retried tests; compare runs of `vitest run --reporter=json` instead"
+                .to_string(),
+        ),
+        ReportTool::Playwright if report.text.contains("<property name=\"fail\"") => Some(
+            "a test marked `test.fail()` counts as passed while it still fails".to_string(),
+        ),
+        ReportTool::Playwright => {
+            retries(summary.find_map(|line| {
+                let is = |what: &str| {
+                    line.split_once(' ').is_some_and(|(count, rest)| {
+                        count.parse::<u64>().is_ok()
+                            && rest.strip_prefix(what).is_some_and(|rest| {
+                                rest.is_empty() || rest.starts_with(" (")
+                            })
+                    })
+                };
+                // Playwright prints `1 flaky` before `3 passed (1.2s)`.
+                if is("flaky") {
+                    Some(true)
+                } else {
+                    is("passed").then_some(false)
+                }
+            }))
+        }
+        ReportTool::Deno => retries(summary.rev().find_map(|line| {
+            let (outcome, counts) = line.split_once(" | ")?;
+            (matches!(outcome, "ok" | "FAILED") && counts.contains(" passed | "))
+                .then(|| counts.contains(" flaky"))
+        })),
+        ReportTool::Bun => mark_inverted_cases(payload, report.read_source),
+        // An error is also gone when its file is: see `failed_sources`.
+        ReportTool::Linter => incomplete_sarif(payload)
+            .then(|| "the linter reports that it could not check everything".to_string()),
+    }
+}
+
+fn retries(flaky: Option<bool>) -> Option<String> {
+    match flaky {
+        Some(false) => None,
+        Some(true) => Some("tests passed only when they were retried".to_string()),
+        None => Some("the output has no summary, so retries cannot be ruled out".to_string()),
+    }
+}
+
+/// Bun writes a `test.failing` test that still fails as a plain pass. Mark
+/// those cases, or say why the test files leave it open.
+fn mark_inverted_cases(payload: &mut Value, read_source: ReadSource<'_>) -> Option<String> {
+    let mut files = BTreeMap::<String, Inverted>::new();
+    for case in payload.get_mut("testcases")?.as_array_mut()? {
+        if case["status"] != "passed" {
+            continue;
+        }
+        let Some(file) = case["file"].as_str().map(ToOwned::to_owned) else {
+            return Some("a test case does not name its file".to_string());
+        };
+        let inverted = files.entry(file).or_insert_with_key(|file| {
+            read_source(file).map_or(Inverted::Unknown, |source| inverted_tests(&source))
+        });
+        match inverted {
+            Inverted::Unknown => {
+                return Some(
+                    "a test file marks tests as expected to fail, or cannot be read".to_string(),
+                );
+            }
+            Inverted::Titles(titles) => {
+                if case["name"]
+                    .as_str()
+                    .is_some_and(|name| titles.contains(name))
+                {
+                    case["inverted"] = json!(true);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The cases of a JUnit payload, named `file > suite > test` like the ids the
+/// Jest, Vitest, and Bun providers use.
+pub(crate) fn junit_population(payload: &Value) -> Option<TestPopulation> {
+    if !is_junit(payload) {
+        return None;
+    }
+    let command_succeeded = payload.pointer("/command/success").and_then(Value::as_bool);
+    let mut attempts = BTreeMap::<String, Vec<&str>>::new();
+    let mut unnamed_failures = 0u64;
+    for case in payload.get("testcases")?.as_array()? {
+        let status = case.get("status").and_then(Value::as_str)?;
+        let status = match status {
+            "passed" if case.get("flaky") == Some(&Value::Bool(true)) => "flaky",
+            "passed" if case.get("inverted") == Some(&Value::Bool(true)) => "xfailed",
+            _ => status,
+        };
+        match case_id(case) {
+            Some(id) => attempts.entry(id).or_default().push(status),
+            None if matches!(status, "failed" | "error") => unnamed_failures += 1,
+            None => {}
+        }
+    }
+    let tests = attempts
+        .into_iter()
+        .map(|(id, statuses)| {
+            (
+                id,
+                outcome(&statuses, command_succeeded == Some(true)).to_string(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let count = |wanted: &[&str]| {
+        tests
+            .values()
+            .filter(|status| wanted.contains(&status.as_str()))
+            .count() as u64
+    };
+    let mut failing = count(&["failed", "error"]) + unnamed_failures;
+    if failing == 0 && command_succeeded == Some(false) {
+        // Something failed that the report does not name.
+        failing = 1;
+    }
+    let skipped = count(&["skipped"]);
+    Some(TestPopulation {
+        executed: Some(tests.len() as u64 - skipped - count(&["incomplete"])),
+        failing: Some(failing),
+        skipped: Some(skipped),
+        skipped_tests: tests
+            .iter()
+            .filter(|(_, status)| *status == "skipped")
+            .map(|(id, _)| id.clone())
+            .collect(),
+        warnings: payload
+            .pointer(UNPROVEN)
+            .and_then(Value::as_str)
+            .or_else(|| incomplete_report(payload))
+            .map(ToOwned::to_owned)
+            .into_iter()
+            .collect(),
+        // Every case is listed, unless the report was cut off.
+        names_every_test_that_ran: count(&["incomplete"]) == 0
+            && incomplete_report(payload).is_none(),
+        one_package: false,
+        tests,
+    })
+}
+
+/// The parser's reason why a JUnit report does not list everything that ran.
+/// Any other payload may be a user's own document with a `report` key.
+pub(crate) fn incomplete_report(payload: &Value) -> Option<&str> {
+    if !is_junit(payload) {
+        return None;
+    }
+    payload.pointer(INCOMPLETE).and_then(Value::as_str)
+}
+
+fn is_junit(payload: &Value) -> bool {
+    payload.get("format").and_then(Value::as_str) == Some("junit_xml")
+}
+
+/// One test may have several cases: Bun writes one per attempt. A pass after
+/// a failure is a retry when the command succeeded, and never outweighs a
+/// failure otherwise.
+fn outcome<'a>(statuses: &[&'a str], command_succeeded: bool) -> &'a str {
+    let worst = |status: &str| match status {
+        "error" => 5,
+        "failed" => 4,
+        "incomplete" => 3,
+        "skipped" => 2,
+        "passed" => 0,
+        _ => 1,
+    };
+    let status = statuses
+        .iter()
+        .copied()
+        .max_by_key(|status| worst(status))
+        .unwrap_or("incomplete");
+    if matches!(status, "failed" | "error")
+        && command_succeeded
+        && statuses.last() == Some(&"passed")
+    {
+        return "flaky";
+    }
+    status
+}
+
+fn case_id(case: &Value) -> Option<String> {
+    let text = |key: &str| {
+        case.get(key)
+            .and_then(Value::as_str)
+            .map(|value| value.trim_start_matches("./"))
+            .filter(|value| !value.is_empty())
+    };
+    let name = text("name")?;
+    let mut parts = Vec::new();
+    for part in [text("file"), text("classname")].into_iter().flatten() {
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+    }
+    parts.push(name);
+    Some(parts.join(" > "))
+}
+
+/// The path of the first failed case or SARIF error of a report.
+pub(crate) fn failing_report_item(payload: &Value) -> Option<String> {
+    if let Some(cases) = payload.get("testcases").and_then(Value::as_array) {
+        return cases
+            .iter()
+            .position(|case| matches!(case["status"].as_str(), Some("failed" | "error")))
+            .map(|index| format!("/testcases/{index}"));
+    }
+    let runs = payload.get("runs")?.as_array()?;
+    runs.iter().enumerate().find_map(|(run, value)| {
+        value["results"]
+            .as_array()?
+            .iter()
+            .position(is_error)
+            .map(|result| format!("/runs/{run}/results/{result}"))
+    })
+}
+
+/// Unsuppressed SARIF results at level `error`: how many, and the first as
+/// `a.py:1:8: error[F401]: message`. A missing level means `warning`.
+pub(crate) fn sarif_errors(payload: &Value) -> (usize, Option<String>) {
+    let mut count = 0;
+    let mut first = None;
+    for result in sarif_results(payload).filter(|result| is_error(result)) {
+        count += 1;
+        first.get_or_insert_with(|| sarif_line(result));
+    }
+    (count, first)
+}
+
+/// SARIF's own account of a run that stopped or skipped files.
+fn incomplete_sarif(payload: &Value) -> bool {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    list(&payload["runs"])
+        .iter()
+        .flat_map(|run| list(&run["invocations"]))
+        .any(|invocation| {
+            invocation["executionSuccessful"] == false
+                || list(&invocation["toolExecutionNotifications"])
+                    .iter()
+                    .any(|notice| matches!(notice["level"].as_str(), Some("error" | "warning")))
+        })
+}
+
+/// The files of the results that failed the run: the errors, or everything
+/// when a linter failed for its warnings.
+pub(crate) fn sarif_error_files(payload: &Value) -> FailedSources {
+    let mut files = FailedSources::default();
+    let errors_only = sarif_errors(payload).0 > 0;
+    for result in sarif_results(payload).filter(|result| !errors_only || is_error(result)) {
+        match result
+            .pointer("/locations/0/physicalLocation/artifactLocation/uri")
+            .and_then(Value::as_str)
+        {
+            Some(uri) => files.paths.push(uri.to_string()),
+            None => files.unlocated = true,
+        }
+    }
+    files.paths.sort();
+    files.paths.dedup();
+    files
+}
+
+fn is_error(result: &Value) -> bool {
+    result["level"] == "error" && !is_suppressed(result)
+}
+
+fn is_suppressed(result: &Value) -> bool {
+    result["suppressions"]
+        .as_array()
+        .is_some_and(|suppressions| !suppressions.is_empty())
+}
+
+/// Results of any level that the source does not suppress.
+fn sarif_results(payload: &Value) -> impl Iterator<Item = &Value> {
+    payload["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| run["results"].as_array())
+        .flatten()
+        .filter(|result| !is_suppressed(result))
+}
+
+fn sarif_line(result: &Value) -> String {
+    let location = result.pointer("/locations/0/physicalLocation");
+    let field = |pointer: &str| location.and_then(|location| location.pointer(pointer));
+    let mut line = String::new();
+    if let Some(uri) = field("/artifactLocation/uri").and_then(Value::as_str) {
+        line.push_str(uri.trim_start_matches("file://"));
+        for pointer in ["/region/startLine", "/region/startColumn"] {
+            if let Some(number) = field(pointer).and_then(Value::as_u64) {
+                line.push_str(&format!(":{number}"));
+            }
+        }
+        line.push_str(": ");
+    }
+    line.push_str("error");
+    if let Some(rule) = result.get("ruleId").and_then(Value::as_str) {
+        line.push_str(&format!("[{rule}]"));
+    }
+    if let Some(message) = result.pointer("/message/text").and_then(Value::as_str) {
+        line.push_str(&format!(": {message}"));
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn population(success: bool, cases: Value) -> TestPopulation {
+        TestPopulation::from_payload(&json!({
+            "format": "junit_xml",
+            "command": {"success": success},
+            "testcases": cases,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn junit_cases_become_one_test_per_name_with_attempts_merged() {
+        let cases = json!([
+            {"name": "a", "classname": "d", "file": "x.test.ts", "status": "failed"},
+            {"name": "a", "classname": "d", "file": "x.test.ts", "status": "passed"},
+            {"name": "b", "classname": "x.test.ts", "file": "x.test.ts", "status": "skipped"},
+            {"name": "c", "classname": "./y_test.ts", "status": "passed", "flaky": true},
+            {"name": null, "status": "error"},
+        ]);
+        let passed = population(true, cases.clone());
+        let names = passed
+            .tests
+            .iter()
+            .map(|(id, status)| format!("{id}={status}"));
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [
+                "x.test.ts > b=skipped",
+                "x.test.ts > d > a=flaky",
+                "y_test.ts > c=flaky"
+            ]
+        );
+        assert_eq!((passed.executed, passed.failing), (Some(2), Some(1)));
+        assert_eq!(passed.skipped_tests, ["x.test.ts > b"]);
+        // Without a successful command the pass does not hide the failure.
+        let failed = population(false, cases);
+        assert_eq!(failed.tests["x.test.ts > d > a"], "failed");
+    }
+
+    #[test]
+    fn a_generated_report_proves_only_what_its_tool_shows() {
+        struct Case {
+            tool: ReportTool,
+            exit_code: i64,
+            stdout: &'static str,
+            text: &'static str,
+            statuses: &'static [&'static str],
+            source: Option<&'static str>,
+            unproven: Option<&'static str>,
+        }
+        const DONE: &str = "<testsuites></testsuites>\n";
+        let bun = Case {
+            tool: ReportTool::Bun,
+            exit_code: 0,
+            stdout: "",
+            text: DONE,
+            statuses: &["passed"],
+            source: Some("test('a', f)"),
+            unproven: None,
+        };
+        let cases = [
+            Case {
+                source: None,
+                unproven: Some("cannot be read"),
+                ..bun
+            },
+            Case {
+                source: Some("test.failing(name, f)"),
+                unproven: Some("expected to fail"),
+                ..bun
+            },
+            Case {
+                text: "<testsuites><testsuite>",
+                unproven: Some("cut off"),
+                ..bun
+            },
+            Case {
+                statuses: &["failed"],
+                unproven: Some("succeeded but"),
+                ..bun
+            },
+            Case {
+                exit_code: 1,
+                unproven: Some("lists no failure"),
+                ..bun
+            },
+            Case {
+                exit_code: 1,
+                statuses: &["failed", "passed"],
+                ..bun
+            },
+            Case {
+                exit_code: 137,
+                statuses: &["failed"],
+                unproven: Some("abnormally"),
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Vitest,
+                unproven: Some("retried"),
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Deno,
+                unproven: Some("no summary"),
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Deno,
+                stdout: "\u{1b}[32mok\u{1b}[0m | 2 passed | 0 failed (9ms)\n",
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Deno,
+                stdout: "ok | 9 passed | 0 failed (1ms)\nok | 2 passed | 0 failed | 1 flaky (9ms)\n",
+                unproven: Some("retried"),
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Playwright,
+                stdout: "  2 passed (1.2s)\n",
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Playwright,
+                stdout: "  1 flaky\n    a.spec.js:2:1 › a ───\n  2 passed (1.2s)\n",
+                unproven: Some("retried"),
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Playwright,
+                stdout: "  2 passed (1.2s)\n",
+                text: "<testsuites><property name=\"fail\" value=\"\"></testsuites>",
+                unproven: Some("test.fail()"),
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Linter,
+                text: "{}",
+                ..bun
+            },
+            Case {
+                tool: ReportTool::Linter,
+                text: "{}",
+                exit_code: 1,
+                unproven: Some("lists no failure"),
+                ..bun
+            },
+            bun,
+        ];
+        for case in cases {
+            let records = case
+                .statuses
+                .iter()
+                .enumerate()
+                .map(|(index, status)| {
+                    json!({"name": format!("t{index}"), "file": "a.test.ts", "status": status})
+                })
+                .collect::<Vec<_>>();
+            let mut payload = json!({"format": "junit_xml", "testcases": records});
+            let proven = attach_report_command(
+                &mut payload,
+                GeneratedReport {
+                    tool: case.tool,
+                    command: json!({"success": case.exit_code == 0, "exit_code": case.exit_code}),
+                    stdout: case.stdout,
+                    text: case.text,
+                    read_source: &|_| case.source.map(ToOwned::to_owned),
+                },
+            );
+            let reason = payload["report"]["unproven"].as_str();
+            assert_eq!(
+                proven,
+                case.unproven.is_none(),
+                "{:?} {reason:?}",
+                case.tool
+            );
+            assert!(
+                reason.unwrap_or("").contains(case.unproven.unwrap_or("")),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_cut_inside_a_case_does_not_name_every_test() {
+        let mut short = json!({
+            "format": "junit_xml",
+            "testcases": [{"name": "a", "status": "passed"}],
+            "report": {"incomplete": "declares 2 tests but lists 1"},
+        });
+        let tests = TestPopulation::from_payload(&short).unwrap();
+        assert!(!tests.names_every_test_that_ran);
+        assert_eq!(tests.warnings, ["declares 2 tests but lists 1"]);
+        // Only the parser writes that field; a document may own the key.
+        short["format"] = json!("json");
+        assert_eq!(incomplete_report(&short), None);
+        let cut = population(true, json!([{"name": "a", "status": "incomplete"}]));
+        assert!(!cut.names_every_test_that_ran);
+        assert_eq!(cut.executed, Some(0));
+    }
+
+    #[test]
+    fn only_unsuppressed_sarif_errors_count() {
+        let result = |level: &str, extra: Value| {
+            let mut result = json!({"ruleId": "R", "level": level, "message": {"text": "m"}});
+            result
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result
+        };
+        let payload = json!({"version": "2.1.0", "runs": [{"results": [
+            result("warning", json!({})),
+            result("error", json!({"suppressions": [{"kind": "inSource"}]})),
+            result("error", json!({})),
+        ]}]});
+        assert_eq!(sarif_errors(&payload), (1, Some("error[R]: m".to_string())));
+        assert_eq!(
+            failing_report_item(&payload).as_deref(),
+            Some("/runs/0/results/2")
+        );
+        assert_eq!(sarif_errors(&json!({"runs": 1})), (0, None));
+        assert!(!incomplete_sarif(&payload));
+        for invocation in [
+            json!({"executionSuccessful": false}),
+            json!({"executionSuccessful": true, "toolExecutionNotifications": [{"level": "warning"}]}),
+        ] {
+            assert!(incomplete_sarif(
+                &json!({"runs": [{"invocations": [invocation]}]})
+            ));
+        }
+    }
+}

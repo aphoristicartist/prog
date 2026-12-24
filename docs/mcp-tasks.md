@@ -26,8 +26,10 @@ Every subcommand records an observation, so the whole lifecycle stays inspectabl
 after the fact.
 
 Connection cleanup does not poll, retry, send `tasks/cancel`, or change a
-received task status. Each command closes its own stdio connection. Servers
-must keep durable task state independently of that connection; a local task
+received task status. Each command closes its own connection. For a stdio
+server that also ends the server process, so `start` warns that the task can be
+read again only if the server keeps tasks elsewhere. A [server reached by
+URL](source-setup.md#mcp-over-http) keeps running. Stdio servers must keep durable task state independently of that connection; a local task
 worker must release its transport pipes before successful shutdown, or run
 outside the connection's process group if it must survive forced cleanup.
 Interrupted stderr remains separate diagnostic evidence with an unknown total,
@@ -40,7 +42,7 @@ Each subcommand returns:
 
 ```json
 {
-  "schema": "prog.mcp_task",
+  "schema": "prog.disclosure",
   "observation_id": "obs_...",
   "availability": "recoverable",
   "payload": {}
@@ -64,13 +66,18 @@ rejected with a structured `bad_args` error. `--ttl-ms` requests an upstream
 time-to-live for the task.
 
 `start` passes the same safety gates as `prog call`: mutating operations require
-`--yes`, and shell-backed profiles additionally require profile trust. Starting a
+`--yes`, and a server reached by URL requires `trust.allow_network`, as do
+`get`, `result`, and `cancel`. Starting a
 task is not treated as a read just because the result arrives later.
 
 ### get, result, cancel
 
 `get` reports current status, `result` retrieves the completed value, and
 `cancel` requests cancellation. Each takes the task id returned by `start`.
+A status that `prog` does not know is a protocol error, not a failed task.
+
+The server must advertise the task capability of MCP 2025-11-25. The later task
+extension with a different lifecycle is not supported.
 
 Pass `--parent-observation <id>` to link a lifecycle step to the observation it
 follows, preserving lineage across the sequence.

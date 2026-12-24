@@ -39,12 +39,55 @@ prog call api list --args '{}'
 Only `http://` and `https://` URLs are accepted. URL fragments and embedded
 credentials are rejected.
 
+The query in `--url` is read as already encoded: `q=a%20b` is stored as `a b`
+and encoded once when the request is sent. An encoded brace (`%7B`, `%7D`) is
+rejected, because a stored value is a template; write `filter={filter}` and
+pass the value with `--args`.
+
+## Credentials
+
+Profiles are stored as plain text, so every `source add-*` command refuses a
+literal credential in the command, its headers, or the URL, and stores nothing.
+The error names the argument or query parameter, not its value. Use one of:
+
+- a CLI or MCP command that reads the credential from an environment variable;
+  it inherits the environment of the `prog` process,
+- a wrapper script that adds the credential,
+- for HTTP, a seed with an `auth` entry, which stores only the variable's name:
+
+```json
+{
+  "kind": "http",
+  "base_url": "https://api.example.test",
+  "auth": [{"name": "api", "env": "API_TOKEN", "header": "Authorization", "format": "Bearer {value}"}],
+  "operations": [{"name": "list", "method": "GET", "path": "/items"}]
+}
+```
+
+```bash
+prog discover api --kind http --seed seed.json
+```
+
+`$NAME`, `${NAME}` and `{placeholder}` are accepted as references. Commands run
+without a shell, so `$NAME` is passed on as written, not expanded. If an
+ordinary argument is refused, add its name to `PROG_REDACTION_ALLOWLIST`.
+`discover --seed` stores a seed as you wrote it and does not check it for
+literal credentials.
+
 `GET` operations are generated as read-only, cacheable, and non-mutating.
 Non-`GET` methods are generated as confirmation-gated and non-cacheable:
 
 ```bash
 prog source add-http api --operation create --method POST --url https://api.example.test/items
 prog call api create --args '{}' --yes
+```
+
+A `{name}` in the URL becomes a required argument. Values are percent-encoded,
+and a path value can never leave its own segment:
+
+```bash
+prog source add-http api --operation get --url 'https://api.example.test/items/{id}?view={view}'
+prog call api get --args '{"id":"42","view":"full"}'
 ```
 
 Pass `--probe` when the generated operation is safe to execute immediately and
@@ -65,6 +108,10 @@ unknown; the generated operation stays fail-closed and requires `--yes`:
 prog source add-cli local --operation inspect -- python3 tool.py
 prog call local inspect --args '{}' --yes
 ```
+
+A `{name}` in an argument is a required argument here too, and stays one argv
+element whatever its value contains. Braces that are not a plain name, such as
+those of a JSON literal, are passed through.
 
 The command is stored as argv, not as a shell string. Shell-backed sources still
 require explicit seed/profile editing because shell trust should be reviewed.
@@ -95,6 +142,20 @@ prog call docs search_docs --args '{"query":"release"}'
 The server is started during discovery so `prog` can record the operations and
 their advertised effect annotations. Operations without proven read-only
 annotations remain confirmation-gated.
+
+| Offered by the server | Operation id | Arguments | Without `--yes` |
+|---|---|---|---|
+| Tool | its name | its `inputSchema` | Only with `readOnlyHint: true` and no contradiction |
+| Resource | `resource:<name>` | none | Yes |
+| Resource template | `resource-template:<name>` | the variables of its URI template | Yes |
+| Prompt | `prompt:<name>` | its declared arguments, as strings | No |
+
+Resources or templates that share a name use their URI in the id instead. A
+template that uses a prefix modifier (`{name:3}`) is listed but not callable.
+
+When a server cannot start or dies during a request, the error carries its exit
+status and its last stderr lines, redacted. A message longer than
+`max_message_bytes` (default 16 MiB) fails the request instead of being cut.
 
 Each MCP operation owns a stdio connection. The seed's `timeout_ms` applies
 separately to initialization, each request, graceful shutdown, and the final
@@ -128,6 +189,43 @@ Incomplete collection also adds a warning. Known-empty stderr has
 `complete: true`, `stop_reason: "eof"`, and `byte_count: 0`; interrupted or
 unavailable collection never claims an empty total.
 
+## MCP Over HTTP
+
+A server that speaks Streamable HTTP is registered with a seed that has `url`
+instead of `command`:
+
+```json
+{
+  "url": "https://mcp.example.test/mcp",
+  "auth": [
+    {"name": "api", "env": "EXAMPLE_TOKEN", "header": "Authorization", "format": "Bearer {value}"}
+  ],
+  "default_headers": {"X-Team": "platform"},
+  "timeout_ms": 30000
+}
+```
+
+```bash
+prog discover remote --kind mcp --seed remote.json
+prog call remote search --args '{"query":"release"}'
+```
+
+`prog` is only ever the client. The rules are those of HTTP sources:
+
+- Credentials come from the environment variables named in `auth`. A URL or
+  `default_headers` entry that contains one is refused before any request. If a
+  variable is not set, the request is sent without that header and says so.
+- Redirects are followed only within the origin, and only when they repeat the
+  same request (307 and 308).
+- `timeout_ms` and `max_message_bytes` bound every request.
+- Every operation is network-backed, so it needs `trust.allow_network`, which
+  discovery sets because the seed names the server. `mcp-task` obeys it too.
+- A tool call is never sent twice. If a session expires or a stream ends
+  without an answer, the call fails and says why.
+
+A server's stderr stays on its own machine, so
+`provenance.adapter.diagnostics.stderr` is `null`.
+
 ## Import Existing Descriptors
 
 `prog discover --import` seeds profiles from descriptors that tools already
@@ -136,26 +234,48 @@ publish. Imports never execute upstream calls during discovery, even if
 
 ```bash
 prog discover api --kind http --seed openapi.json --import openapi
-prog discover schema_api --kind http --seed schema.json --import json-schema
+prog discover old_api --kind http --seed swagger.yaml --import openapi --base-url https://api.example.test/v2
+prog discover item --kind http --seed schema.json --import json-schema --base-url 'https://api.example.test/items/{id}'
 prog discover taskctl --kind cli --seed taskctl.help --import cli-help --command-base taskctl
 ```
 
-Use `--import auto` to detect OpenAPI 3.x or JSON Schema JSON. CLI help imports
-need `--command-base` so the generated profile records the exact executable.
+Use `--import auto` to detect an OpenAPI 3.x, Swagger 2.0, or JSON Schema
+document, in JSON or YAML. CLI help imports need `--command-base` so the
+generated profile records the exact executable.
 
-Imported schemas are bounded by `--max-schema-depth` and preserve `$ref` values
-without dereferencing external documents. Declared schemas are stored as
+**OpenAPI and Swagger.** Optional parameters may be left out of `--args`, and
+are then not sent. References inside the document are followed; a recursive
+schema ends where it repeats. Cookie parameters, form bodies, and the declared
+encoding of array parameters are sent as written. Parameters that share a name
+get separate arguments: the second is prefixed with its location, as in
+`query_id`. Header credentials become `auth` entries read from the environment.
+
+An operation is refused by name, in `warnings`, when it cannot be sent as
+declared: it uploads a file, requires a multipart body, has a parameter defined
+outside the document, or is served by another server than the rest.
+`--base-url` replaces every server the document names, and is needed when it
+names none.
+
+**JSON Schema.** A schema describes a value, not how to get it. Give
+`--base-url` the URL that returns the value, or give `--kind cli
+--command-base` the command that prints it; `{name}` in either is an argument.
+Without one the operation is schema-only: the import says so, and calls are
+refused. Either way it needs `--yes`, because nothing declares the read safe.
+
+Imported schemas are bounded by `--max-schema-depth`; a reference outside the
+document is kept without its content. Declared schemas are stored as
 `declared_output_schema`; later probes or calls learn `output_shape`
 separately, so observations refine priors without overwriting them.
 
 CLI help imports are conservative: parsed commands are not marked read-only,
-are not cacheable, and require `--yes`. MCP tools without `readOnlyHint: true`
-follow the same fail-closed rule in the importer API.
+are not cacheable, and require `--yes`. Subcommands that differ only in
+punctuation get numbered ids. MCP tools without `readOnlyHint: true` follow the
+same fail-closed rule.
 
 ### Graded evidence and confirmation
 
 Importers stamp a graded `evidence_grade` on every derived operation:
-*proven* (HTTP `GET`/`HEAD`/`OPTIONS`; an MCP tool with `readOnlyHint: true`
+*proven* (HTTP `GET`; an MCP tool with `readOnlyHint: true`
 and no contradictory `destructiveHint`; an MCP resource), *assumed* (a JSON
 Schema synthesized op), or *unproven* (non-GET HTTP, MCP tools without a read
 hint, CLI help). Imported read-only operations are **stored** with
@@ -164,7 +284,8 @@ descriptor is *proven* read-only and `trust.auto_upgrade` is enabled (the
 default). So a committed OpenAPI or trusted-MCP source can be explored without
 passing `--yes` on every read-only call, while `assumed`/`unproven` ops stay
 gated. Set `trust.auto_upgrade: false` on a profile to re-gate even *proven*
-read-only ops and restore the strict behavior. See `docs/safety.md` for the
+read-only ops and restore the strict behavior; discovering the source again
+keeps that choice. See `docs/safety.md` for the
 full grade table and the audit location.
 
 ## Generated Output
@@ -178,7 +299,26 @@ Both source-add commands return:
 - `warnings`: confirmation-gating, probe, or discovery warnings
 
 Use `prog discover --seed` when you need advanced seed features such as auth
-refs, headers, templated parameters, shell-backed commands, or MCP servers.
+refs, headers, shell-backed commands, or MCP servers.
+
+## Seed Fields
+
+| Field | Where | Effect |
+|---|---|---|
+| `timeout_ms` | Seed, or one HTTP or CLI operation | Deadline for a whole request or command. |
+| `max_response_bytes` | HTTP seed or operation | Response bytes kept. |
+| `max_stdout_bytes`, `max_stderr_bytes` | CLI seed or operation | Output bytes kept. |
+| `max_content_bytes`, `max_message_bytes`, `max_stderr_bytes` | MCP seed | Result bytes kept, largest message accepted, stderr bytes kept. |
+| `default_headers` | HTTP or MCP URL seed | Headers sent with every request. |
+| `query`, `headers`, `cookies` | HTTP operation | Name to value template. |
+| `json_body` or `form_body` | HTTP operation | Request body, as JSON or form-encoded. |
+| `query_styles` | HTTP operation | How an array argument is written: `repeat` (default), `comma`, `space`, `pipe`, `tab`, or `deep_object` for objects. |
+| `input_schema` | Operation | Arguments. Derived from the `{name}` templates when absent. |
+
+A limit on an operation overrides the seed's. Limits must be positive integers;
+anything else is refused at discovery. A template argument that `input_schema`
+declares but does not require may be left out: the parameter, header, cookie, or
+body field that uses it is then not sent.
 
 An advanced operation may also declare an exact `source_state.path` JSON
 Pointer and optional `expires_at_path`. Selected values are hashed immediately,

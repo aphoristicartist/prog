@@ -1,16 +1,192 @@
 {
-  "format": "junit_xml",
-  "testcases": [
-    {"name": "checkout_total", "classname": "tests.checkout", "time": "0.14", "status": "failed", "failure": "AssertionError: expected 19 got 21", "line_start": 3},
-    {"name": "checkout_empty", "classname": "tests.checkout", "time": "0.02", "status": "passed", "failure": null, "line_start": 8},
-    {"name": "checkout_tax", "classname": "tests.checkout", "time": "0.04", "status": "passed", "failure": null, "line_start": 9}
-  ],
-  "testcase_count": 3,
-  "head": ["<testsuite tests=\"3\" failures=\"1\">", "<testcase name=\"checkout_total\">"],
-  "tail": ["</testcase>", "</testsuite>"],
-  "text": "<testsuite tests=\"3\" failures=\"1\">\n<testcase name=\"checkout_total\" classname=\"tests.checkout\"><failure>AssertionError: expected 19 got 21</failure></testcase>\n<testcase name=\"checkout_empty\" classname=\"tests.checkout\"/>\n<testcase name=\"checkout_tax\" classname=\"tests.checkout\"/>\n</testsuite> repeated raw XML detail repeated raw XML detail repeated raw XML detail repeated raw XML detail repeated raw XML detail repeated raw XML detail repeated raw XML detail repeated raw XML detail",
-  "lines": [{"number": 1, "text": "<testsuite tests=\"3\" failures=\"1\">"}, {"number": 2, "text": "<testcase name=\"checkout_total\"><failure>AssertionError</failure></testcase>"}],
-  "line_count": 5,
-  "byte_count": 700,
-  "utf8_valid": true
+ "byte_count": 1179,
+ "counts": {
+  "passed": 2,
+  "failed": 1,
+  "errors": 1,
+  "skipped": 1,
+  "incomplete": 0
+ },
+ "format": "junit_xml",
+ "head": [
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+  "<testsuites tests=\"5\" failures=\"1\" errors=\"1\">",
+  "<testsuite name=\"checkout\" tests=\"5\" failures=\"1\" errors=\"1\" skipped=\"1\">",
+  "<testcase name=\"checkout_total\" classname=\"tests.checkout\" time=\"0.14\">",
+  "<failure type=\"AssertionError\" message=\"expected 19 got 21\">tests/checkout.py:14: AssertionError",
+  "  frame 0 in tests/checkout.py",
+  "  frame 1 in tests/checkout.py",
+  "  frame 2 in tests/checkout.py",
+  "  frame 3 in tests/checkout.py",
+  "  frame 4 in tests/checkout.py"
+ ],
+ "line_count": 25,
+ "lines": [
+  {
+   "number": 1,
+   "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+  },
+  {
+   "number": 2,
+   "text": "<testsuites tests=\"5\" failures=\"1\" errors=\"1\">"
+  },
+  {
+   "number": 3,
+   "text": "<testsuite name=\"checkout\" tests=\"5\" failures=\"1\" errors=\"1\" skipped=\"1\">"
+  },
+  {
+   "number": 4,
+   "text": "<testcase name=\"checkout_total\" classname=\"tests.checkout\" time=\"0.14\">"
+  },
+  {
+   "number": 5,
+   "text": "<failure type=\"AssertionError\" message=\"expected 19 got 21\">tests/checkout.py:14: AssertionError"
+  },
+  {
+   "number": 6,
+   "text": "  frame 0 in tests/checkout.py"
+  },
+  {
+   "number": 7,
+   "text": "  frame 1 in tests/checkout.py"
+  },
+  {
+   "number": 8,
+   "text": "  frame 2 in tests/checkout.py"
+  },
+  {
+   "number": 9,
+   "text": "  frame 3 in tests/checkout.py"
+  },
+  {
+   "number": 10,
+   "text": "  frame 4 in tests/checkout.py"
+  },
+  {
+   "number": 11,
+   "text": "  frame 5 in tests/checkout.py"
+  },
+  {
+   "number": 12,
+   "text": "  frame 6 in tests/checkout.py"
+  },
+  {
+   "number": 13,
+   "text": "  frame 7 in tests/checkout.py"
+  },
+  {
+   "number": 14,
+   "text": "  frame 8 in tests/checkout.py"
+  },
+  {
+   "number": 15,
+   "text": "  frame 9 in tests/checkout.py"
+  },
+  {
+   "number": 16,
+   "text": "  frame 10 in tests/checkout.py"
+  },
+  {
+   "number": 17,
+   "text": "  frame 11 in tests/checkout.py"
+  },
+  {
+   "number": 18,
+   "text": "</failure>"
+  },
+  {
+   "number": 19,
+   "text": "</testcase>"
+  },
+  {
+   "number": 20,
+   "text": "<testcase name=\"checkout_empty\" classname=\"tests.checkout\" time=\"0.02\"/>"
+  },
+  {
+   "number": 21,
+   "text": "<testcase name=\"checkout_tax\" classname=\"tests.checkout\" time=\"0.04\"><system-out>rounding error: handled</system-out></testcase>"
+  },
+  {
+   "number": 22,
+   "text": "<testcase name=\"checkout_refund\" classname=\"tests.checkout\" time=\"0.01\"><error message=\"NameError: refund\"/></testcase>"
+  },
+  {
+   "number": 23,
+   "text": "<testcase name=\"checkout_later\" classname=\"tests.checkout\"><skipped message=\"failed on CI\"/></testcase>"
+  },
+  {
+   "number": 24,
+   "text": "</testsuite>"
+  },
+  {
+   "number": 25,
+   "text": "</testsuites>"
+  }
+ ],
+ "tail": [
+  "  frame 10 in tests/checkout.py",
+  "  frame 11 in tests/checkout.py",
+  "</failure>",
+  "</testcase>",
+  "<testcase name=\"checkout_empty\" classname=\"tests.checkout\" time=\"0.02\"/>",
+  "<testcase name=\"checkout_tax\" classname=\"tests.checkout\" time=\"0.04\"><system-out>rounding error: handled</system-out></testcase>",
+  "<testcase name=\"checkout_refund\" classname=\"tests.checkout\" time=\"0.01\"><error message=\"NameError: refund\"/></testcase>",
+  "<testcase name=\"checkout_later\" classname=\"tests.checkout\"><skipped message=\"failed on CI\"/></testcase>",
+  "</testsuite>",
+  "</testsuites>"
+ ],
+ "testcase_count": 5,
+ "testcases": [
+  {
+   "name": "checkout_total",
+   "classname": "tests.checkout",
+   "time": "0.14",
+   "status": "failed",
+   "failure": "AssertionError: expected 19 got 21\ntests/checkout.py:14: AssertionError\n  frame 0 in tests/checkout.py\n  frame 1 in tests/checkout.py\n  frame 2 in tests/checkout.py\n  frame 3 in tests/checkout.py\n  frame 4 in tests/checkout.py\n  frame 5 in tests/checkout.py\n  frame 6 in tests/checkout.py\n  frame 7 in tests/checkout.py\n  frame 8 in tests/checkout.py\n  frame 9 in tests/checkout.py\n  frame 10 in tests/checkout.py\n  frame 11 in tests/checkout.py",
+   "error": null,
+   "line_start": 4,
+   "line_end": 19
+  },
+  {
+   "name": "checkout_empty",
+   "classname": "tests.checkout",
+   "time": "0.02",
+   "status": "passed",
+   "failure": null,
+   "error": null,
+   "line_start": 20,
+   "line_end": 20
+  },
+  {
+   "name": "checkout_tax",
+   "classname": "tests.checkout",
+   "time": "0.04",
+   "status": "passed",
+   "failure": null,
+   "error": null,
+   "line_start": 21,
+   "line_end": 21
+  },
+  {
+   "name": "checkout_refund",
+   "classname": "tests.checkout",
+   "time": "0.01",
+   "status": "error",
+   "failure": null,
+   "error": "NameError: refund",
+   "line_start": 22,
+   "line_end": 22
+  },
+  {
+   "name": "checkout_later",
+   "classname": "tests.checkout",
+   "time": null,
+   "status": "skipped",
+   "failure": null,
+   "error": null,
+   "line_start": 23,
+   "line_end": 23
+  }
+ ],
+ "utf8_valid": true
 }

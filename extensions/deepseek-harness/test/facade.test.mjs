@@ -416,7 +416,7 @@ async function transport(t, { mode, pipe = 'stdout', escaped = false }) {
   const value = { schema: 'prog.disclosure', fixture: 'complete response' }
   await writeFile(script, `#!${process.execPath}
 import {spawn} from 'node:child_process'
-import {closeSync, writeFileSync, writeSync} from 'node:fs'
+import {closeSync, renameSync, writeFileSync, writeSync} from 'node:fs'
 const encoded = ${JSON.stringify(JSON.stringify(value))}
 if (process.argv[2] === 'holder') {
   if (${JSON.stringify(mode)} === 'finite') setTimeout(() => process.stdout.write(encoded.slice(encoded.length >> 1)), 150)
@@ -431,7 +431,9 @@ if (process.argv[2] === 'holder') {
   const child = spawn(process.execPath, [${JSON.stringify(script)}, 'holder'], {
     detached: ${JSON.stringify(escaped)}, stdio: ['ignore', ${pipe === 'stdout' ? '1' : "'ignore'"}, ${pipe === 'stderr' ? '2' : "'ignore'"}],
   })
-  writeFileSync(${JSON.stringify(state)}, JSON.stringify({parent:process.pid, holder:child.pid}))
+  // The test reads this file as soon as it exists, so it must appear whole.
+  writeFileSync(${JSON.stringify(`${state}.tmp`)}, JSON.stringify({parent:process.pid, holder:child.pid}))
+  renameSync(${JSON.stringify(`${state}.tmp`)}, ${JSON.stringify(state)})
   if (${JSON.stringify(mode)} === 'input_failure') closeSync(0)
   setTimeout(() => process.exit(0), 10)
 }

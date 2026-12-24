@@ -2,12 +2,13 @@
   "schema": "prog.lens_manifest",
   "id": "junit",
   "match": {"source_id": "observe", "artifact_kind": "junit_xml"},
-  "view": {"limit": 20, "depth": 4, "fields": {"testcases": "/testcases", "count": "/testcase_count", "head": "/head", "tail": "/tail"}},
-  "omit": [{"path": "/text", "reason": "large_string", "detail": "raw JUnit XML remains cursor-expandable", "expandable": true}],
+  "view": {"limit": 20, "depth": 4, "fields": {"counts": "/counts", "count": "/testcase_count", "testcases": "/testcases"}},
+  "omit": [{"path": "/lines", "reason": "long_array", "detail": "raw JUnit XML remains cursor-expandable", "expandable": true}],
   "findings": [
-    {"kind": "junit_failure", "path": "/testcases/*", "confidence": 0.96, "reason": "JUnit testcase contains a failure or error", "title": "JUnit test failure", "severity": "error", "contains_any": ["failed", "error", "failure"]}
+    {"kind": "junit_failure", "path": "/testcases/*", "confidence": 0.96, "reason": "JUnit testcase has the status failed or error", "title": "JUnit test failure", "severity": "error", "contains_any": ["failed", "error"], "contains_in": ["/status"]},
+    {"kind": "junit_incomplete", "path": "/testcases/*", "confidence": 0.9, "reason": "the report ends inside this testcase, so its result is unknown", "title": "JUnit test without a result", "severity": "warning", "contains_any": ["incomplete"], "contains_in": ["/status"]}
   ],
   "next_actions": [{"kind": "evidence", "path": "/testcases/{index}", "reason": "cite the selected failing testcase"}],
   "invariants": ["testcase_findings_reference_parsed_cases", "raw_xml_remains_expandable", "missing_failure_details_are_not_fabricated"],
-  "fixtures": {"positive": ["fixtures/junit-normalized.json"], "negative": ["fixtures/counterexamples/json-items.json"]}
+  "fixtures": {"positive": ["fixtures/junit-normalized.json", "fixtures/junit-incomplete.json"], "negative": ["fixtures/passing/junit.json", "fixtures/counterexamples/json-items.json"]}
 }

@@ -4,115 +4,114 @@ use std::collections::BTreeSet;
 
 use crate::*;
 
-pub(crate) fn collect_paths(
-    value: &Value,
-    path: &str,
-    depth: usize,
-    limit: usize,
-    out: &mut Vec<PathEntry>,
-) -> bool {
-    let mut truncated = false;
-    collect_paths_inner(value, path, depth, limit, out, &mut truncated);
-    truncated
+/// Which bound left paths out of a listing. They need different advice.
+#[derive(Debug, Default, Clone, Copy)]
+struct PathBounds {
+    limit: bool,
+    depth: bool,
 }
 
-fn collect_paths_inner(
-    value: &Value,
-    path: &str,
-    depth: usize,
+/// Lists the paths that match the filters. Filtering happens during the walk,
+/// so that `limit` counts matches and not everything that precedes them.
+struct PathCollector<'a> {
+    filters: &'a PathFilters,
+    omitted: BTreeMap<&'a str, &'a OmittedRegion>,
     limit: usize,
-    out: &mut Vec<PathEntry>,
-    truncated: &mut bool,
-) {
-    if out.len() >= limit {
-        *truncated = true;
-        return;
-    }
+    paths: Vec<PathEntry>,
+    reached: PathBounds,
+}
 
-    out.push(PathEntry {
-        path: path.to_string(),
-        kind: value_kind(value).to_string(),
-        expandable: matches!(value, Value::Array(_) | Value::Object(_)),
-        omitted_reason: None,
-        detail: None,
-        evidence_ref: None,
-    });
-
-    if depth == 0 {
-        if matches!(value, Value::Array(items) if !items.is_empty())
-            || matches!(value, Value::Object(map) if !map.is_empty())
-        {
-            *truncated = true;
+impl<'a> PathCollector<'a> {
+    fn new(filters: &'a PathFilters, omitted: &'a [OmittedRegion], limit: usize) -> Self {
+        Self {
+            filters,
+            omitted: omitted
+                .iter()
+                .map(|region| (region.path.as_str(), region))
+                .collect(),
+            limit,
+            paths: Vec::new(),
+            reached: PathBounds::default(),
         }
-        return;
     }
 
-    match value {
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                if out.len() >= limit {
-                    *truncated = true;
-                    break;
+    fn visit(&mut self, value: &Value, path: &str, depth: usize) {
+        self.offer(
+            path,
+            value_kind(value),
+            value.is_array() || value.is_object(),
+        );
+        let children = match value {
+            Value::Array(items) => items.len(),
+            Value::Object(map) => map.len(),
+            _ => 0,
+        };
+        if children == 0 || self.reached.limit {
+            return;
+        }
+        if depth == 0 {
+            self.reached.depth = true;
+            return;
+        }
+        match value {
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    self.visit(
+                        item,
+                        &prog_core::pointer::push(path, &index.to_string()),
+                        depth - 1,
+                    );
+                    if self.reached.limit {
+                        return;
+                    }
                 }
-                let child_path = prog_core::pointer::push(path, &index.to_string());
-                collect_paths_inner(item, &child_path, depth - 1, limit, out, truncated);
             }
-        }
-        Value::Object(map) => {
-            let mut keys = map.keys().collect::<Vec<_>>();
-            keys.sort();
-            for key in keys {
-                if out.len() >= limit {
-                    *truncated = true;
-                    break;
+            Value::Object(map) => {
+                let mut keys = map.keys().collect::<Vec<_>>();
+                keys.sort();
+                for key in keys {
+                    self.visit(&map[key], &prog_core::pointer::push(path, key), depth - 1);
+                    if self.reached.limit {
+                        return;
+                    }
                 }
-                let child_path = prog_core::pointer::push(path, key);
-                collect_paths_inner(&map[key], &child_path, depth - 1, limit, out, truncated);
             }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn annotate_path_omissions(paths: &mut [PathEntry], omitted: &[OmittedRegion]) {
-    let omitted_by_path = omitted
-        .iter()
-        .map(|region| (region.path.as_str(), region))
-        .collect::<BTreeMap<_, _>>();
-
-    for path in paths {
-        if let Some(region) = omitted_by_path.get(path.path.as_str()) {
-            path.expandable = true;
-            path.omitted_reason = Some(region.reason);
-            path.detail.clone_from(&region.detail);
+            _ => {}
         }
     }
-}
 
-pub(crate) fn append_missing_omitted_paths(
-    paths: &mut Vec<PathEntry>,
-    omitted: &[OmittedRegion],
-    limit: usize,
-) {
-    let mut seen = paths
-        .iter()
-        .map(|path| path.path.clone())
-        .collect::<BTreeSet<_>>();
-    for region in omitted {
-        if paths.len() >= limit {
-            break;
-        }
-        if !seen.insert(region.path.clone()) {
-            continue;
-        }
-        paths.push(PathEntry {
-            path: region.path.clone(),
-            kind: "omitted".to_string(),
-            expandable: true,
-            omitted_reason: Some(region.reason),
-            detail: region.detail.clone(),
+    fn offer(&mut self, path: &str, kind: &str, has_parts: bool) {
+        let region = self.omitted.get(path);
+        let entry = PathEntry {
+            path: path.to_string(),
+            kind: kind.to_string(),
+            expandable: has_parts || region.is_some(),
+            omitted_reason: region.map(|region| region.reason),
+            detail: region.and_then(|region| region.detail.clone()),
             evidence_ref: None,
-        });
+        };
+        if !path_matches_filters(&entry, self.filters) {
+            return;
+        }
+        if self.paths.len() >= self.limit {
+            self.reached.limit = true;
+            return;
+        }
+        self.paths.push(entry);
+    }
+
+    /// Omitted regions that the walk did not reach, for example below `depth`.
+    fn offer_unlisted(&mut self, omitted: &[OmittedRegion]) {
+        let listed = self
+            .paths
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<BTreeSet<_>>();
+        for region in omitted {
+            if !listed.contains(&region.path) {
+                self.offer(&region.path, "omitted", true);
+            }
+        }
     }
 }
 
@@ -186,7 +185,15 @@ fn expansion_next_action(operation: Option<&str>, region: &OmittedRegion) -> Nex
     NextAction {
         kind: action_kind.to_string(),
         operation: operation.map(str::to_string),
-        path: Some(region.path.clone()),
+        // A pattern such as `/items/*/body` cannot be expanded; its first match can.
+        path: Some(
+            region
+                .extra
+                .get("example")
+                .and_then(Value::as_str)
+                .unwrap_or(&region.path)
+                .to_string(),
+        ),
         reason: None,
         scope: None,
         exactness: None,
@@ -250,7 +257,11 @@ struct PathFilters {
     expandable_only: bool,
 }
 
-pub(crate) fn paths_cursor(store: &Store, args: &PathsArgs) -> Result<PathsResponse> {
+pub(crate) fn paths_cursor(
+    store: &Store,
+    args: &PathsArgs,
+    ctx: &InvocationContext,
+) -> Result<PathsResponse> {
     let filters = path_filters(args)?;
     let record = store.get_cursor(&args.cursor)?;
     let mut entry = store
@@ -298,11 +309,12 @@ pub(crate) fn paths_cursor(store: &Store, args: &PathsArgs) -> Result<PathsRespo
         })?;
     let projection = project(target, &PreviewPolicy::default(), &prefix);
     let projected_omitted = projection.omitted.clone();
-    let mut paths = Vec::new();
-    let truncated = collect_paths(target, &prefix, args.depth, args.limit, &mut paths);
-    annotate_path_omissions(&mut paths, &projected_omitted);
-    append_missing_omitted_paths(&mut paths, &projected_omitted, args.limit);
-    paths.retain(|path| path_matches_filters(path, &filters));
+    let mut collector = PathCollector::new(&filters, &projected_omitted, args.limit);
+    collector.visit(target, &prefix, args.depth);
+    collector.offer_unlisted(&projected_omitted);
+    let PathCollector {
+        mut paths, reached, ..
+    } = collector;
     let omitted = projection
         .omitted
         .into_iter()
@@ -316,10 +328,16 @@ pub(crate) fn paths_cursor(store: &Store, args: &PathsArgs) -> Result<PathsRespo
     );
     let age = age_seconds(&entry.created_at)?;
     let mut warnings = Vec::new();
-    if truncated {
+    if reached.limit {
         warnings.push(format!(
             "path listing reached --limit {}; use --prefix to narrow the result",
             args.limit
+        ));
+    }
+    if reached.depth {
+        warnings.push(format!(
+            "path listing stopped at --depth {}; raise it, or use --prefix to start deeper",
+            args.depth
         ));
     }
     let cache = cache_info(CacheStatus::Hit, &entry, Some(age));
@@ -342,7 +360,7 @@ pub(crate) fn paths_cursor(store: &Store, args: &PathsArgs) -> Result<PathsRespo
     )?;
 
     let action_templates = action_templates(&next_actions);
-    Ok(PathsResponse {
+    let mut response = PathsResponse {
         schema: DISCLOSURE_SCHEMA,
         cursor: args.cursor.clone(),
         source_id: record.source_id.clone(),
@@ -355,7 +373,60 @@ pub(crate) fn paths_cursor(store: &Store, args: &PathsArgs) -> Result<PathsRespo
         action_templates,
         cache,
         warnings,
-    })
+    };
+    fit_paths(&mut response, ctx)?;
+    Ok(response)
+}
+
+/// Keep as many entries as the response budget allows, and say how many there
+/// are. Measured in the view that is printed: a compact entry is much smaller.
+fn fit_paths(response: &mut PathsResponse, ctx: &InvocationContext) -> Result<()> {
+    let budget = ctx.max_envelope_bytes();
+    let fits = |response: &PathsResponse| -> Result<bool> {
+        let mut value = serde_json::to_value(response)?;
+        if ctx.view == prog_core::ResponseView::Compact {
+            value = prog_core::compact_view(&value);
+        }
+        Ok(serde_json::to_vec(&value)?.len() <= budget)
+    };
+    if fits(response)? {
+        return Ok(());
+    }
+    // The entries name every omitted region too, so these lists give way first.
+    let regions = response.omitted.len();
+    while response.omitted.len() > 1 && serde_json::to_vec(&response.omitted)?.len() > budget / 4 {
+        response.omitted.truncate(response.omitted.len() / 2);
+    }
+    if response.omitted.len() < regions {
+        response.warnings.push(format!(
+            "listing {} of {regions} omitted regions to fit the response budget; use --omitted-only for the rest",
+            response.omitted.len()
+        ));
+    }
+    let all = std::mem::take(&mut response.paths);
+    let warnings = response.warnings.len();
+    let show = |response: &mut PathsResponse, count: usize| {
+        response.paths = all[..count].to_vec();
+        response.warnings.truncate(warnings);
+        if count < all.len() {
+            response.warnings.push(format!(
+                "showing {count} of {} listed paths to fit the response budget; narrow with --prefix, --field, or --omitted-only",
+                all.len()
+            ));
+        }
+    };
+    let (mut fitting, mut too_many) = (0, all.len() + 1);
+    while too_many - fitting > 1 {
+        let middle = fitting + (too_many - fitting) / 2;
+        show(response, middle);
+        if fits(response)? {
+            fitting = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    show(response, fitting);
+    Ok(())
 }
 
 fn path_filters(args: &PathsArgs) -> Result<PathFilters> {

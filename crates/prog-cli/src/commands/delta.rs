@@ -1,5 +1,6 @@
 //! Immutable-observation delta command.
 
+use super::open_failures::open_failures_after;
 use crate::*;
 
 pub(crate) fn delta_observations(
@@ -131,24 +132,89 @@ pub(crate) fn compare_observation_ids(
             operation: "delta".to_string(),
             reason: format!("unknown subject observation '{subject_id}'"),
         })?;
+    let sources = open_failures_after(store, &baseline)?
+        .failures
+        .into_iter()
+        .find(|failure| failure.observation_id == baseline.observation_id)
+        .map(|failure| failure.sources)
+        .unwrap_or_default();
+    let missing_sources = open_failures_after(store, &subject)?.missing_sources;
+    compare_records(store, &baseline, &subject, &sources, &missing_sources)
+}
+
+/// Compare two records. `sources` are the files the baseline's errors point
+/// at, and `missing_sources` the files that were gone when the subject ran.
+pub(crate) fn compare_records(
+    store: &Store,
+    baseline: &prog_core::ObservationRecord,
+    subject: &prog_core::ObservationRecord,
+    sources: &[String],
+    missing_sources: &[String],
+) -> Result<prog_core::ObservationDelta> {
     let baseline_payload = store.get_payload(&baseline.payload_hash)?;
     let subject_payload = store.get_payload(&subject.payload_hash)?;
-    let baseline_findings = delta_findings_for_observation(&baseline, baseline_payload.as_ref())?;
-    let subject_findings = delta_findings_for_observation(&subject, subject_payload.as_ref())?;
+    let baseline_findings = delta_findings_for_observation(baseline, baseline_payload.as_ref())?;
+    let subject_findings = delta_findings_for_observation(subject, subject_payload.as_ref())?;
     let baseline_tests = baseline_payload
         .as_ref()
         .and_then(|payload| prog_core::TestPopulation::from_payload(payload.as_value()));
     let subject_tests = subject_payload
         .as_ref()
         .and_then(|payload| prog_core::TestPopulation::from_payload(payload.as_value()));
-    Ok(prog_core::compare_observations_with_tests(
-        &baseline,
-        &subject,
+    Ok(prog_core::compare_observations_with_evidence(
+        baseline,
+        subject,
         &baseline_findings,
         &subject_findings,
         baseline_tests.as_ref(),
         subject_tests.as_ref(),
+        &unchecked_sources(
+            baseline_payload.as_ref(),
+            subject_payload.as_ref(),
+            sources,
+            missing_sources,
+        ),
     ))
+}
+
+/// An error is not fixed because the file it was in is gone. A lint report
+/// has nothing but files to go by, so there every one must be known.
+fn unchecked_sources(
+    baseline: Option<&prog_core::PersistedPayload>,
+    subject: Option<&prog_core::PersistedPayload>,
+    sources: &[String],
+    missing_sources: &[String],
+) -> Vec<String> {
+    let cwd = std::env::current_dir().ok();
+    let mut reasons = sources
+        .iter()
+        .filter(|source| missing_sources.contains(source))
+        .map(|source| {
+            let shown = cwd
+                .as_deref()
+                .and_then(|cwd| Path::new(source).strip_prefix(cwd).ok())
+                .unwrap_or(Path::new(source));
+            format!("{} had the error and no longer exists", shown.display())
+        })
+        .collect::<Vec<_>>();
+    if let Some(baseline) = baseline.map(prog_core::PersistedPayload::as_value)
+        && baseline.get("runs").is_some()
+    {
+        let failed = prog_core::failed_sources(baseline);
+        if failed.unlocated || sources.len() < failed.paths.len() {
+            reasons.push(
+                "the baseline report has errors in files that could not be located".to_string(),
+            );
+        }
+        // A JUnit report's own reason is a warning of its test population.
+        if let Some(unproven) = subject
+            .and_then(|subject| subject.as_value().pointer("/report/unproven"))
+            .and_then(Value::as_str)
+        {
+            reasons.push(format!("subject provider: {unproven}"));
+        }
+    }
+    reasons
 }
 
 fn delta_findings_for_observation(
@@ -173,11 +239,18 @@ fn delta_findings_for_observation(
             ..FindingOptions::default()
         },
     )?;
+    // Every failing line of one text has the same path, and a reference hashes
+    // the whole value there. Hashing it once per line would be quadratic.
+    let mut references = std::collections::HashMap::new();
     for finding in &mut findings {
+        if let Some(reference) = references.get(&finding.path) {
+            finding.evidence_ref = Some(prog_core::EvidenceRef::clone(reference));
+            continue;
+        }
         let Some(value) = prog_core::pointer::get(payload.as_value(), &finding.path)? else {
             continue;
         };
-        finding.evidence_ref = Some(evidence_ref(EvidenceRefInput {
+        let reference = evidence_ref(EvidenceRefInput {
             source_id: &observation.source_id,
             operation: &observation.operation,
             cursor: None,
@@ -188,7 +261,9 @@ fn delta_findings_for_observation(
             cache: None,
             omitted: &[],
             redacted_paths: 0,
-        }));
+        });
+        references.insert(finding.path.clone(), reference.clone());
+        finding.evidence_ref = Some(reference);
     }
     Ok(findings)
 }

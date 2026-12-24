@@ -19,6 +19,7 @@ use std::{
 use crate::commands::{
     final_message, harness_log,
     receipt::{Baseline, comparison_baseline, receipt_report},
+    shell_words::simple_commands,
     shim::{PENDING_RECEIPTS_DIR, default_shim_dir, project_store_dir, shim_env, shim_install},
 };
 use crate::*;
@@ -213,11 +214,22 @@ fn post_tool_use(input: &Value, store_dir: &Path, host: Host) -> Option<String> 
     }
     match (receipts, uncaptured) {
         (Some((_, text)), _) => Some(text),
+        // A run still going in the background has no capture yet. Its receipt
+        // comes with a later tool call.
+        (None, Some(_)) if runs_in_background(input) => None,
         (None, Some(route)) => Some(format!(
             "prog: no capture for this test command (`{route}`): it ran outside prog's shims, or the run could not be recorded, so there is no verdict"
         )),
         (None, None) => None,
     }
+}
+
+/// Whether the shell command was started in, or moved to, the background.
+fn runs_in_background(input: &Value) -> bool {
+    input.pointer("/tool_input/run_in_background") == Some(&Value::Bool(true))
+        || input
+            .pointer("/tool_response/backgroundTaskId")
+            .is_some_and(|id| !id.is_null())
 }
 
 const UNCAPTURED_SUFFIX: &str = ".uncaptured";
@@ -301,80 +313,182 @@ fn pending_receipts(store_dir: &Path) -> Option<(Vec<Value>, String)> {
     Some((records, report.text))
 }
 
-/// The test runner a shell command invokes, read from its words: used only
-/// to say that no capture happened, never to produce a verdict, so a miss
-/// costs nothing and a false match only adds a notice.
+/// The test runner a shell command executes. It says that no capture
+/// happened and makes the stop gate stand aside, so text that only mentions a
+/// runner, and calls that run no test (`--version`, `--list`), must not match:
+/// a false match would disarm the gate after a failing run.
 fn test_route(command: &str) -> Option<String> {
-    command
-        .split(['\n', ';', '|', '&', '(', ')'])
-        .find_map(|segment| route_of_words(&segment.split_whitespace().collect::<Vec<_>>()))
+    simple_commands(command)
+        .iter()
+        .find_map(|words| route_of_words(&words.iter().map(String::as_str).collect::<Vec<_>>()))
+}
+
+/// Commands that run the command given in their arguments: the flags that
+/// take a separate value, and how many operands come before that command.
+const WRAPPERS: &[(&str, &[&str], usize)] = &[
+    ("env", &["-u", "--unset", "-C", "--chdir"], 0),
+    ("time", &["-o", "-f"], 0),
+    ("command", &[], 0),
+    ("builtin", &[], 0),
+    ("exec", &["-a"], 0),
+    ("nohup", &[], 0),
+    ("setsid", &[], 0),
+    ("caffeinate", &["-t", "-w"], 0),
+    ("stdbuf", &["-i", "-o", "-e"], 0),
+    ("nice", &["-n", "--adjustment"], 0),
+    ("sudo", &["-u", "-g", "-C", "-h", "-p", "-D"], 0),
+    ("timeout", &["-k", "--kill-after", "-s", "--signal"], 1),
+    ("gtimeout", &["-k", "--kill-after", "-s", "--signal"], 1),
+    (
+        "xargs",
+        &["-n", "-P", "-I", "-L", "-s", "-d", "-E", "-a"],
+        0,
+    ),
+];
+
+/// Drop variable assignments and wrapper commands from the front. `None` when
+/// the wrapper only looks a command up (`command -v pytest`).
+fn unwrap_command<'a>(mut words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let assignment = |word: &str| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    };
+    loop {
+        while words.first().is_some_and(|word| assignment(word)) {
+            words = &words[1..];
+        }
+        let name = Path::new(words.first()?).file_name()?.to_str()?;
+        let Some((_, valued, operands)) = WRAPPERS.iter().find(|(wrapper, ..)| *wrapper == name)
+        else {
+            return Some(words);
+        };
+        words = &words[1..];
+        while let Some(flag) = words.first().filter(|word| word.starts_with('-')) {
+            if name == "command" && matches!(*flag, "-v" | "-V") {
+                return None;
+            }
+            let skipped = if valued.contains(flag) { 2 } else { 1 };
+            words = words.get(skipped..)?;
+        }
+        words = words.get(*operands..)?;
+    }
 }
 
 fn route_of_words(words: &[&str]) -> Option<String> {
-    let mut words = words
-        .iter()
-        .map(|word| word.trim_matches(|ch| matches!(ch, '"' | '\'')))
-        .skip_while(|word| {
-            (word.contains('=') && !word.starts_with('-'))
-                || matches!(
-                    *word,
-                    "env" | "time" | "command" | "exec" | "nohup" | "caffeinate"
-                )
-        });
-    let program = Path::new(words.next()?).file_name()?.to_str()?.to_string();
-    let rest = words.collect::<Vec<_>>();
-    let first = rest
-        .iter()
-        .find(|word| !word.starts_with(['-', '+']))
-        .copied();
+    let words = unwrap_command(words)?;
+    let program = Path::new(words.first()?).file_name()?.to_str()?;
+    let rest = &words[1..];
+    // Position of the first argument that is neither a flag nor a toolchain.
+    let first_at = rest.iter().position(|word| !word.starts_with(['-', '+']));
+    let first = first_at.map(|at| rest[at]);
+    let after_first = first_at.map_or(&[][..], |at| &rest[at + 1..]);
     let runner = |word: &str| matches!(word, "jest" | "vitest" | "playwright" | "mocha");
     let python = program == "python"
         || program
             .strip_prefix("python3")
             .is_some_and(|minor| minor.is_empty() || minor.starts_with('.'));
-    match program.as_str() {
-        "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "ctest" => Some(program),
-        "playwright" if first == Some("test") => Some("playwright test".into()),
+    let (route, tool, args) = match program {
+        "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "ctest" => {
+            (program.to_string(), program, rest)
+        }
+        "playwright" => (format!("playwright {}", first?), program, rest),
         "cargo" if matches!(first, Some("test" | "nextest" | "bench")) => {
-            Some(format!("cargo {}", first?))
+            (format!("cargo {}", first?), first?, after_first)
         }
-        "go" | "deno" | "bun" if first == Some("test") => Some(format!("{program} test")),
-        "npm" | "pnpm" | "yarn" | "bun" => match first {
-            Some("test" | "t") => Some(format!("{program} test")),
-            Some("run" | "run-script") => rest
-                .iter()
-                .find(|word| !word.starts_with('-') && **word != "run" && **word != "run-script")
-                .filter(|script| script.starts_with("test") || script.contains("e2e"))
-                .map(|script| format!("{program} run {script}")),
-            Some("exec" | "x" | "dlx") => rest
-                .iter()
-                .find(|word| !matches!(**word, "exec" | "x" | "dlx") && !word.starts_with('-'))
-                .filter(|tool| runner(tool))
-                .map(|tool| format!("{program} exec {tool}")),
-            Some(tool) if program != "npm" && runner(tool) => Some(format!("{program} {tool}")),
-            _ => None,
+        "go" | "deno" if first == Some("test") => (format!("{program} test"), program, after_first),
+        "npm" | "pnpm" | "yarn" | "bun" => match first? {
+            "test" | "t" => (format!("{program} test"), "script", after_first),
+            "run" | "run-script" => {
+                let at = after_first.iter().position(|word| !word.starts_with('-'))?;
+                let script = after_first[at];
+                if !(script.starts_with("test") || script.contains("e2e")) {
+                    return None;
+                }
+                (
+                    format!("{program} run {script}"),
+                    "script",
+                    &after_first[at + 1..],
+                )
+            }
+            "exec" | "x" | "dlx" => {
+                let at = after_first.iter().position(|word| !word.starts_with('-'))?;
+                let tool = after_first[at];
+                (
+                    format!("{program} exec {tool}"),
+                    Some(tool).filter(|tool| runner(tool))?,
+                    &after_first[at + 1..],
+                )
+            }
+            tool if program != "npm" && runner(tool) => {
+                (format!("{program} {tool}"), tool, after_first)
+            }
+            _ => return None,
         },
-        "npx" | "bunx" | "pnpx" => first
-            .filter(|tool| runner(tool))
-            .map(|tool| format!("{program} {tool}")),
+        "npx" | "bunx" | "pnpx" => {
+            let tool = first.filter(|tool| runner(tool))?;
+            (format!("{program} {tool}"), tool, after_first)
+        }
         "uv" | "poetry" if first == Some("run") => {
-            let index = rest.iter().position(|word| *word == "run")?;
-            route_of_words(
-                &rest[index + 1..]
-                    .iter()
-                    .copied()
-                    .filter(|word| !word.starts_with("--"))
-                    .collect::<Vec<_>>(),
-            )
+            let at = after_first
+                .iter()
+                .position(|word| !word.starts_with("--"))?;
+            return route_of_words(&after_first[at..]);
         }
-        "node" if rest.contains(&"--test") => Some("node --test".into()),
+        "node" if rest.contains(&"--test") => ("node --test".to_string(), program, rest),
         _ if python => {
-            let index = rest.iter().position(|word| *word == "-m")?;
-            rest.get(index + 1)
-                .filter(|module| matches!(**module, "pytest" | "unittest"))
-                .map(|module| format!("{program} -m {module}"))
+            let at = rest.iter().position(|word| *word == "-m")?;
+            let module = rest
+                .get(at + 1)
+                .filter(|module| matches!(**module, "pytest" | "unittest"))?;
+            (format!("{program} -m {module}"), *module, &rest[at + 2..])
         }
-        _ => None,
+        _ => return None,
+    };
+    runs_tests(tool, args).then_some(route)
+}
+
+/// Whether these arguments make the runner execute tests, rather than print
+/// its version or help, list the tests, or only compile them.
+fn runs_tests(tool: &str, args: &[&str]) -> bool {
+    let own = args
+        .iter()
+        .position(|arg| *arg == "--")
+        .map_or(args, |end| &args[..end]);
+    let any = |args: &[&str], flags: &[&str]| {
+        args.iter()
+            .any(|arg| flags.contains(&arg.split('=').next().unwrap_or(arg)))
+    };
+    if any(own, &["--version", "--help", "-h"]) {
+        return false;
+    }
+    let subcommand = own.iter().find(|arg| !arg.starts_with('-')).copied();
+    match tool {
+        "pytest" | "py.test" => !any(
+            own,
+            &[
+                "-V",
+                "--collect-only",
+                "--co",
+                "--fixtures",
+                "--fixtures-per-test",
+                "--markers",
+                "--setup-plan",
+            ],
+        ),
+        "test" | "bench" => !any(own, &["--no-run", "-V"]) && !any(args, &["--list"]),
+        "nextest" => matches!(subcommand, Some("run" | "r")) && !any(own, &["--no-run"]),
+        "go" => !any(own, &["-c", "-list", "--list", "-n"]),
+        "deno" => !any(own, &["--no-run"]),
+        "jest" => !any(own, &["-v", "--listTests", "--showConfig", "--clearCache"]),
+        "vitest" => !any(own, &["-v"]) && !matches!(subcommand, Some("list" | "init")),
+        "playwright" => subcommand == Some("test") && !any(own, &["-V", "--list"]),
+        "mocha" => !any(own, &["-V", "--dry-run", "--list-files"]),
+        "ctest" => !any(own, &["-N", "--show-only"]),
+        _ => true,
     }
 }
 
@@ -597,7 +711,9 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
     // named: otherwise a narrower rerun would clear them (#303).
     let open_failures = judged_test
         .map(|judged| {
-            let mut failing = BTreeMap::new();
+            // Each open failure with the run it is from: a rebuilt test binary
+            // or an importable file does not repeat its id.
+            let mut failing = BTreeMap::<String, std::rc::Rc<TestPopulation>>::new();
             for (_, payload, kind) in runs[judged..].iter().rev() {
                 if *kind != RunKind::Test {
                     continue;
@@ -605,22 +721,15 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
                 let Some(population) = TestPopulation::from_payload(payload.as_value()) else {
                     continue;
                 };
-                for (id, status) in population.tests {
-                    match status.as_str() {
-                        "failed" | "error" => {
-                            failing.insert(id, true);
-                        }
-                        "passed" => {
-                            failing.insert(id, false);
-                        }
-                        _ => {}
+                let population = std::rc::Rc::new(population);
+                failing.retain(|id, origin| population.status_of(id, origin) != Some("passed"));
+                for (id, status) in &population.tests {
+                    if matches!(status.as_str(), "failed" | "error") {
+                        failing.insert(id.clone(), std::rc::Rc::clone(&population));
                     }
                 }
             }
-            failing
-                .into_iter()
-                .filter_map(|(id, open)| open.then_some(id))
-                .collect::<Vec<_>>()
+            failing.into_keys().collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let failing_tests = judged_test

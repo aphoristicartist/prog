@@ -1,0 +1,111 @@
+{
+ "combined": [
+  {
+   "index": 0,
+   "stream": "stdout",
+   "text": "test_a.py::test_error_when_login_failed PASSED\ntest_a.py::test_raises_exception PASSED\n=== 2 passed in 0.01s ===",
+   "byte_count": 113
+  }
+ ],
+ "command": {
+  "capture_id": "passing_pytest",
+  "argv": [
+   "pytest",
+   "test"
+  ],
+  "argv_count": 2,
+  "cwd": "/work/repo",
+  "started_at": "2026-07-06T12:00:00.000Z",
+  "ended_at": "2026-07-06T12:00:00.000Z",
+  "duration_ms": 100,
+  "success": true,
+  "exit_code": 0,
+  "signal": null,
+  "timed_out": false,
+  "cancelled": false,
+  "spawn_error": null,
+  "out": null
+ },
+ "failure_sections": [],
+ "format": "run",
+ "provider": {
+  "schema": "prog.coding_provider",
+  "provider": "pytest.v1",
+  "input_format": "pytest_text",
+  "match_confidence": 0.96,
+  "complete": true,
+  "selection": {
+   "scopes": [
+    "pytest:all"
+   ],
+   "exhaustive": true
+  },
+  "limits": {
+   "max_input_bytes": 1048576,
+   "max_lines": 10000,
+   "max_items": 512,
+   "max_output_bytes": 1048576,
+   "input_bytes": 112,
+   "lines_examined": 3,
+   "items_emitted": 2,
+   "output_bytes": 388,
+   "bound_hit": false
+  },
+  "normalized": {
+   "tests": [
+    {
+     "node_id": "test_a.py::test_error_when_login_failed",
+     "status": "passed",
+     "evidence_stream": "stdout",
+     "evidence_line": 1
+    },
+    {
+     "node_id": "test_a.py::test_raises_exception",
+     "status": "passed",
+     "evidence_stream": "stdout",
+     "evidence_line": 2
+    }
+   ],
+   "summary_seen": true,
+   "counts": {
+    "passed": 2,
+    "failed": 0,
+    "error": 0,
+    "skipped": 0,
+    "xfailed": 0,
+    "xpassed": 0,
+    "executed": 2
+   },
+   "early_terminated": false,
+   "targets": [],
+   "names_every_test_that_ran": true
+  },
+  "warnings": []
+ },
+ "stderr": {
+  "format": "text",
+  "text": "",
+  "head": [],
+  "tail": [],
+  "line_count": 0,
+  "byte_count": 0,
+  "captured_bytes": 0,
+  "truncated": false,
+  "utf8_valid": true
+ },
+ "stdout": {
+  "format": "text",
+  "text": "test_a.py::test_error_when_login_failed PASSED\ntest_a.py::test_raises_exception PASSED\n=== 2 passed in 0.01s ===",
+  "head": [
+   "test_a.py::test_error_when_login_failed PASSED",
+   "test_a.py::test_raises_exception PASSED",
+   "=== 2 passed in 0.01s ==="
+  ],
+  "tail": [],
+  "line_count": 3,
+  "byte_count": 113,
+  "captured_bytes": 113,
+  "truncated": false,
+  "utf8_valid": true
+ }
+}

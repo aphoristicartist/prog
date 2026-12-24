@@ -25,5 +25,5 @@
   ],
   "next_actions": [{"kind": "evidence", "path": "/resource_changes/{index}", "reason": "cite the exact resource change before applying it"}],
   "invariants": ["destructive_actions_come_from_the_plan_action_list", "prior_and_planned_state_remain_expandable", "missing_change_fields_are_not_fabricated"],
-  "fixtures": {"positive": ["fixtures/terraform-plan.json"], "negative": ["fixtures/counterexamples/json-items.json"]}
+  "fixtures": {"positive": ["fixtures/terraform-plan.json"], "negative": ["fixtures/passing/terraform-plan.json", "fixtures/counterexamples/json-items.json"]}
 }

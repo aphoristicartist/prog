@@ -18,7 +18,7 @@ eval "$(prog shim env --project "$PWD" --shell)"
 
 `prog shim install` writes a two-line `sh` script per tool (`cargo`, `pytest`,
 `py.test`, `go`, `npm`, `pnpm`, `yarn`, `bun`, `deno`, `jest`, `vitest`,
-`playwright`, `tsc`, `ruff`, `biome`, `uv`, and `npx`, `python3`, `python`
+`playwright`, `tsc`, `ruff`, `biome`, `uv`, and `npx`, `node`, `python3`, `python`
 when the real tool exists; `--tool` picks others, and
 `PROG_SHIM_SKIP=python,python3` leaves defaults out and removes their shims):
 
@@ -79,15 +79,23 @@ possible follow-up.
   `npx playwright test`, `pnpm exec vitest`, `npm x jest`, `pnpm vitest`,
   `yarn jest`, and `python3 -m pytest|unittest`. Their nested runner never
   sees its own shim.
-- `python`, `python3`, and `npx` are shimmed by default only when the real
+- The call ends when the tool exits. A background process that still holds
+  stdout or stderr half a second later (a dev server a test left running) keeps
+  a working stream through a small detached relay, but its later output is not
+  recorded, so that capture is incomplete and proves nothing absent.
+- A stream that is a terminal stays one: the tool gets a pseudo-terminal of the
+  same size, so colours and progress output are unchanged. Colour codes stay in
+  the stored text and are ignored when results are parsed.
+- `python`, `python3`, `node`, and `npx` are shimmed by default only when the real
   tool exists, so `command -v python` still fails where there is no
   `python`. A shim adds a fixed cost to every call, including shebang scripts
   and test-suite subprocesses: on an Apple Silicon Mac under load, a shimmed
   `/usr/bin/true` took 19.2 ms against 2.0 ms direct (about 7 ms of it is
   starting `/bin/sh`), and `python3 -c pass` 38.0 ms against 29.6 ms
-  (hyperfine, 300 runs). Only `python -m pytest`, `python -m unittest`, and
-  `npx jest|vitest|playwright test` are captured; every other call is
-  `exec`ed unchanged. `PROG_SHIM_SKIP=python,python3,npx` opts out.
+  (hyperfine, 300 runs). Only `python -m pytest`, `python -m unittest`,
+  `node --test`, and `npx jest|vitest|playwright test` are captured; every
+  other call is `exec`ed unchanged. `PROG_SHIM_SKIP=python,python3,node,npx`
+  opts out.
 - Some runs can never reach a PATH shim: a command that sets its own `PATH`
   (`PATH=/opt/node/bin:$PATH npm test`), a tool started by absolute or
   relative path (`.venv/bin/pytest`, `./node_modules/.bin/vitest`), and a
@@ -143,11 +151,54 @@ prog: `cargo clippy -- -D warnings` · exit 101 · full output kept (17 lines)
 first error: src/lib.rs:1:20: error: writing `&Vec` instead of `&[_]` involves a new object where a slice wi…
 ```
 
+`full output kept` is printed only when it is true. A capture that hit its byte
+limit says `output cut off, 400 lines kept`.
+
+A generated report gets the same receipt. For a JUnit report it counts the
+cases and names the failed ones; for SARIF it shows the first result at level
+`error`. Both are `failing`, as is any report whose command failed:
+
+```text
+prog: `bun test` · exit 1 · 1 passed, 1 failed: a.test.ts > adds
+evidence: prog evidence pc1_… --path /testcases/0
+```
+
+[Recipes](modern-toolchain-recipes.md#comparing-report-runs) says when a later
+report can prove the fix. An artifact given to `prog observe` has no command
+behind it, so it can show a failure but never prove a fix.
+
 `verdict` is `failing`, `fixed`, `not_proven`, or `clean`. `fixed` requires the
 delta's absence proof, including the test-population rule in
 [delta.md](delta.md): a clean rerun after deleting, skipping, or ignoring the
-failing test is `not_proven`. On a real Rust project the receipts above were
+failing test is `not_proven`. A run in which a test binary started and never
+finished its report is `not_proven` too, even with exit 0 and no earlier
+failure. On a real Rust project the receipts above were
 208–287 bytes; the envelopes for the same runs were 8.6–13 KB.
+
+### Failures stay open
+
+Each run remembers which earlier failures of the same command no run has
+proven fixed. A passing run that proves the newest one fixed but not an older
+one is compared with the older one:
+
+```text
+prog: `cargo test --no-fail-fast` · exit 0 · 3 passed, 0 failed · full output kept (9 lines)
+vs earlier failing run: NOT PROVEN (baseline-failing tests did not run again in the subject: calc adds (missing))
+```
+
+So neither rerunning a command nor fixing something else closes a failure
+whose test was deleted, renamed, or skipped, or whose file is gone. It closes
+when a run names the test passing, or when the file is back and the run
+passes. The same holds for quiet pytest, unittest, and `go test` output; the
+same command with `-v` settles it.
+
+A failure that nothing shows to be missing is let go after eight more runs:
+a timeout or crash that no test owns, a test that passes by name in runs that
+prove less for another reason (fewer tests ran, `-- --nocapture`), or a runner
+whose text output never names passing tests.
+
+There is no command to accept an intended deletion. `prog cache purge --all`
+forgets the project's history, and with it every open failure.
 
 ## Claude Code plugin
 
@@ -158,8 +209,8 @@ input on stdin:
 | Event | What happens |
 |---|---|
 | `SessionStart` | Installs shims, appends `PATH` and a per-project `PROG_DIR` to `CLAUDE_ENV_FILE`, records when the session first started (resume and compaction keep that time, so earlier runs stay gated). The store lives under `~/.local/state/prog/projects/`, outside the project, so captures never count as workspace changes. |
-| `PostToolUse` / `PostToolUseFailure` (Bash) | Adds pending receipts as `additionalContext`. When the command ran a known test runner but no shim captured it (an explicit `.venv/bin/…` path, a `PATH` the command set itself, `npx`/`python -m` without those shims, or a store that could not be written), it says so instead: `prog: no capture for this test command (…)`, so there is no verdict. The runner is recognized from the command's words only to word that notice, never for a verdict. Several hooks for one tool call (`tool_use_id`) report once. The tool output itself is never changed. |
-| `Stop` (opt-in) | When the `stop_gate` plugin setting is on, blocks once if this session's newest test run is failing or not proven, if a file's content changed after that run passed, or if the newest lint run (or a build run newer than every test run) is failing. Only the newest run of each kind counts, so a later broader pass supersedes an older narrow failure; but a test that failed earlier in the session stays open until a later run names it passing, so a narrower or quiet rerun cannot clear it (`test_unresolved`). After a revert check (the suite rerun on stashed or reverted code), the newest run on exactly the current content decides. It never blocks on missing evidence (files changed, no run captured), because tests may have run outside the shims, and staging or committing what was tested is not a change. It stands aside when the final message already says the tests are failing, unproven, or were not run, and when a test command ran outside the shims after the newest captured run. When the final message claims success that the evidence contradicts (tests pass or fixed over a failing or stale run; *fixed* over `NOT PROVEN`), the block quotes the claim; `stop_hook_active` lets the next stop through, and if the agent still makes the claim, the user sees a `systemMessage` warning instead. Claim matching is a deterministic phrase list that ignores code, quotes, hedges, CI claims, and tallies with failures or of non-tests. |
+| `PostToolUse` / `PostToolUseFailure` (Bash) | Adds pending receipts as `additionalContext`. When the command ran a known test runner but no shim captured it (an explicit `.venv/bin/…` path, a `PATH` the command set itself, `npx`/`python -m` without those shims, or a store that could not be written), it says so instead: `prog: no capture for this test command (…)`, so there is no verdict. The runner is recognized from the commands the shell line actually runs, never for a verdict: quoted text, comments, and here-documents do not count, nor do calls that run no test (`--version`, `--collect-only`, `--no-run`, `--list`). A command still running in the background gets no notice; its receipt comes with a later tool call. Several hooks for one tool call (`tool_use_id`) report once. The tool output itself is never changed. |
+| `Stop` (opt-in) | When the `stop_gate` plugin setting is on, blocks once if this session's newest test run is failing or not proven, if a file's content changed after that run passed, or if the newest lint run (or a build run newer than every test run) is failing. Only the newest run of each kind counts, so a later broader pass supersedes an older narrow failure; but a test that failed earlier in the session stays open until a later run names it passing, so a narrower or quiet rerun cannot clear it (`test_unresolved`). After a revert check (the suite rerun on stashed or reverted code), the newest run on exactly the current content decides. It never blocks on missing evidence (files changed, no run captured), because tests may have run outside the shims, and staging or committing what was tested is not a change (losing or gaining the executable bit is). It stands aside when the final message already says the tests are failing, unproven, or were not run, and when a test command ran outside the shims after the newest captured run. When the final message claims success that the evidence contradicts (tests pass or fixed over a failing or stale run; *fixed* over `NOT PROVEN`), the block quotes the claim; `stop_hook_active` lets the next stop through, and if the agent still makes the claim, the user sees a `systemMessage` warning instead. Claim matching is a deterministic phrase list that ignores code, quotes, hedges, CI claims, and tallies with failures or of non-tests. |
 
 ### Decision log
 

@@ -114,14 +114,10 @@ fn render_hints_uses_json_pointers_wildcards_and_optional_suffixes() {
 
     let hints = render_hints(&shape, "");
     assert_eq!(hints["/items/*/state"], "\"closed\" | \"open\"");
-    assert_eq!(
-        hints["/items/*/body~1text"],
-        "\"hidden\", optional, rarely present"
-    );
-    assert_eq!(
-        hints["/items/*/owner~0name"],
-        "\"alice\", optional, rarely present"
-    );
+    // One of the two items has these fields. That is not "rare", and a shape
+    // does not count how many do.
+    assert_eq!(hints["/items/*/body~1text"], "\"hidden\", optional");
+    assert_eq!(hints["/items/*/owner~0name"], "\"alice\", optional");
     assert_eq!(hints["/items/*"], "object, rest unknown");
 }
 

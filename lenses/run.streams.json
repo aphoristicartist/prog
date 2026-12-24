@@ -63,6 +63,7 @@
       "fixtures/run-success.json"
     ],
     "negative": [
+      "fixtures/passing/run.failures.json",
       "fixtures/counterexamples/json-items.json"
     ]
   }

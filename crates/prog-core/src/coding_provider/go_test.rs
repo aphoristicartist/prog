@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use super::verification::Completion;
 use super::{
-    CodingProviderResult, InputLine, MAX_PROVIDER_ITEMS, NormalizedTest, bounded_text,
-    provider_result,
+    CodingProviderResult, FAILED_SOURCES, InputLine, MAX_PROVIDER_TESTS, NormalizedTest,
+    bounded_text, provider_result,
 };
 use crate::SelectionCoverage;
 
@@ -87,6 +87,19 @@ fn flag_name(arg: &str) -> Option<(&str, Option<&str>)> {
         .split_once('=')
         .map_or((flag, None), |(name, value)| (name, Some(value)));
     Some((name.strip_prefix("test.").unwrap_or(name), value))
+}
+
+/// `-v`, which prints each test and selects none.
+pub(super) fn is_verbosity(arg: &str) -> bool {
+    matches!(
+        flag_name(arg),
+        Some(("v", None | Some("true" | "false" | "1" | "0")))
+    )
+}
+
+/// Whether the next argument is this flag's value.
+pub(super) fn takes_value(arg: &str) -> bool {
+    matches!(flag_name(arg), Some((name, None)) if VALUE_FLAGS.contains(&name))
 }
 
 fn enabled(value: Option<&str>) -> bool {
@@ -185,6 +198,8 @@ struct Parsed {
     /// Tests that started (`=== RUN`, `run`) without a result.
     unfinished_tests: BTreeSet<String>,
     build_failed: bool,
+    /// Files named by build and vet errors, as printed.
+    failed_sources: BTreeSet<String>,
     /// Packages whose result says they never built (`[build failed]`,
     /// `[setup failed]`, or a JSON `FailedBuild`), so none of their tests ran.
     unbuilt_packages: BTreeSet<String>,
@@ -192,6 +207,9 @@ struct Parsed {
     no_tests_to_run: bool,
     /// Test results seen after the last package result (text output).
     trailing_results: bool,
+    /// Verbose results of tests that had not started, or had already ended:
+    /// a test printed them.
+    printed_results: bool,
     malformed: bool,
     verbose: bool,
     bound_hit: bool,
@@ -206,7 +224,7 @@ impl Parsed {
             }
             return;
         }
-        if self.records.len() >= MAX_PROVIDER_ITEMS {
+        if self.records.len() >= MAX_PROVIDER_TESTS {
             self.bound_hit = true;
             return;
         }
@@ -228,6 +246,7 @@ impl Parsed {
         !self.packages.is_empty()
             && !self.malformed
             && !self.trailing_results
+            && !self.printed_results
             && self.unfinished_packages.is_empty()
             && self.unfinished_tests.is_empty()
             && self.packages.iter().all(|(package, result)| {
@@ -303,10 +322,15 @@ fn parse_text(lines: &[InputLine<'_>]) -> Parsed {
     let mut started: BTreeSet<String> = BTreeSet::new();
     let mut last_log: BTreeMap<String, String> = BTreeMap::new();
     let mut current: Option<String> = None;
+    let mut in_build_errors = false;
     for (index, line) in lines.iter().enumerate() {
         let text = line.text;
         if text.starts_with("panic: ") {
             parsed.panicked = true;
+        }
+        in_build_errors = text.starts_with("# ") || in_build_errors && !text.starts_with("FAIL");
+        if in_build_errors && let Some(source) = build_error_source(text) {
+            parsed.failed_sources.insert(source.to_string());
         }
         if let Some(name) = text.strip_prefix("=== RUN ") {
             let name = name.trim();
@@ -323,7 +347,13 @@ fn parse_text(lines: &[InputLine<'_>]) -> Parsed {
             continue;
         }
         if let Some((status, name)) = result_line(text) {
-            started.remove(name);
+            // Only a failure is reported without `=== RUN`, by a quiet run.
+            if !started.remove(name) && (parsed.verbose || status != Status::Failed) {
+                parsed.printed_results = true;
+                if status != Status::Failed {
+                    continue;
+                }
+            }
             // Verbose output logs before the result; quiet output after it.
             let message = (status == Status::Failed)
                 .then(|| {
@@ -380,6 +410,15 @@ fn parse_text(lines: &[InputLine<'_>]) -> Parsed {
     parsed
 }
 
+/// The file of `b/b_test.go:3:27: undefined: x`.
+fn build_error_source(text: &str) -> Option<&str> {
+    let text = text.strip_prefix("vet: ").unwrap_or(text);
+    let end = text.find(".go:")? + ".go".len();
+    (!text.starts_with(char::is_whitespace)
+        && text[end + 1..].starts_with(|ch: char| ch.is_ascii_digit()))
+    .then(|| &text[..end])
+}
+
 fn parse_json(stdout_lines: &[&InputLine<'_>]) -> Parsed {
     let mut parsed = Parsed {
         verbose: true,
@@ -401,6 +440,13 @@ fn parse_json(stdout_lines: &[&InputLine<'_>]) -> Parsed {
         if event.get("ImportPath").is_some() {
             if action == Some("build-fail") {
                 parsed.build_failed = true;
+            }
+            if let Some(source) = event
+                .get("Output")
+                .and_then(Value::as_str)
+                .and_then(build_error_source)
+            {
+                parsed.failed_sources.insert(source.to_string());
             }
             continue;
         }
@@ -581,6 +627,7 @@ pub(super) fn normalize(
         .iter()
         .map(|(id, record)| NormalizedTest {
             node_id: id.clone(),
+            harness: None,
             status: record.status.as_str().to_string(),
             message: record.message.clone(),
             evidence_stream: record.stream,
@@ -629,6 +676,7 @@ pub(super) fn normalize(
                 && !matches!(completion, Completion::Conflicting(_))
                 && parsed.names_every_test_that_ran(),
             "build_failed": parsed.build_failed,
+            FAILED_SOURCES: parsed.failed_sources,
             "panicked": parsed.panicked,
             "failfast": invocation.failfast,
             "filters": invocation.filters,
@@ -677,8 +725,15 @@ fn completion(
             "a test panicked or timed out, so later tests in its package never ran",
         );
     }
+    if parsed.printed_results {
+        return Completion::Unproven(
+            "a test printed lines that look like go test results; rerun with -json, which tells them apart",
+        );
+    }
     if !parsed.unfinished_tests.is_empty() {
-        return Completion::Unproven("some tests started but never reported a result");
+        return Completion::Unproven(
+            "some tests started but never reported a result on a line of its own; rerun with -json",
+        );
     }
     if parsed.failed_packages_without_failed_tests() {
         return Completion::Unproven(

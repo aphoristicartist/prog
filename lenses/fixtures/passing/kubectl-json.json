@@ -1,0 +1,130 @@
+{
+ "items": [
+  {
+   "metadata": {
+    "name": "api",
+    "namespace": "prod"
+   },
+   "status": {
+    "phase": "Running",
+    "conditions": [
+     {
+      "type": "Ready",
+      "status": "True"
+     }
+    ],
+    "containerStatuses": [
+     {
+      "name": "api",
+      "ready": true,
+      "restartCount": 1,
+      "state": {
+       "running": {
+        "startedAt": "2026-01-01T00:00:00Z"
+       }
+      },
+      "lastState": {
+       "terminated": {
+        "exitCode": 1,
+        "reason": "Error"
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "metadata": {
+    "name": "migrate",
+    "namespace": "prod"
+   },
+   "status": {
+    "phase": "Succeeded",
+    "conditions": [
+     {
+      "type": "Ready",
+      "status": "False",
+      "reason": "PodCompleted"
+     }
+    ],
+    "containerStatuses": [
+     {
+      "name": "m",
+      "ready": false,
+      "state": {
+       "terminated": {
+        "exitCode": 0,
+        "reason": "Completed"
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "metadata": {
+    "name": "dep",
+    "namespace": "prod"
+   },
+   "status": {
+    "replicas": 2,
+    "readyReplicas": 2,
+    "conditions": [
+     {
+      "type": "Available",
+      "status": "True",
+      "reason": "MinimumReplicasAvailable",
+      "message": "Deployment has minimum availability."
+     },
+     {
+      "type": "Progressing",
+      "status": "True",
+      "reason": "NewReplicaSetAvailable"
+     }
+    ]
+   }
+  },
+  {
+   "metadata": {
+    "name": "node",
+    "namespace": "prod"
+   },
+   "status": {
+    "conditions": [
+     {
+      "type": "MemoryPressure",
+      "status": "False",
+      "reason": "KubeletHasSufficientMemory"
+     },
+     {
+      "type": "DiskPressure",
+      "status": "False",
+      "reason": "KubeletHasNoDiskPressure"
+     },
+     {
+      "type": "Ready",
+      "status": "True",
+      "reason": "KubeletReady"
+     }
+    ]
+   }
+  },
+  {
+   "metadata": {
+    "name": "job",
+    "namespace": "prod"
+   },
+   "status": {
+    "succeeded": 1,
+    "failed": 0,
+    "conditions": [
+     {
+      "type": "Complete",
+      "status": "True"
+     }
+    ]
+   }
+  }
+ ],
+ "kind": "List"
+}

@@ -43,6 +43,7 @@ pub(super) fn constrain_completion(
         Some(
             ProviderKind::Unittest { .. }
             | ProviderKind::GoTest { .. }
+            | ProviderKind::NodeTest { .. }
             | ProviderKind::JsTest { .. }
             | ProviderKind::Playwright { .. }
             | ProviderKind::BunTest { .. }
@@ -68,18 +69,18 @@ fn pytest_names_every_test_that_ran(
     }
     let executed = result.normalized["counts"]["executed"]
         .as_u64()
-        .unwrap_or(0);
-    let named = result.normalized["tests"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|test| {
+        .unwrap_or(0)
+        .saturating_sub(result.normalized[REPEATED]["results"].as_u64().unwrap_or(0));
+    let named = named_results(&result.normalized)
+        .filter(|(_, status)| {
             matches!(
-                test["status"].as_str(),
-                Some("passed" | "failed" | "error" | "xfail" | "xpass")
+                *status,
+                "passed" | "flaky" | "failed" | "error" | "xfailed" | "xpassed"
             )
         })
-        .count() as u64;
+        .map(|(id, _)| id)
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
     executed > 0 && named == executed
 }
 
@@ -88,6 +89,15 @@ fn pytest_names_every_test_that_ran(
 pub(super) fn apply_completion(result: &mut CodingProviderResult, completion: Completion) {
     if !result.complete {
         return;
+    }
+    // Results the runner may not have printed itself prove nothing, however
+    // consistent the rest of the run looks.
+    if let Some(reason) = result.normalized[UNRELIABLE_RESULTS]
+        .as_str()
+        .map(ToOwned::to_owned)
+    {
+        result.selection.exhaustive = false;
+        result.warnings.push(reason);
     }
     match completion {
         Completion::Consistent => {}
@@ -287,10 +297,9 @@ fn pytest_text(
         .saturating_add(get("error"))
         .saturating_add(get("errors"));
     let mut observed = BTreeMap::<&str, u64>::new();
-    for test in result.normalized["tests"].as_array().into_iter().flatten() {
-        if let Some(status) = test["status"].as_str() {
-            *observed.entry(status).or_default() += 1;
-        }
+    for (_, status) in named_results(&result.normalized) {
+        let status = if status == "flaky" { "passed" } else { status };
+        *observed.entry(status).or_default() += 1;
     }
     if observed.iter().any(|(status, n)| {
         *n > if *status == "error" {
@@ -399,11 +408,7 @@ fn cargo_rust(
                         .as_str()
                         .is_some_and(is_cargo_test_failure_notice))
         });
-    let observed_failure = result.normalized["tests"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|test| test["status"] == "failed");
+    let observed_failure = named_results(&result.normalized).any(|(_, status)| status == "failed");
     if exit_code == Some(0)
         && (compile_failure || structured_failure || failed > 0 || observed_failure)
     {

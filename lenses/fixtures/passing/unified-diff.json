@@ -1,0 +1,65 @@
+{
+ "byte_count": 130,
+ "files": [
+  {
+   "header": "a/README.md b/README.md",
+   "line_start": 1,
+   "hunks": [
+    {
+     "header": "@@ -1,2 +1,2 @@",
+     "line_start": 4,
+     "lines": [
+      "-Author: someone",
+      "+Authors: two people",
+      " Welcome"
+     ],
+     "line_end": 7
+    }
+   ],
+   "line_end": 7
+  }
+ ],
+ "format": "unified_diff",
+ "head": [
+  "diff --git a/README.md b/README.md",
+  "--- a/README.md",
+  "+++ b/README.md",
+  "@@ -1,2 +1,2 @@",
+  "-Author: someone",
+  "+Authors: two people",
+  " Welcome"
+ ],
+ "line_count": 7,
+ "lines": [
+  {
+   "number": 1,
+   "text": "diff --git a/README.md b/README.md"
+  },
+  {
+   "number": 2,
+   "text": "--- a/README.md"
+  },
+  {
+   "number": 3,
+   "text": "+++ b/README.md"
+  },
+  {
+   "number": 4,
+   "text": "@@ -1,2 +1,2 @@"
+  },
+  {
+   "number": 5,
+   "text": "-Author: someone"
+  },
+  {
+   "number": 6,
+   "text": "+Authors: two people"
+  },
+  {
+   "number": 7,
+   "text": " Welcome"
+  }
+ ],
+ "tail": [],
+ "utf8_valid": true
+}

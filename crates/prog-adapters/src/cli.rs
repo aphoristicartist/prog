@@ -7,9 +7,11 @@ use std::{
 
 use crate::process::{ProcessCapture, capture_process, configure_capture_process};
 
-use prog_core::{
-    CoreError, RedactionPolicy, Result, TrustSettings, is_sensitive_name, redact_sensitive_text,
+use crate::{
+    template::{Part, parts, placeholder_names, scalar_text},
+    text::{hidden_lines, normalize_text, parse_structured, text_window},
 };
+use prog_core::{CoreError, RedactionPolicy, Result, TrustSettings, is_sensitive_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -58,6 +60,18 @@ pub struct CliOperation {
     pub max_stderr_bytes: Option<usize>,
     #[serde(default)]
     pub sensitive_args: Vec<String>,
+}
+
+impl CliOperation {
+    /// Every argument name the command, argv, and environment templates use.
+    pub fn placeholders(&self) -> BTreeSet<String> {
+        std::iter::once(&self.command)
+            .chain(&self.args)
+            .chain(self.env.values())
+            .flat_map(|template| placeholder_names(template, is_placeholder_name))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,7 +220,7 @@ impl CliSource {
         };
         let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         let exit_code = status.code().unwrap_or(-1);
-        let stderr_preview = normalize_text(&stderr.bytes, stderr.truncated);
+        let stderr_text = normalize_capture(&stderr);
         let provenance = CliProvenance {
             source_id: self.id.clone(),
             operation: operation.id.clone(),
@@ -226,7 +240,7 @@ impl CliSource {
             args: redacted_args(args_object, &operation.sensitive_args),
         };
         let diagnostics = CliDiagnostics {
-            stderr: stderr_preview.clone(),
+            stderr: text_window(&stderr_text),
         };
         let mut warnings = Vec::new();
         if stdout.truncated {
@@ -240,6 +254,15 @@ impl CliSource {
             ));
         }
 
+        // A failed command's stderr is part of the payload; a successful one's
+        // is only summarized beside it.
+        let hidden_stderr_lines = hidden_lines(&stderr_text);
+        if status.success() && hidden_stderr_lines > 0 {
+            warnings.push(format!(
+                "{hidden_stderr_lines} stderr line(s) are not kept; diagnostics hold only the first and last lines"
+            ));
+        }
+
         if !status.success() {
             warnings.push(format!(
                 "command exited with code {exit_code}; stdout and stderr captured as error evidence"
@@ -248,11 +271,11 @@ impl CliSource {
 
         Ok(CliCallResult {
             data: if status.success() {
-                normalize_stdout(&stdout.bytes, stdout.truncated)
+                normalize_stdout(&stdout)
             } else {
                 json!({
-                    "stdout": normalize_stdout(&stdout.bytes, stdout.truncated),
-                    "stderr": stderr_preview,
+                    "stdout": normalize_stdout(&stdout),
+                    "stderr": stderr_text,
                     "exit_code": exit_code,
                 })
             },
@@ -325,7 +348,7 @@ struct ArgConstraints {
 }
 
 fn arg_constraints(operation: &CliOperation) -> Result<ArgConstraints> {
-    let referenced = referenced_args(operation);
+    let referenced = operation.placeholders();
     if operation.input_schema.is_null() {
         return Ok(ArgConstraints {
             required: referenced.clone(),
@@ -388,57 +411,20 @@ fn arg_constraints(operation: &CliOperation) -> Result<ArgConstraints> {
     })
 }
 
-fn referenced_args(operation: &CliOperation) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    collect_placeholders(&operation.command, &mut names);
-    for value in operation.args.iter().chain(operation.env.values()) {
-        collect_placeholders(value, &mut names);
-    }
-    names
-}
-
-fn collect_placeholders(template: &str, names: &mut BTreeSet<String>) {
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else {
-            break;
-        };
-        let name = &after[..end];
-        if is_placeholder_name(name) {
-            names.insert(name.to_string());
-        }
-        rest = &after[end + 1..];
-    }
-}
-
 fn substitute_template(template: &str, args: &Map<String, Value>) -> Result<String> {
     let mut output = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        output.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else {
-            output.push_str(&rest[start..]);
-            return Ok(output);
-        };
-        let name = &after[..end];
-        if is_placeholder_name(name) {
-            output.push_str(&arg_to_string(
-                name,
-                args.get(name).ok_or_else(|| CoreError::BadArgs {
+    for part in parts(template, is_placeholder_name) {
+        match part {
+            Part::Literal(text) => output.push_str(text),
+            Part::Placeholder(name) => {
+                let value = args.get(name).ok_or_else(|| CoreError::BadArgs {
                     operation: "cli template".to_string(),
                     reason: format!("missing parameter '{name}'"),
-                })?,
-            )?);
-        } else {
-            output.push('{');
-            output.push_str(name);
-            output.push('}');
+                })?;
+                output.push_str(&arg_to_string(name, value)?);
+            }
         }
-        rest = &after[end + 1..];
     }
-    output.push_str(rest);
     Ok(output)
 }
 
@@ -452,19 +438,14 @@ fn is_placeholder_name(name: &str) -> bool {
 }
 
 fn arg_to_string(name: &str, value: &Value) -> Result<String> {
-    match value {
-        Value::String(value) => Ok(value.clone()),
-        Value::Number(value) => Ok(value.to_string()),
-        Value::Bool(value) => Ok(value.to_string()),
-        Value::Null => Err(CoreError::BadArgs {
-            operation: "cli template".to_string(),
-            reason: format!("parameter '{name}' cannot be null"),
-        }),
-        Value::Array(_) | Value::Object(_) => Err(CoreError::BadArgs {
-            operation: "cli template".to_string(),
-            reason: format!("parameter '{name}' must be scalar"),
-        }),
-    }
+    scalar_text(value).ok_or_else(|| CoreError::BadArgs {
+        operation: "cli template".to_string(),
+        reason: if value.is_null() {
+            format!("parameter '{name}' cannot be null")
+        } else {
+            format!("parameter '{name}' must be scalar")
+        },
+    })
 }
 
 #[derive(Debug)]
@@ -500,33 +481,12 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> std::i
     })
 }
 
-fn normalize_stdout(bytes: &[u8], truncated: bool) -> Value {
-    if !truncated && let Ok(value) = serde_json::from_slice(bytes) {
-        return value;
-    }
-    normalize_text(bytes, truncated)
+fn normalize_stdout(stdout: &Capture) -> Value {
+    parse_structured(&stdout.bytes, stdout.truncated).unwrap_or_else(|| normalize_capture(stdout))
 }
 
-fn normalize_text(bytes: &[u8], truncated: bool) -> Value {
-    let text = String::from_utf8_lossy(bytes);
-    // Preserve key/value context across lines before projecting the head/tail.
-    let (text, _) = redact_sensitive_text(&text);
-    let lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let head: Vec<Value> = lines.iter().take(10).map(|line| json!(line)).collect();
-    let tail_start = lines.len().saturating_sub(10).max(head.len());
-    let tail: Vec<Value> = lines
-        .iter()
-        .skip(tail_start)
-        .map(|line| json!(line))
-        .collect();
-    json!({
-        "format": "text",
-        "head": head,
-        "tail": tail,
-        "line_count": lines.len(),
-        "byte_count": bytes.len(),
-        "truncated": truncated
-    })
+fn normalize_capture(capture: &Capture) -> Value {
+    normalize_text(&capture.bytes, capture.total_bytes, capture.truncated)
 }
 
 fn redacted_args(args: &Map<String, Value>, sensitive: &[String]) -> Value {

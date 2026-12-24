@@ -1,0 +1,15 @@
+{
+ "items": [
+  {
+   "id": 1,
+   "status": "ok",
+   "error": null
+  },
+  {
+   "id": 2,
+   "status": "done",
+   "error": "none",
+   "error_rate": 0.02
+  }
+ ]
+}

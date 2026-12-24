@@ -3421,24 +3421,6 @@ fn thirty_lines_with_error_at(error_index: usize) -> String {
         + "\n"
 }
 
-fn assert_derivation_windowed_capture(envelope: &Value) {
-    let capture = &envelope["observation"]["capture"];
-    assert_eq!(capture["can_prove_absence"], false, "{envelope:#}");
-    assert_eq!(
-        capture["stop_reason"], "derivation_windowed",
-        "{envelope:#}"
-    );
-    assert!(
-        capture["affected"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|scope| scope["scope"] == "payload"
-                && scope["stop_reason"] == "derivation_windowed"),
-        "{envelope:#}"
-    );
-}
-
 #[test]
 fn full_run_text_keeps_a_moved_finding_persisting_and_provable() {
     let dir = tempfile::tempdir().unwrap();
@@ -3529,7 +3511,7 @@ fn full_run_text_keeps_a_moved_finding_persisting_and_provable() {
 }
 
 #[test]
-fn cli_call_marks_head_tail_only_text_derivation_incomplete() {
+fn cli_call_text_keeps_a_moved_finding_persisting_and_provable() {
     let dir = tempfile::tempdir().unwrap();
     let dir_arg = dir.path().to_str().unwrap();
     let state = dir.path().join("cli-state.log");
@@ -3574,22 +3556,48 @@ fn cli_call_marks_head_tail_only_text_derivation_incomplete() {
     ]);
     assert!(discovered.status.success(), "{}", stdout(&discovered));
 
-    let called = prog(&[
-        "--dir",
-        dir_arg,
-        "call",
-        "windowed_cli",
-        "read_log",
-        "--args",
-        "{}",
-    ]);
-    assert!(called.status.success(), "{}", stdout(&called));
-    let envelope: Value = serde_json::from_slice(&called.stdout).unwrap();
-    assert_derivation_windowed_capture(&envelope);
+    // The error line sits inside `head` first, then between `head` and `tail`.
+    // Every line is retained, so the second capture proves the finding is still
+    // there instead of reporting it as resolved.
+    let call = || {
+        let called = prog(&[
+            "--dir",
+            dir_arg,
+            "call",
+            "windowed_cli",
+            "read_log",
+            "--args",
+            "{}",
+            "--refresh",
+        ]);
+        assert!(called.status.success(), "{}", stdout(&called));
+        let envelope: Value = serde_json::from_slice(&called.stdout).unwrap();
+        assert_eq!(
+            envelope["observation"]["capture"]["stop_reason"], "complete",
+            "{envelope:#}"
+        );
+        envelope["observation"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = call();
+    fs::write(&state, thirty_lines_with_error_at(15)).unwrap();
+    let second = call();
+    let delta = prog(&["--dir", dir_arg, "delta", &first, &second]);
+    assert!(delta.status.success(), "{}", stdout(&delta));
+    let delta: Value = serde_json::from_slice(&delta.stdout).unwrap();
+    let statuses = delta["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["status"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, ["persisting"], "{delta:#}");
 }
 
 #[test]
-fn mcp_call_marks_head_tail_only_text_derivation_incomplete() {
+fn mcp_call_text_is_complete_and_not_reported_as_redacted() {
     let dir = tempfile::tempdir().unwrap();
     let dir_arg = dir.path().to_str().unwrap();
     let script = dir.path().join("windowed-mcp.py");
@@ -3656,19 +3664,26 @@ for line in sys.stdin:
     ]);
     assert!(called.status.success(), "{}", stdout(&called));
     let envelope = assert_source_cost(&called, None, "");
-    let capture = &envelope["observation"]["capture"];
-    assert_eq!(capture["can_prove_absence"], false, "{envelope:#}");
-    assert_eq!(capture["stop_reason"], "redacted", "{envelope:#}");
-    assert_eq!(envelope["observation"]["availability"], "redacted");
-    assert!(
-        capture["affected"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|scope| scope["scope"] == "payload"
-                && scope["stop_reason"] == "derivation_windowed"),
+    // Nothing was redacted: the script path in the server command is withheld
+    // from provenance, which says nothing about the payload. Every line is
+    // retained, including the one outside `head` and `tail`.
+    let observation = &envelope["observation"];
+    assert_eq!(
+        observation["capture"]["stop_reason"], "complete",
         "{envelope:#}"
     );
+    assert_eq!(observation["availability"], "recoverable", "{envelope:#}");
+    let script = script.to_str().unwrap();
+    assert!(!stdout(&called).contains(script), "{envelope:#}");
+    let found = prog(&[
+        "--dir",
+        dir_arg,
+        "expand",
+        envelope["cursor"].as_str().unwrap(),
+        "--path",
+        "/lines/5",
+    ]);
+    assert!(stdout(&found).contains("error alpha failure"));
 }
 
 #[test]

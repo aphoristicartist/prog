@@ -68,7 +68,7 @@ pub fn infer(value: &Value) -> Shape {
         Value::Bool(_) => Shape::Boolean,
         Value::Number(number) if number.is_i64() || number.is_u64() => Shape::Integer,
         Value::Number(_) => Shape::Number,
-        Value::String(value) if value.starts_with("[REDACTED:") => Shape::Sensitive {
+        Value::String(value) if value.contains("[REDACTED:") => Shape::Sensitive {
             inner: Box::new(Shape::plain_string()),
         },
         Value::String(value) if chrono::DateTime::parse_from_rfc3339(value).is_ok() => {
@@ -399,12 +399,11 @@ fn with_field_suffix(mut label: String, field: Option<&FieldShape>) -> String {
         return label;
     };
 
+    // Not "rarely present": joining shapes keeps no count of the objects that
+    // lack a field, so how often it is missing is unknown. The overview has
+    // real presence counts.
     if field.optional {
-        if field.seen <= 1 {
-            label.push_str(", optional, rarely present");
-        } else {
-            label.push_str(", optional");
-        }
+        label.push_str(", optional");
     }
 
     label

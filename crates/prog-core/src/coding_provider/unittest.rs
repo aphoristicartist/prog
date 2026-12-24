@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::verification::Completion;
 use super::{
-    CodingProviderResult, InputLine, MAX_PROVIDER_ITEMS, NormalizedTest, bounded_text,
+    CodingProviderResult, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, bounded_text,
     provider_result,
 };
 use crate::SelectionCoverage;
@@ -143,9 +143,13 @@ fn invocation(args: &[String]) -> Invocation {
 /// `name (dotted.path)` and the rest of the line.
 fn test_head(text: &str) -> Option<(String, &str, &str)> {
     let (name, rest) = text.split_once(" (")?;
+    // A module that cannot be imported is named with its packages.
+    let module = rest.starts_with(LOADER_FAILURE.trim_end_matches('.'));
     let identifier = !name.is_empty()
         && !name.starts_with(|ch: char| ch.is_ascii_digit())
-        && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '_' || module && ch == '.');
     if !identifier {
         return None;
     }
@@ -356,7 +360,7 @@ impl Parsed {
             }
             return;
         }
-        if self.records.len() >= MAX_PROVIDER_ITEMS {
+        if self.records.len() >= MAX_PROVIDER_TESTS {
             self.bound_hit = true;
             return;
         }
@@ -586,7 +590,9 @@ pub(super) fn normalize(
         .records
         .iter()
         .map(|(id, record)| NormalizedTest {
-            node_id: id.clone(),
+            node_id: loader_failure_in_target(id, &invocation.targets)
+                .unwrap_or_else(|| id.clone()),
+            harness: None,
             status: record.status.as_str().to_string(),
             message: record.message.clone(),
             evidence_stream: record.stream,
@@ -638,6 +644,23 @@ pub(super) fn normalize(
     );
     (result, completion)
 }
+
+/// `python -m unittest tests.test_b` reports a module it cannot import as
+/// `_FailedTest.test_b`. The target says which `test_b` it is.
+fn loader_failure_in_target(id: &str, targets: &[String]) -> Option<String> {
+    let name = id.strip_prefix(LOADER_FAILURE)?;
+    let mut modules = targets.iter().filter_map(|target| {
+        let parts = target.split('.').collect::<Vec<_>>();
+        let at = parts.iter().position(|part| *part == name)?;
+        Some(parts[..=at].join("."))
+    });
+    let module = modules.next()?;
+    modules
+        .all(|other| other == module)
+        .then(|| format!("{LOADER_FAILURE}{module}"))
+}
+
+pub(crate) const LOADER_FAILURE: &str = "unittest.loader._FailedTest.";
 
 fn is_loader_failure(id: &str) -> bool {
     id.starts_with("unittest.loader.") || id.contains("._FailedTest.")

@@ -11,6 +11,7 @@ fn main() {
     write_table("integration_manifests.rs", generated);
 
     let lenses = read_manifests("assets/lenses");
+    reject_lens_drift(&lenses);
     let mut generated =
         String::from("pub(crate) const BUILTIN_LENS_MANIFESTS: &[(&str, &str)] = &[\n");
     for (name, content) in lenses {
@@ -18,6 +19,33 @@ fn main() {
     }
     generated.push_str("];\n");
     write_table("lens_manifests.rs", generated);
+}
+
+/// The packaged crate needs its own copy of the canonical `lenses/` directory,
+/// because files outside the crate are not published. A binary must never ship
+/// a pack that differs from the documented one, so a difference stops the build.
+fn reject_lens_drift(packaged: &[(String, String)]) {
+    let crate_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    // A published crate has no canonical directory next to it.
+    if !crate_dir.join("../../lenses").is_dir() {
+        return;
+    }
+    let canonical = read_manifests("../../lenses");
+    let differing = canonical
+        .iter()
+        .filter(|manifest| !packaged.contains(manifest))
+        .chain(
+            packaged
+                .iter()
+                .filter(|manifest| !canonical.contains(manifest)),
+        )
+        .map(|(name, _)| name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        differing.is_empty(),
+        "lenses/ and crates/prog-cli/assets/lenses/ differ in {differing:?}; \
+         edit lenses/ and copy it over: cp lenses/*.json crates/prog-cli/assets/lenses/"
+    );
 }
 
 fn read_manifests(directory: &str) -> Vec<(String, String)> {

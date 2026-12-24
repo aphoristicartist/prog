@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::coding_provider::node_test::is_test_run as is_node_test_run;
 use crate::{Extra, ROUTE_SCHEMA, RouteAssessment, RouteGuidance, RoutePolicy};
 
 /// Classify an argv vector without executing, parsing a shell string, or
@@ -120,6 +121,7 @@ pub fn is_verification_command(argv: &[String]) -> bool {
                     })
         }
         "playwright" => first == Some("test"),
+        "node" | "nodejs" => is_node_test_run(program, &argv[1..]),
         "dotnet" => first.is_some_and(|arg| matches!(arg, "test" | "build")),
         _ => false,
     }
@@ -211,6 +213,10 @@ fn noisy_command(program: &str, args: &[String]) -> bool {
         }
         "npx" | "bunx" | "pnpx" => launches_test_runner(args),
         "playwright" => first == Some("test"),
+        // Only Node's own test runner; a watching one never ends.
+        "node" | "nodejs" => {
+            is_node_test_run(program, args) && !args.iter().any(|arg| arg == "--watch")
+        }
         "uv" => first == Some("run"),
         "ruff" => first == Some("check"),
         "biome" => first.is_some_and(|arg| matches!(arg, "check" | "ci" | "lint")),
@@ -338,6 +344,11 @@ mod tests {
             // matches only, so unknown commands stay unknown.
             (argv(&["vitest", "run"]), RouteGuidance::Progressive),
             (argv(&["playwright", "test"]), RouteGuidance::Progressive),
+            (argv(&["node", "--test"]), RouteGuidance::Progressive),
+            (
+                argv(&["node", "--import", "tsx", "--test", "a.test.ts"]),
+                RouteGuidance::Progressive,
+            ),
             (argv(&["deno", "test"]), RouteGuidance::Progressive),
             (argv(&["uv", "run", "pytest"]), RouteGuidance::Progressive),
             (argv(&["ruff", "check", "."]), RouteGuidance::Progressive),
@@ -421,6 +432,12 @@ mod tests {
             (argv(&["terraform", "validate"]), RouteGuidance::Unknown),
             (argv(&["gh", "run", "list"]), RouteGuidance::Unknown),
             (argv(&["gh", "issue", "list"]), RouteGuidance::Unknown),
+            (argv(&["node", "--test", "--watch"]), RouteGuidance::Unknown),
+            (argv(&["node", "server.js"]), RouteGuidance::Unknown),
+            (
+                argv(&["node", "server.js", "--test"]),
+                RouteGuidance::Unknown,
+            ),
             (argv(&["tsc", "--version"]), RouteGuidance::Raw),
             (argv(&["trivy", "--version"]), RouteGuidance::Raw),
             (argv(&["semgrep", "--version"]), RouteGuidance::Raw),

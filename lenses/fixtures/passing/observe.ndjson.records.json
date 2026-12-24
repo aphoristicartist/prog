@@ -1,0 +1,20 @@
+{
+ "byte_count": 144,
+ "format": "ndjson",
+ "line_count": 2,
+ "record_count": 2,
+ "records": [
+  {
+   "level": "info",
+   "message": "request done",
+   "error": null,
+   "status": 200
+  },
+  {
+   "level": "info",
+   "message": "0 errors",
+   "error": "",
+   "status": 200
+  }
+ ]
+}

@@ -405,3 +405,35 @@ fn hooks_fail_open() {
     assert!(unknown_host.status.success());
     assert!(unknown_host.stdout.is_empty());
 }
+
+/// PostToolUse for a background command fires when it starts. There is no
+/// capture yet, and saying that it ran outside the shims would be false.
+#[test]
+fn a_background_test_run_gets_no_uncaptured_notice() {
+    let session = Session::start();
+    let post = |extra: Value| {
+        let mut input = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"},
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        session.hook(input, false)
+    };
+    let foreground = post(json!({"tool_use_id": "t1"}));
+    assert!(foreground.contains("no capture"), "{foreground}");
+    for (id, extra) in [
+        (
+            "t2",
+            json!({"tool_input": {"command": "cargo test", "run_in_background": true}}),
+        ),
+        ("t3", json!({"tool_response": {"backgroundTaskId": "b1"}})),
+    ] {
+        let mut extra = extra;
+        extra["tool_use_id"] = json!(id);
+        assert_eq!(post(extra), "", "{id}");
+    }
+}

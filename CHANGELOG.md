@@ -1,5 +1,123 @@
 # Changelog
 
+## Unreleased
+
+Upgrade notes:
+
+- Run `prog cache purge --all` once. Older versions could store credentials
+  that are now redacted, and left purged text in the database file. Look
+  through `profiles/` for literal credentials too.
+- Test ids and command fingerprints changed, so the first run after upgrading
+  may not be comparable with earlier ones. Source results cached by an earlier
+  version are fetched again. Existing cursors keep working.
+- `HEAD` and `OPTIONS` operations now need `--yes`; only `GET` is a proven read.
+
+Verdicts:
+
+- Fix: `fixed` was given for tests that never passed. A test now counts only
+  when that same test ran and passed: Cargo tests are identified by their test
+  binary, pytest ids are read whole, and passes from retries, `test.failing`,
+  or `test.fails` do not count. Result lines that a test printed itself are
+  refused where prog can tell.
+- Fix: a failure stays open until a run proves it fixed. Deleting, renaming, or
+  skipping the test, deleting the file with the compile error, a test binary
+  that exits early, or many reruns no longer clear it.
+- Fix: a failing report recipe or JUnit file gives a `failing` receipt, a green
+  run with "failed" in a test name or skip reason is not `failing`, and a
+  receipt says "output cut off" instead of "full output kept" when it was.
+- New: `node --test` (spec and TAP) is captured by a `node` shim and can prove a
+  fix, also behind `npm test` and other package scripts. Every other `node` call
+  runs unchanged.
+- New: a quiet run is compared with the same command plus `-v` (pytest,
+  unittest, Go), so following the receipt's advice can prove the fix.
+  `prog recipe pytest` and `prog recipe go-test` pass `-v` by default.
+- New: fixes are provable in suites of more than 512 tests, under
+  `pytest-xdist -v`, for import errors (pytest, unittest, Jest, Vitest), and
+  from the Bun, Deno, Playwright, Ruff, Biome, and Semgrep recipes.
+
+Secrets:
+
+- Security: redaction covers URL passwords, `curl -u`, PEM blocks, Slack app
+  tokens and webhooks, Stripe webhook secrets, Azure keys, Basic and Bearer
+  values, short passwords, and values on the next line, in captured text, JSON,
+  and stored arguments. `PROG_REDACTION_EXTRA_KEYWORDS` and
+  `PROG_REDACTION_ALLOWLIST` now apply to `run` and `observe`.
+- Security: `cache purge` erases removed text from the database file.
+- Security: `source add-cli`, `add-http`, and `add-mcp` refuse literal
+  credentials.
+- Fix: only the secret is replaced. One token no longer wipes a whole log, and
+  a module named `session` or `token` no longer makes a verdict NOT PROVEN.
+
+Shims and hooks:
+
+- Fix: the stop gate stood aside after commands that ran no test, such as
+  `cargo nextest --version` or a commit message containing `; pytest`. It now
+  reads the commands a shell line really runs.
+- Fix: a shimmed tool on a terminal keeps its terminal, and its colours do not
+  hide its results.
+- Fix: a shimmed command returns when it exits, also when it leaves a background
+  process that holds its output. Such a capture is marked incomplete.
+- Fix: a damaged or busy store never changes a shimmed tool's exit code.
+
+Exploring output:
+
+- Fix: failures are found anywhere in large output, up to 1,000,000 values or
+  lines, instead of the first 10,000. What was not examined is named in
+  `warnings`.
+- Fix: lens rules match values, never field names, so passing JUnit, kubectl,
+  Terraform, GitHub Actions, and log artifacts no longer report failures.
+- Fix: JUnit reports are read as written: failures without a text, CDATA,
+  retries, skips, and reports that end early. A report that is cut off, or that
+  declares more results than it lists, is never `clean` and never proves a fix.
+  NDJSON, SARIF, and plain diffs are recognised without `--mime`, and every
+  SARIF run is read.
+- Fix: `--kind` and `--path` apply before limits, `--kind error` includes fatal
+  findings, `select` handles escaped keys and reports unknown fields, and
+  `search` reports the true number of matches.
+- Fix: `expand` returns as much as fits and says how to continue
+  (`--offset`), `coverage` counts expanded records, and `cost` measures real
+  envelopes.
+- Fix: `cache list`, `cache observations`, `session show`, and `paths` fit the
+  default budget and can be paged. `cache observations` also works in a repository
+  with many uncommitted files, and says how many it left out (`dirty_omitted`).
+
+Sources:
+
+- Fix: a failed result (HTTP 4xx/5xx, non-zero exit, MCP `isError`) was served
+  as a cache hit by the next call. It is now kept as evidence only.
+- Fix: text from HTTP, CLI, and MCP sources kept only its first and last lines.
+  All of it is stored up to the byte limit and can be searched.
+- Fix: `prog call --pages` reported `no_more` when a page failed. It now reports
+  `fetch_failed`, `page_error`, or `unresolved`. Relative `Link` targets are
+  followed, and `--page-url` continues a chain.
+- Fix: `source add-http` and `add-cli` accept `{name}` placeholders, which
+  become required arguments. Encoded query values are sent once-encoded.
+- New: OpenAPI import reads YAML and Swagger 2.0, follows `$ref`, and sends
+  optional, cookie, form, and array parameters as declared. `--base-url`
+  supplies a server the document does not name. A JSON Schema is callable with
+  `--base-url` or `--command-base`.
+- New: MCP servers can be reached by URL (Streamable HTTP, client only), with
+  credentials from environment variables only. MCP prompts and resource
+  templates are callable.
+- New: `refresh_after_seconds` in a cache policy is honored.
+
+Store and CLI:
+
+- Fix: a store that is busy after a command ran no longer loses its output or
+  suggests repeating the command (`capture_not_saved`).
+- Fix: TTL and retention values over 100 years are rejected before the command
+  runs instead of panicking after it.
+- Fix: a killed process no longer leaves a profile locked, `--dir .` keeps the
+  directory's permissions, a file mode change counts as a workspace change, and
+  `prog … | head` no longer panics.
+- New: `prog session obligation-add … -- cargo test --all` takes the expected
+  command as written.
+
+Library: `call_url`, `import_mcp_schemas`, `refine_with_examples`, and
+`import_from_file` were unused and are removed. `rmcp` is 3.16, which clears
+the two ignored advisories, and `serde_json` and `url` are updated for
+RUSTSEC-2026-0649, -0650, -0659, and -0592.
+
 ## 0.2.1 - 2026-11-12
 
 Upgrading from 0.2.0: `prog update --yes` (curl installs), then update the

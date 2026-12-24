@@ -444,6 +444,51 @@ fn modern_lens_pack_classifies_real_evidence_without_inventing_findings() {
     );
 }
 
+/// Fixtures of the lens's own format are what separates "finds failures" from
+/// "fires on everything". Unrelated JSON cannot show the difference.
+#[test]
+fn first_party_lens_rules_fire_on_failing_fixtures_and_never_on_healthy_ones() {
+    let lens_dir = repo_root().join("lenses");
+    for entry in std::fs::read_dir(&lens_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let lens: LensManifest =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let options = FindingOptions {
+            limit: usize::MAX,
+            ..FindingOptions::default()
+        };
+        let findings = |fixture: &str| {
+            let payload = redacted(pack_fixture_bytes(fixture));
+            ranked_findings_with_lens(payload.as_value(), &options, Some(&lens)).unwrap()
+        };
+        for fixture in &lens.fixtures.positive {
+            let by_lens = findings(fixture)
+                .iter()
+                .any(|finding| finding.source.as_deref() == Some("lens.finding_provider"));
+            assert!(
+                by_lens || lens.findings.is_empty(),
+                "{} rules should match {fixture}",
+                lens.id
+            );
+        }
+        assert!(
+            lens.fixtures.negative.len() > 1 || lens.id == "mcp-jsonrpc-error",
+            "{} needs a healthy fixture of its own format",
+            lens.id
+        );
+        for fixture in &lens.fixtures.negative {
+            let severe = findings(fixture)
+                .into_iter()
+                .filter(|finding| !matches!(finding.severity.as_deref(), None | Some("info")))
+                .collect::<Vec<_>>();
+            assert!(severe.is_empty(), "{} on {fixture}: {severe:?}", lens.id);
+        }
+    }
+}
+
 /// A wildcard lens rule must select by *content*, not by position in the
 /// payload. Candidate paths used to be resolved in document order up to a fixed
 /// cap and only then tested against `contains_any`, which made a rule over

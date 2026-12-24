@@ -30,6 +30,7 @@ impl Fixture {
                 max_content_bytes: 1024,
                 max_stderr_bytes: 1024,
                 max_schema_depth: 32,
+                ..McpSource::default()
             },
             dir,
         }

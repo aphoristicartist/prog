@@ -143,10 +143,16 @@ fn parse_since(since: &str) -> Result<chrono::DateTime<Utc>> {
         reason,
     };
     if let Some(days) = since.strip_suffix('d') {
-        let days = days
-            .parse::<i64>()
-            .map_err(|_| bad(format!("--since {since:?}: expected <N>d or RFC 3339")))?;
-        return Ok(Utc::now() - Duration::days(days));
+        return days
+            .parse::<u32>()
+            .ok()
+            .and_then(|days| Duration::try_days(i64::from(days)))
+            .and_then(|span| Utc::now().checked_sub_signed(span))
+            .ok_or_else(|| {
+                bad(format!(
+                    "--since {since:?}: expected <N>d with a reachable number of days, or RFC 3339"
+                ))
+            });
     }
     chrono::DateTime::parse_from_rfc3339(since)
         .map(|time| time.with_timezone(&Utc))

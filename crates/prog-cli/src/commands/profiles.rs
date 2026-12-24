@@ -10,6 +10,10 @@ pub(crate) fn merge_profiles(
         return authored;
     };
 
+    // Discovery always authors the default. A stricter choice made since then
+    // must survive running it again.
+    authored.trust.auto_upgrade &= current.trust.auto_upgrade;
+
     if authored.disclosure_budget.is_none() {
         authored.disclosure_budget = current.disclosure_budget.clone();
     }
@@ -88,7 +92,7 @@ pub(crate) fn build_hints_document(
         "revision": profile.revision,
         "operation_count": profile.operations.len(),
         "operations": operations,
-        "suggested_next_calls": selected.iter().take(10).map(|operation| {
+        "suggested_next_calls": selected.iter().filter(|operation| !is_schema_only(operation)).take(10).map(|operation| {
             json!({"kind": "call", "operation": operation.id, "reason": "operation is available in the source profile"})
         }).collect::<Vec<_>>()
     }))
@@ -127,6 +131,21 @@ fn operation_hint(operation: &OperationProfile, effects: &EffectSet, cache: &Cac
         .into_iter()
         .collect::<Vec<_>>();
 
+    let mut risk_notes = risk_notes(effects);
+    let mut next_actions = Vec::new();
+    if is_schema_only(operation) {
+        risk_notes.push("schema-only: there is no request or command to call".to_string());
+    } else {
+        next_actions.push(NextAction {
+            kind: "call".to_string(),
+            operation: Some(operation.id.clone()),
+            path: None,
+            reason: Some("run this operation with JSON args".to_string()),
+            extra: Extra::new(),
+            ..NextAction::default()
+        });
+    }
+
     json!({
         "id": operation.id,
         "description": operation.description,
@@ -141,17 +160,8 @@ fn operation_hint(operation: &OperationProfile, effects: &EffectSet, cache: &Cac
         "expandable_regions": expandable_regions,
         "effects": effects,
         "cache": cache,
-        "risk_notes": risk_notes(effects),
-        "next_actions": [
-            NextAction {
-                kind: "call".to_string(),
-                operation: Some(operation.id.clone()),
-                path: None,
-                reason: Some("run this operation with JSON args".to_string()),
-                extra: Extra::new(),
-                ..NextAction::default()
-            }
-        ],
+        "risk_notes": risk_notes,
+        "next_actions": next_actions,
     })
 }
 
@@ -296,7 +306,9 @@ pub(crate) fn operation_id(value: &Value) -> Result<String> {
         })
 }
 
-pub(crate) fn input_schema(value: &Value) -> Result<Value> {
+/// The arguments an operation accepts: a declared schema, the `args` shorthand,
+/// or, when neither is given, exactly the placeholders its templates use.
+pub(crate) fn input_schema(value: &Value, placeholders: &BTreeSet<String>) -> Result<Value> {
     if let Some(schema) = value
         .get("input_schema")
         .or_else(|| value.get("inputSchema"))
@@ -304,7 +316,17 @@ pub(crate) fn input_schema(value: &Value) -> Result<Value> {
         return Ok(schema.clone());
     }
     let Some(args) = value.get("args").and_then(Value::as_object) else {
-        return Ok(json!({"type": "object", "properties": {}}));
+        let mut schema = json!({
+            "type": "object",
+            "properties": placeholders
+                .iter()
+                .map(|name| (name.clone(), json!({"description": "used by the request template"})))
+                .collect::<Map<_, _>>()
+        });
+        if !placeholders.is_empty() {
+            schema["required"] = json!(placeholders);
+        }
+        return Ok(schema);
     };
     let mut properties = Map::new();
     for (name, value) in args {
@@ -319,6 +341,54 @@ pub(crate) fn input_schema(value: &Value) -> Result<Value> {
         "required": args.keys().cloned().collect::<Vec<_>>(),
         "properties": properties
     }))
+}
+
+/// Placeholders no caller could ever fill, because the declared schema does not
+/// accept them.
+pub(crate) fn undeclared_placeholders(
+    schema: &Value,
+    placeholders: &BTreeSet<String>,
+) -> Vec<String> {
+    let open = matches!(
+        schema
+            .get("additionalProperties")
+            .or_else(|| schema.get("additional_properties")),
+        Some(Value::Bool(true) | Value::Object(_))
+    );
+    if open || schema.is_null() {
+        return Vec::new();
+    }
+    placeholders
+        .iter()
+        .filter(|name| {
+            schema
+                .get("properties")
+                .and_then(|properties| properties.get(name.as_str()))
+                .is_none()
+        })
+        .cloned()
+        .collect()
+}
+
+/// Required arguments with nothing to base an example on. Probing with invented
+/// values would call the source with a request nobody described.
+pub(crate) fn arguments_without_examples(schema: &Value) -> Vec<String> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| {
+            let property = schema
+                .get("properties")
+                .and_then(|properties| properties.get(*name));
+            !property.is_some_and(|property| {
+                property.get("type").is_some() || property.get("default").is_some()
+            })
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 pub(crate) fn auth_refs(seed: &Value) -> Result<Vec<AuthRef>> {
@@ -454,6 +524,20 @@ pub(crate) fn write_success<T: Serialize>(
     ctx: &InvocationContext,
 ) -> Result<()> {
     let rendered = render_budgeted_json(serde_json::to_value(value)?, pretty, ctx)?;
-    println!("{rendered}");
+    print_response(&rendered)?;
     Ok(())
+}
+
+/// Write one response line to stdout. A reader that went away (`| head`) is
+/// its own decision, not a failure of the command; any other write error is.
+pub(crate) fn print_response(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush());
+    match written {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
 }

@@ -39,10 +39,24 @@ async fn call_source_inner(
         .ok_or_else(|| CoreError::UnknownSource(args.source_id.clone()))?;
     ctx.apply_profile_disclosure(&profile)?;
     let operation = profile_operation(&profile, &args.operation)?.clone();
+    if is_schema_only(&operation) {
+        return Err(CoreError::BadArgs {
+            operation: operation.id,
+            reason: "the operation is schema-only: it describes a value but not how to get one. Import the schema again with `prog discover --import json-schema` and --base-url <URL>, or with --kind cli --command-base <command>".to_string(),
+        });
+    }
     let source = callable_source_from_profile(&profile)?;
     let operation = harden_operation_for_callable(&operation, &source)?;
     let call_args = parse_json_argument(&args.args, "call --args")?;
     validate_call_args(&operation, &call_args)?;
+    if args.page_url.is_some() && !prog_core::pagination_allowed(&operation.effects) {
+        return Err(CoreError::BadArgs {
+            operation: operation.id.clone(),
+            reason: "--page-url follows a pagination link, which is only allowed for read-only, non-sensitive operations".to_string(),
+        });
+    }
+    let page_url = args.page_url.as_deref();
+    let request_args = page_identity(&call_args, page_url);
     // check_call runs trust auto-upgrade internally and returns the EFFECTIVE
     // (possibly relaxed) effect set plus the audit note; both flow into the
     // envelope so the recorded observation reflects the policy actually applied
@@ -76,14 +90,16 @@ async fn call_source_inner(
         &profile,
         &operation,
         &source,
-        &call_args,
+        &request_args,
         &redaction,
         &effective_cache,
         process_context.as_ref(),
     )?;
 
     let cached_entry = if may_cache {
-        store.get_entry(&cache_key)?
+        store
+            .get_entry(&cache_key)?
+            .filter(|entry| !is_error_entry(entry))
     } else {
         None
     };
@@ -143,7 +159,7 @@ async fn call_source_inner(
                     auto_upgrade_audit: auto_upgrade_audit.clone(),
                     redacted_paths: 0,
                     cache_disabled_reason: None,
-                    warnings: Vec::new(),
+                    warnings: stored_capture_warnings(entry),
                     schema_hints: operation
                         .output_shape
                         .as_ref()
@@ -165,17 +181,14 @@ async fn call_source_inner(
                 }
                 compact_pagination_extra_to_budget(&mut envelope, ctx.max_envelope_bytes())?;
             }
-            let received_error = entry.provenance.as_ref().is_some_and(|provenance| {
-                provenance.extra.get("received_error") == Some(&Value::Bool(true))
-            });
             return Ok(CallSourceResult {
                 envelope,
-                received_error,
+                received_error: false,
             });
         }
     }
 
-    let revalidation = if args.refresh {
+    let revalidation = if args.refresh && page_url.is_none() {
         match cached_entry
             .as_ref()
             .and_then(|entry| entry.observation_id.as_deref())
@@ -190,14 +203,24 @@ async fn call_source_inner(
         None
     };
     store.release()?;
-    let adapter_call = execute_callable_conditional(
-        &source,
-        &operation,
-        &call_args,
-        revalidation.as_ref(),
-        process_context.as_ref(),
-    )
-    .await?;
+    let adapter_call = match page_url {
+        Some(url) => execute_callable_url(&source, &operation, url, &call_args)
+            .await?
+            .ok_or_else(|| CoreError::BadArgs {
+                operation: operation.id.clone(),
+                reason: "--page-url needs an HTTP source".to_string(),
+            })?,
+        None => {
+            execute_callable_conditional(
+                &source,
+                &operation,
+                &call_args,
+                revalidation.as_ref(),
+                process_context.as_ref(),
+            )
+            .await?
+        }
+    };
     if adapter_call.not_modified {
         let prior = cached_entry.as_ref().ok_or_else(|| CoreError::BadArgs {
             operation: "call --refresh".to_string(),
@@ -322,6 +345,7 @@ async fn call_source_inner(
                         ttl_seconds: None,
                         expires_at: None,
                         age_seconds: None,
+                        refresh_after_seconds: None,
                     }
                 }),
                 effects: Some(effective_effects),
@@ -363,6 +387,7 @@ async fn call_source_inner(
     let mut source_baseline = adapter_source_baseline(profile.kind, &adapter_call.provenance);
     let received_error = adapter_call.received_error;
     let first_pagination = adapter_call.pagination.clone();
+    let first_truncated = adapter_call_truncated(&adapter_call);
     let provenance_capture = call_provenance(
         &cache_key,
         adapter_call.status,
@@ -377,7 +402,7 @@ async fn call_source_inner(
         &operation,
         &args.source_id,
         &args.operation,
-        &call_args,
+        &request_args,
         &adapter_call.data,
         &provenance,
     )?;
@@ -400,6 +425,9 @@ async fn call_source_inner(
         .extra
         .insert("received_error".to_string(), Value::Bool(received_error));
     let mut warnings = adapter_call.warnings;
+    // Caveats about the capture itself stay with the stored payload, so a later
+    // cache hit repeats them.
+    let mut capture_warnings = warnings.clone();
     warnings.extend(source_state_capture.warnings);
     warnings.extend(call_effect_warnings(&operation));
     if args.no_cache {
@@ -408,6 +436,8 @@ async fn call_source_inner(
         warnings.push(
             "profile learning skipped because the operation may handle sensitive data".to_string(),
         );
+    } else if received_error {
+        warnings.push("profile learning skipped because the source returned an error".to_string());
     } else {
         update_profile_from_call(
             store,
@@ -427,24 +457,29 @@ async fn call_source_inner(
     if let Some(pagination) = adapter_call.pagination {
         warnings.push(format!(
             "pagination hints available: {}",
-            compact_json(&pagination)?
+            prog_core::redact_sensitive_text(&compact_json(&pagination)?).0
         ));
     }
 
-    let preserve_prior_cache = args.refresh && received_error && cached_entry.is_some();
-    let persistence_cache_key = if preserve_prior_cache {
-        warnings.push(
-            "refresh failed; retained the prior cache entry and stored this error as a separate observation"
-                .to_string(),
-        );
-        source_call_cache_key(
+    // A failed result is evidence, not an answer. It is stored under an
+    // identity no lookup uses, so its cursor works but the next call runs the
+    // source again, and a prior good entry survives.
+    let persistence_cache_key = if received_error {
+        if may_cache {
+            warnings.push(if args.refresh && cached_entry.is_some() {
+                "refresh failed; retained the prior cache entry and stored this error as a separate observation"
+                    .to_string()
+            } else {
+                "failed result stored as evidence only; the next call runs the source again"
+                    .to_string()
+            });
+        }
+        error_cache_key(
             &profile,
             &operation,
             &source,
-            &json!({
-                "call_args": call_args,
-                "refresh_error_at": provenance.captured_at
-            }),
+            &request_args,
+            &provenance,
             &redaction,
             &effective_cache,
             process_context.as_ref(),
@@ -524,6 +559,12 @@ async fn call_source_inner(
             "source_byte_baseline".to_string(),
             serde_json::to_value(source_baseline)?,
         );
+        if let Some(after) = effective_cache.refresh_after_seconds {
+            entry
+                .extra
+                .insert("refresh_after_seconds".to_string(), json!(after));
+        }
+        store_capture_warnings(&mut entry, &capture_warnings);
         let retained = store.put_entry(&persistence_cache_key, &entry)?;
         if !retained {
             let reason =
@@ -549,6 +590,7 @@ async fn call_source_inner(
             ttl_seconds: None,
             expires_at: None,
             age_seconds: None,
+            refresh_after_seconds: None,
         })
     } else {
         Some(CacheInfo {
@@ -556,6 +598,7 @@ async fn call_source_inner(
             ttl_seconds: None,
             expires_at: None,
             age_seconds: None,
+            refresh_after_seconds: None,
         })
     };
 
@@ -622,23 +665,29 @@ async fn call_source_inner(
                 ..prog_core::PageCaps::default()
             };
             let mut current_args = call_args.clone();
-            // Live hints win; fall back to the discover-time pagination shape
-            // stored on the operation profile when the live response carries none.
-            let mut hints = first_pagination
-                .clone()
-                .or_else(|| operation.pagination.clone());
+            let mut current_url = page_url.map(str::to_string);
+            // Live hints win. A stored hint only describes how the operation
+            // pages; its token or link belongs to an earlier response.
+            let mut hints = first_pagination.or_else(|| {
+                operation
+                    .pagination
+                    .as_ref()
+                    .and_then(|stored| stored.get("page_strategy"))
+                    .map(|strategy| json!({"page_strategy": strategy}))
+            });
+            let mut truncated = first_truncated;
+            let declared_args = declared_argument_names(&operation);
             let mut pages_fetched = 1usize;
             let mut total_bytes = payload_bytes;
-            let mut stop = prog_core::StopReason::NoMore;
             let started = std::time::Instant::now();
             let mut prefetch_warnings: Vec<String> = Vec::new();
+            let mut failed_page = None;
             // Per-page shape accumulation (I5) seeded with page 1.
             let mut merged_shape = observed.clone();
             // Page summaries (page 1 first). `envelope.omitted` stays page-1
             // scoped so an expand against the page-1 cursor can never reach a
             // page-2 path (I3 containment / I9 fail-closed).
-            let mut page_summaries: Vec<Value> = Vec::new();
-            page_summaries.push(json!({
+            let mut page_summaries = vec![json!({
                 "page": 1,
                 "cache_key": cache_key.clone(),
                 "cursor": envelope.cursor.clone(),
@@ -646,317 +695,153 @@ async fn call_source_inner(
                 "omitted_count": envelope.omitted.len(),
                 "omitted_paths": envelope.omitted.iter().take(8)
                     .map(|region| region.path.clone()).collect::<Vec<_>>(),
-            }));
-            while pages_fetched < caps.max_pages {
-                let Some(target) = hints
-                    .as_ref()
-                    .and_then(|value| prog_core::next_args_from_hints(value, &current_args))
-                else {
-                    stop = prog_core::StopReason::NoMore;
-                    break;
+            })];
+            let page_context = PageContext {
+                store,
+                profile: &profile,
+                operation: &operation,
+                source: &source,
+                args,
+                redaction: &redaction,
+                effective_cache: &effective_cache,
+                process_context: process_context.as_ref(),
+                root_path: &root_path,
+                lens: lens.as_ref(),
+                may_cache,
+                state_policy_scope: &state_policy_scope,
+                source_validity,
+            };
+            // Every exit names why it stopped. `NoMore` is reachable only when
+            // the last page's own signals show the chain ended.
+            let (stop, resume_target) = loop {
+                let target = hints.as_ref().and_then(|value| {
+                    prog_core::next_target_for_operation(value, &current_args, &declared_args)
+                });
+                let Some(target) = target else {
+                    if truncated || hints.as_ref().is_some_and(prog_core::chain_may_continue) {
+                        prefetch_warnings.push(format!(
+                            "more pages may exist after page {pages_fetched}, but the next request could not be derived from the response"
+                        ));
+                        break (prog_core::StopReason::Unresolved, None);
+                    }
+                    break (prog_core::StopReason::NoMore, None);
                 };
-                if started.elapsed().as_millis() as u64 > caps.max_wall_ms {
-                    stop = prog_core::StopReason::TimeCap;
-                    break;
+                let (next_args, next_url) = match &target {
+                    prog_core::PageTarget::Args(page_args) => (page_args.clone(), None),
+                    prog_core::PageTarget::Url(url) => (current_args.clone(), Some(url.clone())),
+                };
+                if next_args == current_args && next_url == current_url {
+                    prefetch_warnings.push(format!(
+                        "page {pages_fetched} names itself as the next page; more pages may exist"
+                    ));
+                    break (prog_core::StopReason::Unresolved, None);
                 }
-                // Resolve the target into a fetched page + the args used for
-                // the cache key. URL continuation (Link rel="next") now follows
-                // the same-host guard inside HttpSource::execute_url.
+                if pages_fetched >= caps.max_pages {
+                    break (prog_core::StopReason::PageCap, Some(target));
+                }
+                let elapsed = started.elapsed();
+                let Some(remaining) = std::time::Duration::from_millis(caps.max_wall_ms)
+                    .checked_sub(elapsed)
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    break (prog_core::StopReason::TimeCap, Some(target));
+                };
+                // Resolve the target into a fetched page. URL continuation
+                // (Link rel="next") follows the same-host guard inside
+                // HttpSource::execute_url.
                 store.release()?;
-                let (page_call, page_key_args) = match target {
-                    prog_core::PageTarget::Args(page_args) => {
-                        let call = match execute_callable(
+                let page_number = pages_fetched + 1;
+                let fetch = async {
+                    match &next_url {
+                        Some(url) => {
+                            execute_callable_url(&source, &operation, url, &next_args).await
+                        }
+                        None => execute_callable(
                             &source,
                             &operation,
-                            &page_args,
+                            &next_args,
                             process_context.as_ref(),
                         )
                         .await
-                        {
-                            Ok(call) => call,
-                            Err(error) => {
-                                source_baseline = None;
-                                prefetch_warnings.push(format!(
-                                    "pagination prefetch stopped at page {}: {error}",
-                                    pages_fetched + 1
-                                ));
-                                stop = prog_core::StopReason::NoMore;
-                                break;
-                            }
-                        };
-                        let key_args = page_args.clone();
-                        (call, key_args)
-                    }
-                    prog_core::PageTarget::Url(url) => {
-                        match execute_callable_url(&source, &operation, &url, &current_args).await {
-                            Ok(Some(call)) => {
-                                // Distinct, deterministic cache key per URL page.
-                                (call, json!({ "__url__": url }))
-                            }
-                            Ok(None) => {
-                                prefetch_warnings.push(
-                                    "pagination prefetch stopped: the next page is a URL \
-                                     continuation (Link rel=\"next\") but this source kind has no \
-                                     URL model"
-                                        .to_string(),
-                                );
-                                stop = prog_core::StopReason::NoMore;
-                                break;
-                            }
-                            Err(error) => {
-                                source_baseline = None;
-                                prefetch_warnings.push(format!(
-                                    "pagination prefetch stopped at page {}: {error}",
-                                    pages_fetched + 1
-                                ));
-                                stop = prog_core::StopReason::NoMore;
-                                break;
-                            }
-                        }
+                        .map(Some),
                     }
                 };
-                let page_baseline = adapter_source_baseline(profile.kind, &page_call.provenance);
-                source_baseline = add_source_baselines(source_baseline, page_baseline);
-                let page_cache_key = source_call_cache_key(
-                    &profile,
-                    &operation,
-                    &source,
-                    &page_key_args,
-                    &redaction,
-                    &effective_cache,
-                    process_context.as_ref(),
-                )?;
-                let page_provenance_capture = call_provenance(
-                    &page_cache_key,
-                    page_call.status.clone(),
-                    page_call.duration_ms,
-                    page_call.provenance.clone(),
-                    &redaction,
-                );
-                let page_provenance_redacted_paths = page_provenance_capture.redacted_paths;
-                let page_provenance = page_provenance_capture.provenance;
-                let mut page_source_state = source_state_from_response(
-                    profile.kind,
-                    &operation,
-                    &args.source_id,
-                    &args.operation,
-                    &page_key_args,
-                    &page_call.data,
-                    &page_provenance,
-                )?;
-                stamp_source_state_policy(&mut page_source_state, &state_policy_scope);
-                prefetch_warnings.extend(page_source_state.warnings);
-                // redact -> infer -> store -> project, per page (I2/I8).
-                let page_redacted = RawPayload::new(page_call.data).redact(&redaction);
-                let page_redacted_paths = page_redacted
-                    .redacted_paths
-                    .len()
-                    .max(redaction_marker_count(page_redacted.payload.as_value()))
-                    .saturating_add(page_provenance_redacted_paths);
-                let page_payload = page_redacted.payload;
-                let page_bytes = json_len_u64(page_payload.as_value())?;
-                if total_bytes + page_bytes > caps.max_total_bytes {
-                    stop = prog_core::StopReason::ByteCap;
-                    break;
-                }
-                total_bytes += page_bytes;
-                prefetch_warnings.extend(page_call.warnings);
-
-                let page_shape = infer(page_payload.as_value());
-                merged_shape = prog_core::merge_page_shapes(Some(&merged_shape), &page_shape);
-                // Project with a coarsened policy to obtain THIS page's omitted
-                // regions; previews for N>=2 never enter envelope.data_preview
-                // (page 1 stays the bounded view), only counts + top-K paths.
-                let page_projection = project(
-                    page_payload.as_value(),
-                    &shrink_policy(&PreviewPolicy::default()),
-                    "",
-                );
-                let omitted_paths: Vec<String> = page_projection
-                    .omitted
-                    .iter()
-                    .take(8)
-                    .map(|region| region.path.clone())
-                    .collect();
-
-                let page_hash = if may_cache {
-                    store.put_payload(&page_payload)?
-                } else {
-                    Store::payload_hash(&page_payload)?
-                };
-                let (availability, mut capture) = adapter_capture(
-                    Some(&page_provenance),
-                    page_payload.as_value(),
-                    page_bytes,
-                    may_cache,
-                    page_redacted_paths > 0,
-                );
-                capture.budget = capture_budget_for_call(&profile, &operation);
-                ctx.set_capture(capture.budget.clone());
-                let page_observation_id = record_capture(
-                    store,
-                    page_hash.clone(),
-                    availability,
-                    capture,
-                    page_cache_key.clone(),
-                    args.source_id.clone(),
-                    args.operation.clone(),
-                    args.comparison_family.clone(),
-                    selection_coverage(&args.selection_scopes, args.selection_exhaustive),
-                    Some(page_provenance.clone()),
-                    may_cache.then(|| page_cache_key.clone()),
-                    page_redacted_paths > 0,
-                    Some(source_kind_provider(profile.kind)),
-                    None,
-                    lens.as_ref(),
-                    page_source_state.token,
-                    // Prefetched pages belong to the same top-level call as
-                    // page 1; the source-validity determination made for
-                    // page 1 (refresh outcome, or Unknown for a plain call)
-                    // applies uniformly across the whole operation.
-                    if source_validity == prog_core::SourceValidity::Unknown {
-                        page_source_state.validity
-                    } else {
-                        source_validity
-                    },
-                )?;
-                let page_cursor = if may_cache {
-                    let ttl = ttl_seconds(&effective_cache);
-                    let mut entry = new_cache_entry(
-                        page_cache_key.clone(),
-                        page_hash,
-                        args.source_id.clone(),
-                        args.operation.clone(),
-                        page_bytes,
-                        ttl,
-                    );
-                    entry.observation_id = Some(page_observation_id.clone());
-                    entry.provenance = Some(page_provenance);
-                    entry.extra.insert(
-                        "source_byte_baseline".to_string(),
-                        serde_json::to_value(page_baseline)?,
-                    );
-                    let page_retained = store.put_entry(&page_cache_key, &entry)?;
-                    if !page_retained {
+                let page_call = match tokio::time::timeout(remaining, fetch).await {
+                    Err(_) => break (prog_core::StopReason::TimeCap, Some(target)),
+                    Ok(Ok(Some(call))) => call,
+                    Ok(Ok(None)) => {
+                        prefetch_warnings.push(
+                            "pagination prefetch stopped: the next page is a URL continuation \
+                             (Link rel=\"next\") but this source kind has no URL model"
+                                .to_string(),
+                        );
+                        break (prog_core::StopReason::Unresolved, None);
+                    }
+                    Ok(Err(error)) => {
+                        source_baseline = None;
                         prefetch_warnings.push(format!(
-                            "page {} was not retained because the cache retention policy evicted it",
-                            pages_fetched + 1
+                            "pagination prefetch stopped at page {page_number}: {error}"
                         ));
+                        // A request refused by our own checks, such as a link to
+                        // another origin, would be refused again.
+                        let refused = matches!(error, CoreError::BadArgs { .. });
+                        break (
+                            prog_core::StopReason::FetchFailed,
+                            (!refused).then_some(target),
+                        );
                     }
-                    // Mint a pc1_ cursor carrying page metadata (I9 fail-closed
-                    // reuse; extra is observability only).
-                    let mut cursor_extra = Map::new();
-                    cursor_extra.insert("kind".to_string(), json!("page"));
-                    cursor_extra.insert("page".to_string(), json!(pages_fetched + 1));
-                    cursor_extra.insert(
-                        "args".to_string(),
-                        redacted_profile_args(&operation, &page_key_args),
-                    );
-                    page_retained
-                        .then(|| {
-                            store.create_cursor_with_extra(
-                                &page_cache_key,
-                                &args.source_id,
-                                &args.operation,
-                                &root_path,
-                                ttl,
-                                cursor_extra,
-                            )
-                        })
-                        .transpose()?
-                } else {
-                    None
                 };
-
-                // Profile learning: each page's shape joins the operation's
-                // output_shape (monotonic via the store, same as across calls).
-                if !args.no_cache && !operation.effects.sensitive {
-                    update_profile_from_call(
-                        store,
-                        &profile,
-                        &args.operation,
-                        &page_key_args,
-                        page_payload.as_value(),
-                        &page_shape,
-                    )?;
-                }
-
-                page_summaries.push(json!({
-                    "page": pages_fetched + 1,
-                    "cache_key": page_cache_key,
-                    "cursor": page_cursor,
-                    "bytes": page_bytes,
-                    "omitted_count": page_projection.omitted.len(),
-                    "omitted_paths": omitted_paths,
-                }));
-
-                pages_fetched += 1;
-                current_args = page_key_args;
-                hints = page_call.pagination.clone();
-            }
-            if pages_fetched >= caps.max_pages {
-                stop = prog_core::StopReason::PageCap;
-            }
-
-            // Reconcile the stop reason with reality: the next-page target is
-            // computed from the LAST fetched page's hints. If no next page
-            // remains, the chain ended naturally (NoMore) regardless of which
-            // exit path the loop took (a page cap reached exactly at the end of
-            // a finite chain is NoMore, not PageCap). This target is also the
-            // resume point surfaced below when paused at a real cap.
-            let resume_target = hints
-                .as_ref()
-                .and_then(|value| prog_core::next_args_from_hints(value, &current_args));
-            if resume_target.is_none() {
-                stop = prog_core::StopReason::NoMore;
-            }
-
-            // Continuation: when paused at a cap (not NoMore) with a concrete
-            // next target, surface a resume NextAction. NoMore never surfaces one.
-            if !stop.is_terminal()
-                && let Some(resume) = resume_target
-            {
-                let reason = format!(
-                    "pagination paused at {}; {} page(s) fetched; resume with the next page",
-                    stop.as_str(),
-                    pages_fetched
+                source_baseline = add_source_baselines(
+                    source_baseline,
+                    adapter_source_baseline(profile.kind, &page_call.provenance),
                 );
-                let next_action = match resume {
-                    prog_core::PageTarget::Args(resume_args) => NextAction {
-                        kind: "call".to_string(),
-                        operation: Some(args.operation.clone()),
-                        path: None,
-                        reason: Some(reason),
-                        extra: {
-                            let mut map = Map::new();
-                            map.insert("args".to_string(), resume_args);
-                            map.insert(
-                                "source_id".to_string(),
-                                Value::String(args.source_id.clone()),
-                            );
-                            map
-                        },
-                        ..NextAction::default()
-                    },
-                    prog_core::PageTarget::Url(url) => NextAction {
-                        kind: "call_url".to_string(),
-                        operation: Some(args.operation.clone()),
-                        path: None,
-                        reason: Some(reason),
-                        extra: {
-                            let mut map = Map::new();
-                            map.insert("url".to_string(), Value::String(url));
-                            map.insert(
-                                "source_id".to_string(),
-                                Value::String(args.source_id.clone()),
-                            );
-                            map
-                        },
-                        ..NextAction::default()
-                    },
+                let page_hints = page_call.pagination.clone();
+                let page_truncated = adapter_call_truncated(&page_call);
+                let page_failed = page_call.received_error;
+                let request_args = page_identity(&next_args, next_url.as_deref());
+                let Some(page) = page_context.capture(
+                    ctx,
+                    page_number,
+                    &request_args,
+                    page_call,
+                    caps.max_total_bytes.saturating_sub(total_bytes),
+                )?
+                else {
+                    break (prog_core::StopReason::ByteCap, Some(target));
                 };
-                envelope.next_actions.push(next_action);
-            }
+                prefetch_warnings.extend(page.warnings);
+                if page_failed {
+                    prefetch_warnings.push(format!(
+                        "pagination stopped at page {page_number}: the source returned an error for it"
+                    ));
+                    failed_page = Some(page.summary);
+                    break (prog_core::StopReason::PageError, Some(target));
+                }
+                total_bytes += page.bytes;
+                merged_shape = prog_core::merge_page_shapes(Some(&merged_shape), &page.shape);
+                page_summaries.push(page.summary);
+                pages_fetched = page_number;
+                current_args = next_args;
+                current_url = next_url;
+                hints = page_hints;
+                truncated = page_truncated;
+            };
+
+            // Continuation: every unfinished chain with a known next request
+            // offers it as an exact command.
+            let resume = resume_target.map(|target| {
+                resume_action(
+                    args,
+                    &current_args,
+                    target,
+                    format!(
+                        "pagination stopped with {}; {pages_fetched} page(s) fetched; resume with the next page",
+                        stop.as_str()
+                    ),
+                )
+            });
+            envelope.next_actions.extend(resume.clone());
+            capture_warnings.extend(prefetch_warnings.iter().cloned());
 
             envelope.warnings.extend(prefetch_warnings);
             envelope.extra.insert(
@@ -970,6 +855,9 @@ async fn call_source_inner(
                     "pages": page_summaries,
                 }),
             );
+            if let Some(failed_page) = failed_page {
+                envelope.extra["pagination"]["failed_page"] = failed_page;
+            }
             // The pagination extra (uncapped `merged_shape` + per-page `pages[]`)
             // is appended AFTER `envelope_for_payload`'s budget loop, so re-enforce
             // `max_envelope_bytes` here: compact the pagination metadata if the
@@ -985,16 +873,15 @@ async fn call_source_inner(
                     serde_json::to_value(source_baseline)?,
                 );
                 entry.extra.insert("pagination".to_string(), pagination);
-                let pagination_next_actions = envelope
-                    .next_actions
-                    .iter()
-                    .filter(|action| matches!(action.kind.as_str(), "call" | "call_url"))
-                    .cloned()
+                let stored_actions = resume
+                    .map(|action| storable_resume_action(&operation, &call_args, action))
+                    .into_iter()
                     .collect::<Vec<_>>();
                 entry.extra.insert(
                     "pagination_next_actions".to_string(),
-                    serde_json::to_value(pagination_next_actions)?,
+                    serde_json::to_value(stored_actions)?,
                 );
+                store_capture_warnings(&mut entry, &capture_warnings);
                 store.put_entry(&cache_key, &entry)?;
             }
         } else {
@@ -1015,6 +902,380 @@ async fn call_source_inner(
         envelope,
         received_error,
     })
+}
+
+/// Everything about one call that is the same for each prefetched page.
+struct PageContext<'a> {
+    store: &'a Store,
+    profile: &'a SourceProfile,
+    operation: &'a OperationProfile,
+    source: &'a CallableSource,
+    args: &'a CallArgs,
+    redaction: &'a RedactionPolicy,
+    effective_cache: &'a CachePolicy,
+    process_context: Option<&'a prog_adapters::execution_context::ExecutionContext>,
+    root_path: &'a str,
+    lens: Option<&'a LensManifest>,
+    may_cache: bool,
+    state_policy_scope: &'a str,
+    source_validity: prog_core::SourceValidity,
+}
+
+struct PageCapture {
+    summary: Value,
+    shape: prog_core::Shape,
+    bytes: u64,
+    warnings: Vec<String>,
+}
+
+impl PageContext<'_> {
+    /// Redact, infer, store, and project one prefetched page (I2/I8). Returns
+    /// `None`, storing nothing, when the page does not fit `max_bytes`. An
+    /// error page is kept as evidence only: it teaches the profile nothing and
+    /// cannot answer a later call.
+    fn capture(
+        &self,
+        ctx: &mut InvocationContext,
+        page_number: usize,
+        request_args: &Value,
+        page_call: AdapterCall,
+        max_bytes: u64,
+    ) -> Result<Option<PageCapture>> {
+        let (store, args, operation) = (self.store, self.args, self.operation);
+        let received_error = page_call.received_error;
+        let baseline = adapter_source_baseline(self.profile.kind, &page_call.provenance);
+        let request_key = source_call_cache_key(
+            self.profile,
+            operation,
+            self.source,
+            request_args,
+            self.redaction,
+            self.effective_cache,
+            self.process_context,
+        )?;
+        let provenance_capture = call_provenance(
+            &request_key,
+            page_call.status.clone(),
+            page_call.duration_ms,
+            page_call.provenance,
+            self.redaction,
+        );
+        let mut provenance = provenance_capture.provenance;
+        provenance
+            .extra
+            .insert("received_error".to_string(), Value::Bool(received_error));
+        let mut source_state = source_state_from_response(
+            self.profile.kind,
+            operation,
+            &args.source_id,
+            &args.operation,
+            request_args,
+            &page_call.data,
+            &provenance,
+        )?;
+        stamp_source_state_policy(&mut source_state, self.state_policy_scope);
+        let redacted = RawPayload::new(page_call.data).redact(self.redaction);
+        let redacted_paths = redacted
+            .redacted_paths
+            .len()
+            .max(redaction_marker_count(redacted.payload.as_value()))
+            .saturating_add(provenance_capture.redacted_paths);
+        let payload = redacted.payload;
+        let bytes = json_len_u64(payload.as_value())?;
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+        let mut warnings = source_state.warnings;
+        warnings.extend(page_call.warnings.iter().cloned());
+
+        let shape = infer(payload.as_value());
+        // Project with a coarsened policy to obtain THIS page's omitted
+        // regions; previews for N>=2 never enter envelope.data_preview (page 1
+        // stays the bounded view), only counts + top-K paths.
+        let projection = project(
+            payload.as_value(),
+            &shrink_policy(&PreviewPolicy::default()),
+            "",
+        );
+        let omitted_paths: Vec<String> = projection
+            .omitted
+            .iter()
+            .take(8)
+            .map(|region| region.path.clone())
+            .collect();
+
+        let entry_key = if received_error {
+            error_cache_key(
+                self.profile,
+                operation,
+                self.source,
+                request_args,
+                &provenance,
+                self.redaction,
+                self.effective_cache,
+                self.process_context,
+            )?
+        } else {
+            request_key.clone()
+        };
+        let payload_hash = if self.may_cache {
+            store.put_payload(&payload)?
+        } else {
+            Store::payload_hash(&payload)?
+        };
+        let (availability, mut capture) = adapter_capture(
+            Some(&provenance),
+            payload.as_value(),
+            bytes,
+            self.may_cache,
+            redacted_paths > 0,
+        );
+        capture.budget = capture_budget_for_call(self.profile, operation);
+        ctx.set_capture(capture.budget.clone());
+        let observation_id = record_capture(
+            store,
+            payload_hash.clone(),
+            availability,
+            capture,
+            request_key,
+            args.source_id.clone(),
+            args.operation.clone(),
+            args.comparison_family.clone(),
+            selection_coverage(&args.selection_scopes, args.selection_exhaustive),
+            Some(provenance.clone()),
+            self.may_cache.then(|| entry_key.clone()),
+            redacted_paths > 0,
+            Some(source_kind_provider(self.profile.kind)),
+            None,
+            self.lens,
+            source_state.token,
+            // Prefetched pages belong to the same top-level call as page 1;
+            // the source-validity determination made for page 1 (refresh
+            // outcome, or Unknown for a plain call) applies uniformly across
+            // the whole operation.
+            if self.source_validity == prog_core::SourceValidity::Unknown {
+                source_state.validity
+            } else {
+                self.source_validity
+            },
+        )?;
+
+        let mut cursor = None;
+        if self.may_cache {
+            let ttl = ttl_seconds(self.effective_cache);
+            let mut entry = new_cache_entry(
+                entry_key.clone(),
+                payload_hash,
+                args.source_id.clone(),
+                args.operation.clone(),
+                bytes,
+                ttl,
+            );
+            entry.observation_id = Some(observation_id);
+            entry.provenance = Some(provenance.clone());
+            entry.extra.insert(
+                "source_byte_baseline".to_string(),
+                serde_json::to_value(baseline)?,
+            );
+            store_capture_warnings(&mut entry, &page_call.warnings);
+            if store.put_entry(&entry_key, &entry)? {
+                // Mint a pc1_ cursor carrying page metadata (I9 fail-closed
+                // reuse; extra is observability only).
+                let mut extra = Map::new();
+                extra.insert("kind".to_string(), json!("page"));
+                extra.insert("page".to_string(), json!(page_number));
+                extra.insert(
+                    "args".to_string(),
+                    redacted_profile_args(operation, request_args),
+                );
+                cursor = Some(store.create_cursor_with_extra(
+                    &entry_key,
+                    &args.source_id,
+                    &args.operation,
+                    self.root_path,
+                    ttl,
+                    extra,
+                )?);
+            } else {
+                warnings.push(format!(
+                    "page {page_number} was not retained because the cache retention policy evicted it"
+                ));
+            }
+        }
+
+        // Profile learning: each page's shape joins the operation's
+        // output_shape (monotonic via the store, same as across calls).
+        if !args.no_cache && !operation.effects.sensitive && !received_error {
+            update_profile_from_call(
+                store,
+                self.profile,
+                &args.operation,
+                request_args,
+                payload.as_value(),
+                &shape,
+            )?;
+        }
+
+        let mut summary = json!({
+            "page": page_number,
+            "cache_key": entry_key,
+            "cursor": cursor,
+            "bytes": bytes,
+            "omitted_count": projection.omitted.len(),
+            "omitted_paths": omitted_paths,
+        });
+        if received_error {
+            summary["status"] = json!(provenance.status);
+        }
+        Ok(Some(PageCapture {
+            summary,
+            shape,
+            bytes,
+            warnings,
+        }))
+    }
+}
+
+/// Arguments that identify one page request in cache keys and source state.
+fn page_identity(call_args: &Value, page_url: Option<&str>) -> Value {
+    match page_url {
+        Some(url) => json!({"__url__": url, "args": call_args}),
+        None => call_args.clone(),
+    }
+}
+
+/// Identity for a failed result: unique per attempt, so no lookup finds it.
+#[allow(clippy::too_many_arguments)]
+fn error_cache_key(
+    profile: &SourceProfile,
+    operation: &OperationProfile,
+    source: &CallableSource,
+    request_args: &Value,
+    provenance: &CallProvenance,
+    redaction: &RedactionPolicy,
+    cache: &CachePolicy,
+    process_context: Option<&prog_adapters::execution_context::ExecutionContext>,
+) -> Result<String> {
+    source_call_cache_key(
+        profile,
+        operation,
+        source,
+        &json!({
+            "call_args": request_args,
+            "failed_attempt": provenance.source_call_id
+        }),
+        redaction,
+        cache,
+        process_context,
+    )
+}
+
+fn is_error_entry(entry: &prog_core::CacheEntryMeta) -> bool {
+    entry.provenance.as_ref().is_some_and(|provenance| {
+        provenance.extra.get("received_error") == Some(&Value::Bool(true))
+    })
+}
+
+fn store_capture_warnings(entry: &mut prog_core::CacheEntryMeta, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let warnings = warnings
+        .iter()
+        .map(|warning| prog_core::redact_sensitive_text(warning).0)
+        .collect::<Vec<_>>();
+    entry
+        .extra
+        .insert("capture_warnings".to_string(), json!(warnings));
+}
+
+fn stored_capture_warnings(entry: &prog_core::CacheEntryMeta) -> Vec<String> {
+    entry
+        .extra
+        .get("capture_warnings")
+        .and_then(|warnings| serde_json::from_value(warnings.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn adapter_call_truncated(call: &AdapterCall) -> bool {
+    ["truncated", "stdout_truncated"]
+        .iter()
+        .any(|field| call.provenance.get(*field) == Some(&Value::Bool(true)))
+}
+
+fn declared_argument_names(operation: &OperationProfile) -> Vec<String> {
+    operation
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn resume_action(
+    args: &CallArgs,
+    current_args: &Value,
+    target: prog_core::PageTarget,
+    reason: String,
+) -> NextAction {
+    let (resume_args, page_url) = match target {
+        prog_core::PageTarget::Args(resume_args) => (resume_args, None),
+        prog_core::PageTarget::Url(url) => (current_args.clone(), Some(url)),
+    };
+    let mut argv = [
+        "prog",
+        "call",
+        &args.source_id,
+        &args.operation,
+        "--args",
+        &resume_args.to_string(),
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let mut extra = Map::new();
+    extra.insert("args".to_string(), resume_args);
+    extra.insert("source_id".to_string(), json!(args.source_id));
+    if let Some(url) = page_url {
+        argv.extend(["--page-url".to_string(), url.clone()]);
+        extra.insert("page_url".to_string(), Value::String(url));
+    }
+    NextAction {
+        kind: "call".to_string(),
+        operation: Some(args.operation.clone()),
+        reason: Some(reason),
+        argv: Some(argv),
+        exactness: Some(prog_core::ActionExactness::Exact),
+        extra,
+        ..NextAction::default()
+    }
+}
+
+/// The form of a resume action that may be written to disk (I2). A
+/// continuation token must be kept to be useful, but an argument the caller
+/// supplied under a secret-bearing name, or a secret inside a link, is not
+/// stored; the action then says how to get the exact command again.
+fn storable_resume_action(
+    operation: &OperationProfile,
+    call_args: &Value,
+    mut action: NextAction,
+) -> NextAction {
+    let carries_secret = redacted_profile_args(operation, call_args) != *call_args
+        || action
+            .extra
+            .get("page_url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| prog_core::redact_sensitive_text(url).1 > 0);
+    if carries_secret {
+        action.argv = None;
+        action.exactness = None;
+        action.extra.remove("args");
+        action.extra.remove("page_url");
+        action.reason = Some(format!(
+            "{}; its arguments hold a secret and were not stored, so repeat the original call with --refresh to get them",
+            action.reason.unwrap_or_default()
+        ));
+    }
+    action
 }
 
 fn source_state_policy_scope(

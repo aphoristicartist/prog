@@ -159,6 +159,7 @@ pub(crate) async fn readback_verification(
         selection_scopes: Vec::new(),
         selection_exhaustive: false,
         pages: 1,
+        page_url: None,
     };
 
     let call = match call_source(store, lens_dir, &call_args, ctx).await {

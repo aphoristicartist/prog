@@ -1,9 +1,6 @@
 use prog_core::{
     SourceKind,
-    importers::{
-        ImportContext, ImportExample, McpTool, import_cli_help, import_json_schema,
-        import_mcp_schemas, import_openapi, refine_with_examples,
-    },
+    importers::{ImportContext, import_cli_help, import_json_schema, import_openapi},
 };
 use serde_json::{Value, json};
 
@@ -152,62 +149,6 @@ fn schema_import_is_depth_bounded_and_preserves_external_refs() {
 }
 
 #[test]
-fn mcp_import_keeps_declared_schema_prior_and_fails_closed_without_read_hint() {
-    let tools = vec![
-        McpTool {
-            name: "search_docs".to_string(),
-            description: Some("Search docs".to_string()),
-            input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
-            output_schema: Some(
-                json!({"type": "object", "properties": {"hits": {"type": "array"}}}),
-            ),
-            read_only_hint: Some(true),
-            destructive_hint: None,
-            annotations: None,
-        },
-        McpTool {
-            name: "delete_doc".to_string(),
-            description: None,
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-            read_only_hint: None,
-            destructive_hint: None,
-            annotations: None,
-        },
-    ];
-
-    let (profile, report) =
-        import_mcp_schemas("docs".to_string(), &tools, &[], &ImportContext::default()).unwrap();
-    assert_eq!(report.schemas_imported, 1);
-    let search = operation(&profile.operations, "search_docs");
-    assert!(search.output_shape.is_none());
-    assert!(search.declared_output_schema.is_some());
-    assert_eq!(search.extra["schema_prior"]["observed"], false);
-    assert!(search.effects.read_only);
-    // readOnlyHint=true (no contradiction) is Proven and stored gated.
-    assert!(search.effects.requires_confirmation);
-    assert_eq!(
-        search.effects.extra["evidence_grade"].as_str(),
-        Some("proven")
-    );
-
-    let delete = operation(&profile.operations, "delete_doc");
-    assert!(!delete.effects.read_only);
-    assert!(delete.effects.mutating);
-    assert!(delete.effects.requires_confirmation);
-    assert_eq!(
-        delete.effects.extra["evidence_grade"].as_str(),
-        Some("unproven")
-    );
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("readOnlyHint"))
-    );
-}
-
-#[test]
 fn cli_help_import_is_conservative_and_does_not_invent_read_only_ops() {
     let help = "\
 Usage: taskctl <COMMAND>
@@ -242,45 +183,6 @@ Options:
     assert_eq!(list.extra["invocation"]["cli"]["args"][2], "list");
 }
 
-#[test]
-fn checked_in_examples_refine_observed_shape_monotonically_without_secrets() {
-    let schema = json!({
-        "type": "object",
-        "properties": {"id": {"type": "integer"}}
-    });
-    let (mut profile, _) =
-        import_json_schema("items".to_string(), &schema, &ImportContext::default()).unwrap();
-    let operation = profile.operations[0].id.clone();
-    let report = refine_with_examples(
-        &mut profile,
-        &[
-            ImportExample {
-                operation: operation.clone(),
-                args: json!({"id": "1"}),
-                output: json!({"id": 1, "state": "open", "token": "secret"}),
-            },
-            ImportExample {
-                operation,
-                args: json!({"id": "2"}),
-                output: json!({"id": 2, "title": "second"}),
-            },
-        ],
-        &ImportContext::default(),
-    );
-
-    assert_eq!(report.examples_inferred, 2);
-    let shape = serde_json::to_value(profile.operations[0].output_shape.as_ref().unwrap()).unwrap();
-    assert_eq!(shape["kind"], "object");
-    assert!(shape["fields"]["state"]["optional"].as_bool().unwrap());
-    assert!(shape["fields"]["title"]["optional"].as_bool().unwrap());
-    assert_eq!(shape["fields"]["token"]["shape"]["kind"], "sensitive");
-    assert_eq!(
-        profile.operations[0].extra["example_observations"]["count"],
-        2
-    );
-    assert!(!serde_json::to_string(&profile).unwrap().contains("secret"));
-}
-
 fn operation<'a>(
     operations: &'a [prog_core::OperationProfile],
     id: &str,
@@ -289,64 +191,6 @@ fn operation<'a>(
         .iter()
         .find(|operation| operation.id == id)
         .expect("operation should be imported")
-}
-
-#[test]
-fn mcp_destructive_contradiction_tightens_to_unproven_and_gated() {
-    // readOnlyHint=true AND destructiveHint=true is contradictory: it must
-    // tighten to Unproven/mutating/gated (monotone tightening) and never relax.
-    let tools = vec![McpTool {
-        name: "conflicting".to_string(),
-        description: None,
-        input_schema: json!({"type": "object"}),
-        output_schema: None,
-        read_only_hint: Some(true),
-        destructive_hint: Some(true),
-        annotations: None,
-    }];
-    let (profile, _) =
-        import_mcp_schemas("docs".to_string(), &tools, &[], &ImportContext::default()).unwrap();
-    let op = operation(&profile.operations, "conflicting");
-    assert!(!op.effects.read_only);
-    assert!(op.effects.mutating);
-    assert!(op.effects.requires_confirmation);
-    assert_eq!(
-        op.effects.extra["evidence_grade"].as_str(),
-        Some("unproven")
-    );
-}
-
-#[test]
-fn mcp_resource_is_proven_and_stored_gated() {
-    let tools = vec![McpTool {
-        name: "search".to_string(),
-        description: None,
-        input_schema: json!({"type": "object"}),
-        output_schema: None,
-        read_only_hint: Some(true),
-        destructive_hint: None,
-        annotations: None,
-    }];
-    let resources = vec![prog_core::importers::McpResource {
-        name: "doc".to_string(),
-        description: None,
-        mime_type: Some("application/json".to_string()),
-    }];
-    let (profile, _) = import_mcp_schemas(
-        "docs".to_string(),
-        &tools,
-        &resources,
-        &ImportContext::default(),
-    )
-    .unwrap();
-    let resource = operation(&profile.operations, "resource_doc");
-    assert!(resource.effects.read_only);
-    // MCP resource is spec-defined read-only -> Proven, stored gated.
-    assert!(resource.effects.requires_confirmation);
-    assert_eq!(
-        resource.effects.extra["evidence_grade"].as_str(),
-        Some("proven")
-    );
 }
 
 #[test]
@@ -388,4 +232,43 @@ Options:
         );
         assert!(op.effects.requires_confirmation);
     }
+}
+
+#[test]
+fn cli_subcommands_that_differ_only_in_punctuation_stay_separate() {
+    let help = "Commands:\n  sync-all   one\n  sync:all   two\n  sync_all   three\n";
+    let (profile, _) =
+        import_cli_help("tool".to_string(), help, "tool", &ImportContext::default()).unwrap();
+    let commands = profile
+        .operations
+        .iter()
+        .map(|operation| {
+            let args = &operation.extra["invocation"]["cli"]["args"];
+            (operation.id.as_str(), args[0].as_str().unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        [
+            ("tool_sync_all", "sync-all"),
+            ("tool_sync_all_2", "sync:all"),
+            ("tool_sync_all_3", "sync_all"),
+        ]
+    );
+}
+
+#[test]
+fn a_json_schema_follows_its_own_definitions() {
+    let schema = json!({
+        "$defs": {"Id": {"type": "integer"}},
+        "type": "object",
+        "properties": {"id": {"$ref": "#/$defs/Id"}}
+    });
+    let (profile, _) =
+        import_json_schema("items".to_string(), &schema, &ImportContext::default()).unwrap();
+    let declared = profile.operations[0]
+        .declared_output_schema
+        .as_ref()
+        .unwrap();
+    assert_eq!(declared["properties"]["id"]["type"], "integer");
 }

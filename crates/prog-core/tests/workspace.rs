@@ -241,3 +241,82 @@ fn submodule_pointer_or_dirty_state_changes_workspace() {
     );
     assert_ne!(recorded.submodules, dirty.submodules);
 }
+
+/// Losing the executable bit can silently stop a test script from running, so
+/// a mode change is a change even when the bytes are the same.
+#[cfg(unix)]
+#[test]
+fn a_mode_change_is_a_workspace_change() {
+    use prog_core::compare_workspace_content;
+    use std::os::unix::fs::PermissionsExt;
+
+    let set_mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let repo = repo();
+    let file = repo.path().join("tracked.txt");
+    let untracked = repo.path().join("new.sh");
+    let clean = capture_workspace(repo.path());
+
+    // Both snapshots see a modified file with the same bytes.
+    fs::write(&file, "changed\n").unwrap();
+    fs::write(&untracked, "exit 1\n").unwrap();
+    let plain = capture_workspace(repo.path());
+    for target in [&file, &untracked] {
+        set_mode(target, 0o755);
+        let executable = capture_workspace(repo.path());
+        for compare in [compare_workspace, compare_workspace_content] {
+            assert_eq!(
+                compare(&plain, &executable).validity,
+                WorkspaceValidity::Changed
+            );
+            assert_eq!(
+                compare(&executable, &plain).validity,
+                WorkspaceValidity::Changed
+            );
+        }
+        set_mode(target, 0o644);
+    }
+    assert_eq!(
+        compare_workspace(&plain, &capture_workspace(repo.path())).validity,
+        WorkspaceValidity::Unchanged
+    );
+
+    // A mode-only commit changes a file; committing a mode that was already
+    // there does not.
+    fs::write(&file, "initial\n").unwrap();
+    fs::remove_file(&untracked).unwrap();
+    set_mode(&file, 0o755);
+    let before_commit = capture_workspace(repo.path());
+    git(repo.path(), &["commit", "-qam", "mode"]);
+    let after_commit = capture_workspace(repo.path());
+    assert_eq!(
+        compare_workspace_content(&clean, &after_commit).validity,
+        WorkspaceValidity::Changed
+    );
+    assert_eq!(
+        compare_workspace_content(&before_commit, &after_commit).validity,
+        WorkspaceValidity::Unchanged
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_committed_symlink_that_points_elsewhere_is_a_change() {
+    use prog_core::compare_workspace_content;
+    use std::os::unix::fs::symlink;
+
+    let repo = repo();
+    let link = repo.path().join("link");
+    symlink("tracked.txt", &link).unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "link"]);
+    let before = capture_workspace(repo.path());
+    fs::remove_file(&link).unwrap();
+    symlink("elsewhere.txt", &link).unwrap();
+    git(repo.path(), &["commit", "-qam", "retarget"]);
+    assert_eq!(
+        compare_workspace_content(&before, &capture_workspace(repo.path())).validity,
+        WorkspaceValidity::Changed
+    );
+}

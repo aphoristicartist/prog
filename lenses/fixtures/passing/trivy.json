@@ -1,0 +1,11 @@
+{
+ "ArtifactName": "img",
+ "Results": [
+  {
+   "Target": "img (alpine)",
+   "Class": "os-pkgs",
+   "Type": "alpine"
+  }
+ ],
+ "SchemaVersion": 2
+}

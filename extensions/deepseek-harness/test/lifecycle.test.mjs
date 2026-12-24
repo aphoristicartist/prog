@@ -71,7 +71,7 @@ async function fixture(t, { mode = 'hold', pipe = 'stdout', escaped = false, par
   const exitedFile = join(dir, 'exited')
   await writeFile(script, `
     import { spawn } from 'node:child_process'
-    import { closeSync, writeFileSync, writeSync } from 'node:fs'
+    import { closeSync, renameSync, writeFileSync, writeSync } from 'node:fs'
     const encoded = ${JSON.stringify(JSON.stringify(envelope))}
     if (process.argv[2] === 'descendant') {
       if (${JSON.stringify(mode)} === 'finite') {
@@ -88,7 +88,9 @@ async function fixture(t, { mode = 'hold', pipe = 'stdout', escaped = false, par
         detached: ${JSON.stringify(escaped)},
         stdio: ['ignore', ${pipe === 'stdout' ? '1' : "'ignore'"}, ${pipe === 'stderr' ? '2' : "'ignore'"}],
       })
-      writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ parent: process.pid, descendant: child.pid }))
+      // The test reads this file as soon as it exists, so it must appear whole.
+      writeFileSync(${JSON.stringify(`${stateFile}.tmp`)}, JSON.stringify({ parent: process.pid, descendant: child.pid }))
+      renameSync(${JSON.stringify(`${stateFile}.tmp`)}, ${JSON.stringify(stateFile)})
       if (${JSON.stringify(mode)} === 'input_failure') closeSync(0)
       setTimeout(() => {
         writeFileSync(${JSON.stringify(exitedFile)}, 'exited')

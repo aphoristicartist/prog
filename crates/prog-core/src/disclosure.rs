@@ -101,6 +101,98 @@ pub fn expand(
     Ok(project(&selected, &effective_policy, &target_path))
 }
 
+/// The part of one array, object, or string that an expansion returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    /// Items, fields in key order, or characters to skip.
+    pub offset: usize,
+    /// Most items, fields, or characters to return.
+    pub count: usize,
+}
+
+impl Page {
+    fn first(count: usize) -> Self {
+        Self { offset: 0, count }
+    }
+
+    /// `9 items, showing 3` or `9 items, showing 3 from 6`.
+    fn describe(self, unit: &str, total: usize) -> String {
+        let shown = self.count.min(total.saturating_sub(self.offset));
+        if self.offset == 0 {
+            format!("{total} {unit}, showing {shown}")
+        } else {
+            format!("{total} {unit}, showing {shown} from {}", self.offset)
+        }
+    }
+
+    fn is_whole(self, total: usize) -> bool {
+        self.offset == 0 && self.count >= total
+    }
+}
+
+/// How many units [`project_page`] can page through: array items, object
+/// fields, or string characters. `None` for values without parts.
+pub fn page_units(value: &Value) -> Option<usize> {
+    match value {
+        Value::Array(items) => Some(items.len()),
+        Value::Object(map) => Some(map.len()),
+        Value::String(text) if !is_redacted(text) => Some(text.chars().count()),
+        _ => None,
+    }
+}
+
+/// Project one page of `value` itself; everything nested in it follows
+/// `policy`. Paths in the result are the stored ones, so item 20 of a page that
+/// starts at 20 is addressed as `/20`.
+pub fn project_page(
+    value: &Value,
+    policy: &PreviewPolicy,
+    base_path: &str,
+    page: Page,
+) -> Projection {
+    let mut projector = Projector {
+        policy,
+        nodes_used: 1,
+        omitted: Vec::new(),
+    };
+    let preview = match value {
+        Value::Array(items) => projector.project_array(items, base_path, policy.depth, page),
+        Value::Object(map) => projector.project_object(map, base_path, policy.depth, page),
+        Value::String(text) if !is_redacted(text) => {
+            if text.contains("[REDACTED:") {
+                // The readable part is evidence, but the page is not complete.
+                projector.omit(
+                    base_path,
+                    OmissionReason::Redacted,
+                    "partly redacted by policy",
+                );
+            }
+            projector.project_string(text, base_path, page)
+        }
+        _ => projector.project_value(value, base_path, policy.depth),
+    };
+    Projection {
+        preview,
+        omitted: projector.omitted,
+    }
+}
+
+/// Requested field names that no object in the selection has.
+pub fn unknown_fields(value: &Value, fields: &[String]) -> Vec<String> {
+    fn has_field(value: &Value, field: &str) -> bool {
+        match value {
+            Value::Object(map) => map.contains_key(field),
+            Value::Array(items) => items.iter().any(|item| has_field(item, field)),
+            _ => false,
+        }
+    }
+    fields
+        .iter()
+        .filter(|field| !has_field(value, field))
+        .cloned()
+        .collect()
+}
+
 pub fn slice_value(
     payload: &impl ExpandablePayload,
     slice: &ScopedSlice,
@@ -149,32 +241,46 @@ impl Projector<'_> {
 
         match value {
             Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
-            Value::String(text) if text.starts_with("[REDACTED:") => {
+            Value::String(text) if is_redacted(text) => {
                 self.omit(path, OmissionReason::Redacted, "redacted by policy");
                 Value::String("«redacted»".to_string())
             }
-            Value::String(text) => self.project_string(text, path),
-            Value::Array(items) => self.project_array(items, path, depth),
-            Value::Object(map) => self.project_object(map, path, depth),
+            Value::String(text) => {
+                if text.contains("[REDACTED:") {
+                    // The readable part is evidence; the preview must still
+                    // not count as complete.
+                    self.omit(path, OmissionReason::Redacted, "partly redacted by policy");
+                }
+                self.project_string(text, path, Page::first(self.policy.string_chars))
+            }
+            Value::Array(items) => {
+                self.project_array(items, path, depth, Page::first(self.policy.array_items))
+            }
+            Value::Object(map) => {
+                self.project_object(map, path, depth, Page::first(self.policy.object_fields))
+            }
         }
     }
 
-    fn project_string(&mut self, text: &str, path: &str) -> Value {
+    fn project_string(&mut self, text: &str, path: &str, page: Page) -> Value {
         let char_count = text.chars().count();
-        if char_count <= self.policy.string_chars {
+        if page.is_whole(char_count) {
             return Value::String(text.to_string());
         }
 
-        let prefix: String = text.chars().take(self.policy.string_chars).collect();
+        let mut shown: String = text.chars().skip(page.offset).take(page.count).collect();
         self.omit(
             path,
             OmissionReason::LargeString,
-            format!("{} chars, showing {}", char_count, self.policy.string_chars),
+            page.describe("chars", char_count),
         );
-        Value::String(format!("{prefix}…"))
+        if page.offset.saturating_add(page.count) < char_count {
+            shown.push('…');
+        }
+        Value::String(shown)
     }
 
-    fn project_array(&mut self, items: &[Value], path: &str, depth: usize) -> Value {
+    fn project_array(&mut self, items: &[Value], path: &str, depth: usize, page: Page) -> Value {
         if depth == 0 {
             self.omit(
                 path,
@@ -184,20 +290,20 @@ impl Projector<'_> {
             return Value::String(format!("«array: {} items»", items.len()));
         }
 
-        let showing = items.len().min(self.policy.array_items);
-        if items.len() > showing {
+        if !page.is_whole(items.len()) {
             self.omit(
                 path,
                 OmissionReason::LongArray,
-                format!("{} items, showing {showing}", items.len()),
+                page.describe("items", items.len()),
             );
         }
 
         Value::Array(
             items
                 .iter()
-                .take(showing)
                 .enumerate()
+                .skip(page.offset)
+                .take(page.count)
                 .map(|(index, value)| {
                     self.project_value(value, &push(path, &index.to_string()), depth - 1)
                 })
@@ -205,7 +311,13 @@ impl Projector<'_> {
         )
     }
 
-    fn project_object(&mut self, map: &Map<String, Value>, path: &str, depth: usize) -> Value {
+    fn project_object(
+        &mut self,
+        map: &Map<String, Value>,
+        path: &str,
+        depth: usize,
+        page: Page,
+    ) -> Value {
         if depth == 0 {
             self.omit(
                 path,
@@ -217,17 +329,16 @@ impl Projector<'_> {
 
         let mut keys: Vec<&String> = map.keys().collect();
         keys.sort();
-        let showing = keys.len().min(self.policy.object_fields);
-        if keys.len() > showing {
+        if !page.is_whole(keys.len()) {
             self.omit(
                 path,
                 OmissionReason::ManyFields,
-                format!("{} fields, showing {showing}", keys.len()),
+                page.describe("fields", keys.len()),
             );
         }
 
         let mut preview = Map::new();
-        for key in keys.into_iter().take(showing) {
+        for key in keys.into_iter().skip(page.offset).take(page.count) {
             preview.insert(
                 key.clone(),
                 self.project_value(&map[key], &push(path, key), depth - 1),
@@ -286,6 +397,12 @@ fn select_object_fields(
         }
     }
     selected
+}
+
+/// Nothing but one marker. A string that only contains or starts with a marker
+/// still has readable evidence around it.
+fn is_redacted(text: &str) -> bool {
+    text.starts_with("[REDACTED:") && text.find(']') == Some(text.len() - 1)
 }
 
 fn marker_for(value: &Value) -> Value {

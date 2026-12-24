@@ -99,6 +99,7 @@ pub(crate) fn meta_contracts(
                     ttl_seconds: None,
                     expires_at: None,
                     age_seconds: None,
+                    refresh_after_seconds: None,
                 }
             }),
             effects: None,

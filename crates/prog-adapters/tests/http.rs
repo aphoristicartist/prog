@@ -52,6 +52,7 @@ async fn redirects_are_same_origin_and_provenance_records_the_final_url() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
     let result = same_origin.execute("same", &json!({})).await.unwrap();
@@ -100,6 +101,7 @@ async fn redirects_are_same_origin_and_provenance_records_the_final_url() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
     let error = cross_origin.execute("cross", &json!({})).await.unwrap_err();
@@ -136,6 +138,7 @@ async fn executes_json_request_with_encoded_path_query_and_body_template() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -195,6 +198,7 @@ async fn conditional_request_returns_304_as_revalidation_and_rejects_scope_misma
             timeout_ms: None,
             max_response_bytes: None,
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
     let args = json!({"id": 7});
@@ -258,6 +262,7 @@ async fn declared_sensitive_arg_names_are_redacted_from_provenance_args() {
             timeout_ms: None,
             max_response_bytes: None,
             sensitive_args: vec!["service_key".to_string()],
+            ..HttpOperation::default()
         },
     );
 
@@ -293,6 +298,7 @@ async fn non_string_sensitive_args_are_redacted_from_final_url() {
             timeout_ms: None,
             max_response_bytes: None,
             sensitive_args: vec!["pin".to_string(), "active".to_string()],
+            ..HttpOperation::default()
         },
     );
 
@@ -321,6 +327,7 @@ async fn rejects_missing_and_unknown_args_with_names() {
             timeout_ms: None,
             max_response_bytes: None,
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -356,6 +363,7 @@ async fn wraps_non_json_text_and_truncates_at_byte_cap() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(11),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -397,6 +405,7 @@ async fn exact_size_text_response_is_not_marked_truncated() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(10),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -441,6 +450,7 @@ async fn text_response_redacts_common_secret_formats() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -480,6 +490,7 @@ async fn captures_non_success_status_as_navigable_error_evidence() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -515,6 +526,7 @@ async fn request_timeout_is_structured() {
             timeout_ms: Some(10),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -551,6 +563,7 @@ async fn pagination_signals_are_hints_and_not_auto_followed() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -603,6 +616,7 @@ async fn auth_header_is_injected_but_never_lands_in_provenance_or_store() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
     source.auth = vec![AuthRef {
@@ -696,6 +710,7 @@ async fn extract_pagination_hints_covers_all_conventions_via_adapter() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -750,6 +765,7 @@ async fn sends_package_user_agent_for_normal_and_url_continuation_requests() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -802,6 +818,7 @@ async fn execute_url_follows_link_rel_next_same_host() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -843,6 +860,7 @@ async fn execute_url_refuses_cross_host() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -874,6 +892,7 @@ async fn execute_url_same_origin_guard_blocks_bypass_classes() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
     // Each of these must be rejected as bad_args without contacting the server:
@@ -930,6 +949,7 @@ async fn execute_url_forces_get_even_for_non_get_base_operation() {
             timeout_ms: Some(2_000),
             max_response_bytes: Some(64 * 1024),
             sensitive_args: Vec::new(),
+            ..HttpOperation::default()
         },
     );
 
@@ -977,4 +997,383 @@ fn walk(path: std::path::PathBuf) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+fn get(path: &str) -> HttpOperation {
+    HttpOperation {
+        id: "op".to_string(),
+        path: path.to_string(),
+        ..HttpOperation::default()
+    }
+}
+
+async fn received(server: &MockServer) -> wiremock::Request {
+    server.received_requests().await.unwrap().pop().unwrap()
+}
+
+async fn accept_everything(server: &MockServer) {
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_request_without_query_parameters_has_no_question_mark() {
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    let source = source(&server, get("/items"));
+    let result = source.execute("op", &json!({})).await.unwrap();
+    assert!(!result.provenance.final_url.contains('?'));
+    assert_eq!(received(&server).await.url.query(), None);
+}
+
+#[tokio::test]
+async fn path_arguments_cannot_leave_their_segment() {
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    let source = source(&server, get("/users/{id}/posts"));
+    for id in ["..", ".", ""] {
+        let error = source.execute("op", &json!({"id": id})).await.unwrap_err();
+        assert_eq!(error.kind(), "bad_args", "{id:?}");
+        assert!(error.to_string().contains("'id'"), "{error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Values that only look like traversal stay inside the segment, encoded.
+    for (id, segment) in [
+        ("../admin", "..%2Fadmin"),
+        ("%2e%2e", "%252e%252e"),
+        ("a.b", "a.b"),
+        ("...", "..."),
+    ] {
+        source.execute("op", &json!({"id": id})).await.unwrap();
+        assert_eq!(
+            received(&server).await.url.path(),
+            format!("/users/{segment}/posts")
+        );
+    }
+
+    // A dot written in the template joins the argument in one segment.
+    let source = self::source(&server, get("/files/.{name}"));
+    assert!(
+        source
+            .execute("op", &json!({"name": "."}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("path segment")
+    );
+}
+
+#[tokio::test]
+async fn omitted_optional_arguments_are_left_out_of_every_part_of_the_request() {
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    let operation = HttpOperation {
+        method: "POST".to_string(),
+        query: map([("q", "{q}"), ("limit", "{limit}"), ("fixed", "yes")]),
+        headers: map([("x-tenant", "{tenant}"), ("x-trace", "id-{trace}")]),
+        cookies: map([("theme", "{theme}")]),
+        json_body: Some(json!({"title": "{title}", "note": "{note}", "tags": ["{tag}", "always"]})),
+        optional_args: ["limit", "tenant", "trace", "theme", "note", "tag"]
+            .map(str::to_string)
+            .to_vec(),
+        ..get("/items")
+    };
+    let source = source(&server, operation);
+    source
+        .execute("op", &json!({"q": "a", "title": "t"}))
+        .await
+        .unwrap();
+    let request = received(&server).await;
+    assert_eq!(request.url.query(), Some("fixed=yes&q=a"));
+    for absent in ["x-tenant", "x-trace", "cookie"] {
+        assert!(!request.headers.contains_key(absent), "{absent}");
+    }
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+        json!({"title": "t", "tags": ["always"]})
+    );
+
+    // Required arguments are still required, and named.
+    let error = source
+        .execute("op", &json!({"q": "a"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("missing parameters: title"), "{error}");
+}
+
+#[tokio::test]
+async fn a_path_argument_is_required_even_when_declared_optional() {
+    let server = MockServer::start().await;
+    let source = source(
+        &server,
+        HttpOperation {
+            optional_args: vec!["id".to_string()],
+            ..get("/items/{id}")
+        },
+    );
+    let error = source.execute("op", &json!({})).await.unwrap_err();
+    assert!(error.to_string().contains("missing parameters: id"));
+}
+
+#[tokio::test]
+async fn arrays_and_objects_follow_the_declared_query_style() {
+    use prog_adapters::http::QueryStyle;
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    for (style, expected) in [
+        (None, "ids=1&ids=b%26c"),
+        (Some(QueryStyle::Comma), "ids=1%2Cb%26c"),
+        (Some(QueryStyle::Space), "ids=1+b%26c"),
+        (Some(QueryStyle::Pipe), "ids=1%7Cb%26c"),
+        (Some(QueryStyle::Tab), "ids=1%09b%26c"),
+    ] {
+        let source = source(
+            &server,
+            HttpOperation {
+                query: map([("ids", "{ids}")]),
+                query_styles: style
+                    .map(|style| ("ids".to_string(), style))
+                    .into_iter()
+                    .collect(),
+                ..get("/items")
+            },
+        );
+        source
+            .execute("op", &json!({"ids": [1, "b&c"]}))
+            .await
+            .unwrap();
+        assert_eq!(received(&server).await.url.query(), Some(expected));
+        let nested = source
+            .execute("op", &json!({"ids": [[1]]}))
+            .await
+            .unwrap_err();
+        assert_eq!(nested.kind(), "bad_args");
+    }
+
+    let source = source(
+        &server,
+        HttpOperation {
+            query: map([("filter", "{filter}")]),
+            query_styles: BTreeMap::from([("filter".to_string(), QueryStyle::DeepObject)]),
+            ..get("/items")
+        },
+    );
+    source
+        .execute("op", &json!({"filter": {"status": "open"}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        received(&server).await.url.query(),
+        Some("filter%5Bstatus%5D=open")
+    );
+}
+
+#[tokio::test]
+async fn cookies_share_one_header_and_cannot_inject_another_pair() {
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    let source = source(
+        &server,
+        HttpOperation {
+            cookies: map([("a", "{a}"), ("b", "fixed")]),
+            ..get("/items")
+        },
+    );
+    source
+        .execute("op", &json!({"a": "x; admin=1"}))
+        .await
+        .unwrap();
+    let request = received(&server).await;
+    assert_eq!(request.headers.get_all("cookie").iter().count(), 1);
+    assert_eq!(request.headers["cookie"], "a=x%3B%20admin=1; b=fixed");
+}
+
+#[tokio::test]
+async fn form_bodies_are_url_encoded() {
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    let source = source(
+        &server,
+        HttpOperation {
+            method: "POST".to_string(),
+            form_body: Some(json!("{body}")),
+            ..get("/token")
+        },
+    );
+    source
+        .execute(
+            "op",
+            &json!({"body": {"grant": "a b", "n": 2, "scope": ["r", "w"]}}),
+        )
+        .await
+        .unwrap();
+    let request = received(&server).await;
+    assert_eq!(
+        request.headers["content-type"],
+        "application/x-www-form-urlencoded"
+    );
+    assert_eq!(
+        String::from_utf8(request.body).unwrap(),
+        "grant=a+b&n=2&scope=r&scope=w"
+    );
+    let nested = source
+        .execute("op", &json!({"body": {"a": {"b": 1}}}))
+        .await
+        .unwrap_err();
+    assert_eq!(nested.kind(), "bad_args");
+}
+
+#[tokio::test]
+async fn one_deadline_covers_headers_and_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 2048];
+        let _ = socket.read(&mut buffer).await;
+        // Each phase alone fits the limit; together they do not.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab")
+            .await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let _ = socket.write_all(b"cd").await;
+    });
+    let source = HttpSource {
+        base_url: format!("http://{address}"),
+        timeout_ms: 1_000,
+        ..self::source(&MockServer::start().await, get("/slow"))
+    };
+    let mut source = source;
+    source.operations[0].timeout_ms = Some(1_000);
+    let started = std::time::Instant::now();
+    let error = source.execute("op", &json!({})).await.unwrap_err();
+    assert_eq!(error.kind(), "http_timeout");
+    assert!(started.elapsed() < Duration::from_millis(1_350));
+}
+
+#[tokio::test]
+async fn a_missing_credential_is_reported_and_one_header_carries_one_credential() {
+    let server = MockServer::start().await;
+    accept_everything(&server).await;
+    let auth = |name: &str, env: &str, format: &str| AuthRef {
+        name: name.to_string(),
+        env: env.to_string(),
+        header: Some("Authorization".to_string()),
+        format: Some(format.to_string()),
+        extra: Extra::new(),
+    };
+    let mut source = source(&server, get("/items"));
+    source.auth = vec![
+        auth("bearer", "ABSENT_TOKEN", "Bearer {value}"),
+        auth("basic", "BASIC_VALUE", "Basic {value}"),
+        auth("spare", "SPARE_VALUE", "Bearer {value}"),
+    ];
+
+    let none = source
+        .execute_with_env("op", &json!({}), &|_| None)
+        .await
+        .unwrap();
+    assert!(
+        none.warnings.iter().any(|warning| {
+            warning.contains("without the credential header") && warning.contains("ABSENT_TOKEN")
+        }),
+        "{:?}",
+        none.warnings
+    );
+    assert!(
+        !received(&server)
+            .await
+            .headers
+            .contains_key("authorization")
+    );
+
+    let one = source
+        .execute_with_env("op", &json!({}), &|name| match name {
+            "BASIC_VALUE" => Some("first-credential".to_string()),
+            "SPARE_VALUE" => Some("second-credential".to_string()),
+            _ => None,
+        })
+        .await
+        .unwrap();
+    let request = received(&server).await;
+    assert_eq!(request.headers.get_all("authorization").iter().count(), 1);
+    assert_eq!(request.headers["authorization"], "Basic first-credential");
+    assert!(
+        one.warnings
+            .iter()
+            .any(|warning| warning.contains("'spare'"))
+    );
+    assert!(!format!("{:?}", one.warnings).contains("credential\""));
+
+    // A value that cannot be a header is refused without echoing it.
+    let error = source
+        .execute_with_env("op", &json!({}), &|_| Some("bad\nvalue".to_string()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("ABSENT_TOKEN") && !error.contains("bad"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn long_text_is_kept_whole_and_json_lines_become_records() {
+    let server = MockServer::start().await;
+    let text = (0..5_000)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>();
+    Mock::given(path("/text"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(text))
+        .mount(&server)
+        .await;
+    Mock::given(path("/ndjson"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/x-ndjson")
+                .set_body_string("{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n"),
+        )
+        .mount(&server)
+        .await;
+    let result = source(&server, get("/text"))
+        .execute("op", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(result.data["lines"].as_array().unwrap().len(), 5_000);
+    assert_eq!(result.data["lines"][4_321], "line 4321");
+    assert_eq!(result.data["head"].as_array().unwrap().len(), 10);
+
+    let records = source(&server, get("/ndjson"))
+        .execute("op", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(records.data, json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+}
+
+#[tokio::test]
+async fn relative_next_links_become_absolute_against_the_answered_url() {
+    let server = MockServer::start().await;
+    Mock::given(path("/v1/items"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .append_header("link", "<https://docs.example/>; rel=\"help\"")
+                .append_header("link", "<items?page=2>; rel=\"next\"")
+                .set_body_json(json!([1])),
+        )
+        .mount(&server)
+        .await;
+    let result = source(&server, get("/v1/items"))
+        .execute("op", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.pagination.unwrap()["link_rel_next"],
+        format!("<{}/v1/items?page=2>; rel=\"next\"", server.uri())
+    );
 }

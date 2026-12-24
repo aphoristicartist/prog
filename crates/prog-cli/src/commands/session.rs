@@ -84,6 +84,41 @@ pub(crate) fn session_show(
     Ok(trail)
 }
 
+/// Keep the latest events that fit the disclosure budget and record how many
+/// older ones are not shown. The stored trail is unchanged.
+pub(crate) fn bound_session_trail(
+    trail: &mut prog_core::SessionTrail,
+    max_envelope_bytes: usize,
+) -> Result<()> {
+    let budget = max_envelope_bytes.saturating_sub(1_024);
+    let total = trail.events.len();
+    let events = std::mem::take(&mut trail.events);
+    let mut used = serde_json::to_vec(trail)?.len();
+    let mut kept = Vec::new();
+    for event in events.into_iter().rev() {
+        used = used.saturating_add(serde_json::to_vec(&event)?.len() + 1);
+        if used > budget {
+            break;
+        }
+        kept.push(event);
+    }
+    kept.reverse();
+    trail.events = kept;
+    if trail.events.len() < total {
+        trail.extra.insert(
+            "compaction".to_string(),
+            json!({
+                "reason": "disclosure_budget",
+                "retained_events": trail.events.len(),
+                "total_events": total,
+                "omitted": "oldest",
+                "hint": "raise --budget-bytes to show older events"
+            }),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn readiness_report(store: &Store, session_id: Option<&str>) -> Result<ReadinessReport> {
     let obligations = store.list_obligations(session_id)?.obligations;
     if obligations.is_empty() {

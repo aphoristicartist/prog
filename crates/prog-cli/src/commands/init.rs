@@ -867,7 +867,7 @@ fn agent_project_init_files(target: &IntegrationTarget) -> Vec<InitFileSpec> {
         },
         InitFileSpec {
             relative_path: uninstall_path,
-            content: uninstall_hook(&manifest_files),
+            content: uninstall_hook(&manifest_files, &target.skill_path, &skill_sharers(target)),
             executable: true,
             append_marker: false,
         },
@@ -1004,9 +1004,32 @@ unless the host agent already has a reliable MCP client.
     )
 }
 
-fn uninstall_hook(files: &[String]) -> String {
+/// Manifests of the other built-in integrations that install the same skill
+/// file (Codex and generic Agent Skills both read `.agents/skills`).
+fn skill_sharers(target: &IntegrationTarget) -> Vec<String> {
+    BUILTIN_INTEGRATION_MANIFESTS
+        .iter()
+        .filter_map(|content| parse_target(content, "built-in manifest").ok())
+        .filter(|other| other.agent != target.agent && other.skill_path == target.skill_path)
+        .filter_map(|other| Some(format!("{}/manifest.json", other.hook_dir?)))
+        .collect()
+}
+
+fn uninstall_hook(files: &[String], skill_path: &str, sharers: &[String]) -> String {
     let mut script = "#!/usr/bin/env sh\nset -eu\n\n".to_string();
     for file in files {
+        if file == skill_path && !sharers.is_empty() {
+            let unused = sharers
+                .iter()
+                .map(|manifest| format!("[ ! -e {} ]", shell_quote(manifest)))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            script.push_str(&format!(
+                "# Another prog integration may still use this skill.\nif {unused}; then\n  rm -f {}\nfi\n",
+                shell_quote(file)
+            ));
+            continue;
+        }
         script.push_str(&format!("rm -f {}\n", shell_quote(file)));
     }
     let mut dirs = files

@@ -131,6 +131,12 @@ entries that begin with a dash. For `cargo test --lib`, the options are:
 --expected-argv=cargo --expected-argv=test --expected-argv=--lib
 ```
 
+or write the whole command after `--`, last on the line:
+
+```sh
+-- cargo test --lib
+```
+
 `--origin-observation` and `--expected-absent-fingerprint` must be supplied
 together; supplying one alone evaluates to `unknown`.
 

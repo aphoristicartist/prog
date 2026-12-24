@@ -2,10 +2,11 @@
 
 use std::fs;
 
+use super::open_failures::{compare_with_open_failure, failure_payload, open_failures_after};
 use crate::*;
 use prog_core::{
-    ObservationDelta, ObservationRecord, PersistedPayload, RECEIPT_SCHEMA, Receipt,
-    ReceiptBaseline, ReceiptList, ReceiptSubject, ReceiptVerdict, build_receipt,
+    ObservationDelta, ObservationRecord, RECEIPT_SCHEMA, Receipt, ReceiptBaseline, ReceiptList,
+    ReceiptSubject, ReceiptVerdict, build_receipt,
 };
 
 /// Newest observations a single `--since`/`--pending` receipt request covers.
@@ -137,7 +138,7 @@ fn receipt_for(store: &Store, observation: &ObservationRecord) -> Result<Receipt
 /// What a run is compared with in its receipt and in the stop gate.
 pub(crate) struct Baseline {
     observation: ObservationRecord,
-    payload: PersistedPayload,
+    payload: Value,
     delta: ObservationDelta,
     earlier_failure: bool,
 }
@@ -146,87 +147,88 @@ impl Baseline {
     pub(crate) fn as_receipt_baseline(&self) -> ReceiptBaseline<'_> {
         ReceiptBaseline {
             observation: &self.observation,
-            payload: self.payload.as_value(),
+            payload: &self.payload,
             delta: &self.delta,
             earlier_failure: self.earlier_failure,
         }
     }
 }
 
-/// How far back a chain is searched for a failure no run has proven fixed.
-const MAX_UNRESOLVED_HOPS: usize = 8;
-
 /// The store links each capture to the previous capture of the same canonical
 /// invocation; that is the only automatic comparison partner. When that
-/// previous run passed without proving an earlier failure fixed (`NOT
-/// PROVEN`), the comparison partner is that earlier failure instead, so an
-/// identical rerun cannot turn an unproven fix into a clean result.
+/// previous run, or the one compared, left an earlier failure unproven, the
+/// partner is that failure instead, so neither an identical rerun nor a fix
+/// for something else can turn it into a clean result.
 pub(crate) fn comparison_baseline(
     store: &Store,
     observation: &ObservationRecord,
 ) -> Result<Option<Baseline>> {
-    let Some((previous, previous_payload)) = previous_run(store, observation)? else {
+    let Some(previous) = observation
+        .lineage
+        .supersedes_id
+        .as_deref()
+        .map(|id| store.get_observation(id))
+        .transpose()?
+        .flatten()
+    else {
         return Ok(None);
     };
-    let (baseline, payload, earlier_failure) =
-        if prog_core::payload_reports_failure(previous_payload.as_value()) {
-            (previous, previous_payload, false)
-        } else {
-            match unresolved_failure(store, &previous, MAX_UNRESOLVED_HOPS)? {
-                Some((failure, failure_payload)) => (failure, failure_payload, true),
-                None => (previous, previous_payload, false),
-            }
+    let open = open_failures_after(store, &previous)?.failures;
+    let missing_sources = open_failures_after(store, observation)?.missing_sources;
+    let failing = store
+        .get_payload(&observation.payload_hash)?
+        .is_some_and(|payload| prog_core::payload_reports_failure(payload.as_value()));
+    // Newest first: a failing run is compared with the newest open failure, a
+    // passing one with the newest it does not prove fixed.
+    let mut partner = None;
+    for failure in open.iter().rev() {
+        let Some(delta) = compare_with_open_failure(store, failure, observation, &missing_sources)?
+        else {
+            continue;
         };
-    let delta =
-        compare_observation_ids(store, &baseline.observation_id, &observation.observation_id)?;
+        let proven = delta.assessment.can_prove_absence;
+        if partner.is_none() || !proven {
+            partner = Some((failure, delta));
+        }
+        if failing || !proven {
+            break;
+        }
+    }
+    let Some((failure, delta)) = partner else {
+        let Some(payload) = store.get_payload(&previous.payload_hash)? else {
+            return Ok(None);
+        };
+        let delta =
+            compare_observation_ids(store, &previous.observation_id, &observation.observation_id)?;
+        return Ok(Some(Baseline {
+            observation: previous,
+            payload: payload.as_value().clone(),
+            delta,
+            earlier_failure: false,
+        }));
+    };
+    let earlier_failure = failure.observation_id != previous.observation_id;
+    let payload = match failure_payload(store, failure)? {
+        Some(payload) => payload.as_value().clone(),
+        // Evicted by the storage budget. What it failed is still known.
+        None => json!({
+            "command": {"success": false},
+            "provider": {"normalized": {
+                "tests": failure.tests.iter()
+                    .map(|id| json!({"node_id": id, "status": "failed"}))
+                    .collect::<Vec<_>>()
+            }}
+        }),
+    };
+    let Some(baseline) = store.get_observation(&failure.observation_id)? else {
+        return Ok(None);
+    };
     Ok(Some(Baseline {
         observation: baseline,
         payload,
         delta,
         earlier_failure,
     }))
-}
-
-fn previous_run(
-    store: &Store,
-    observation: &ObservationRecord,
-) -> Result<Option<(ObservationRecord, PersistedPayload)>> {
-    let Some(id) = &observation.lineage.supersedes_id else {
-        return Ok(None);
-    };
-    let Some(previous) = store.get_observation(id)? else {
-        return Ok(None);
-    };
-    Ok(store
-        .get_payload(&previous.payload_hash)?
-        .map(|payload| (previous, payload)))
-}
-
-/// The failing run that the passing `run` was compared with, when that
-/// comparison could not prove the failure fixed.
-fn unresolved_failure(
-    store: &Store,
-    run: &ObservationRecord,
-    hops: usize,
-) -> Result<Option<(ObservationRecord, PersistedPayload)>> {
-    if hops == 0 {
-        return Ok(None);
-    }
-    let Some((previous, previous_payload)) = previous_run(store, run)? else {
-        return Ok(None);
-    };
-    let failure = if prog_core::payload_reports_failure(previous_payload.as_value()) {
-        Some((previous, previous_payload))
-    } else {
-        unresolved_failure(store, &previous, hops - 1)?
-    };
-    let Some((failure, failure_payload)) = failure else {
-        return Ok(None);
-    };
-    let proven = compare_observation_ids(store, &failure.observation_id, &run.observation_id)?
-        .assessment
-        .can_prove_absence;
-    Ok((!proven).then_some((failure, failure_payload)))
 }
 
 /// Mint a cursor only when the observation still owns its cache entry, so the

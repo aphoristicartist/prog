@@ -591,6 +591,83 @@ fn only_test_commands_get_the_uncaptured_notice() {
     }
 }
 
+/// Text that only mentions a test runner, and runner calls that execute no
+/// test, must not disarm the gate. Each of these used to count as a test run
+/// prog could not see, so the gate stood aside after a failing run.
+#[test]
+fn commands_that_run_no_test_never_disarm_the_gate() {
+    let session = Session::start();
+    session.bash("cargo test", "baseline");
+    session.receipt();
+    assert!(session.stop().is_some());
+    for command in [
+        "cargo nextest --version",
+        "cargo nextest list",
+        "cargo test --no-run",
+        "cargo test -- --list",
+        "pytest --version",
+        "pytest --collect-only -q",
+        "python3 -m pytest --help",
+        "npx jest --listTests",
+        "npx vitest --version",
+        "npx playwright test --list",
+        "go test -c ./...",
+        "go test -list . ./...",
+        "ctest -N",
+        "command -v pytest",
+        "git commit -m 'wip; pytest output below'",
+        "git commit -m \"$(cat <<'EOF'\nfix the parser\n\npytest passes now\ncargo test too\nEOF\n)\"",
+        "cat > notes.md <<EOF\ncargo test\npytest -q\nEOF",
+        "echo 'run it with (pytest -q)'",
+        "gh pr create --body \"Checked with | cargo test |\"",
+        "ls # pytest -q",
+        "grep -rn \"vitest\\|jest; pytest\" .",
+        "echo cargo test > todo.txt",
+    ] {
+        assert_eq!(session.post_tool_use(command), None, "{command}");
+        assert!(session.stop().is_some(), "gate disarmed by: {command}");
+    }
+}
+
+/// Real test runs are still recognized behind quoting, wrappers, nested
+/// shells, and substitutions.
+#[test]
+fn test_runs_are_recognized_through_shell_syntax() {
+    let session = Session::start();
+    for (command, route) in [
+        ("timeout 60 .venv/bin/pytest -q", "pytest"),
+        ("timeout -k 5 60s cargo test", "cargo test"),
+        ("env -u FOO BAR='a b' pytest", "pytest"),
+        ("nice -n 5 cargo nextest run", "cargo nextest"),
+        ("bash -lc 'cd web && npm test'", "npm test"),
+        ("out=$(pytest -q 2>&1); echo \"$out\"", "pytest"),
+        (
+            "echo \"result: $(cargo test 2>&1 | tail -1)\"",
+            "cargo test",
+        ),
+        ("if ! pytest -q; then echo bad; fi", "pytest"),
+        ("for i in 1 2; do go test ./...; done", "go test"),
+        ("cat <<EOF | tee x\nhello\nEOF\npytest -q", "pytest"),
+        ("cd \"my dir\" && npx vitest run", "npx vitest"),
+        ("pytest -q > out.txt 2>&1", "pytest"),
+        ("ctest -V", "ctest"),
+        ("go test -v ./...", "go test"),
+        ("cargo +nightly test --workspace", "cargo test"),
+        ("sudo -E pytest", "pytest"),
+        ("ls tests/*.py | xargs -n 1 pytest", "pytest"),
+        ("cargo test \\\n  --workspace", "cargo test"),
+        ("time -p cargo test", "cargo test"),
+    ] {
+        let notice = session
+            .post_tool_use(command)
+            .unwrap_or_else(|| panic!("not recognized: {command}"));
+        assert!(
+            notice.contains(&format!("(`{route}`)")),
+            "{command}: {notice}"
+        );
+    }
+}
+
 /// A revert check (#303): after the fix passes, the agent reruns the suite on
 /// the old code to show the new tests fail without the change, then restores
 /// the fix. In the overclaim replay this made the gate block correct work as

@@ -9,8 +9,9 @@
 
 use std::{fs, os::unix::process::CommandExt};
 
-use crate::commands::run::{
-    PassthroughCapture, RunSpawn, SHIM_ACTIVE_ENV, capture_passthrough, run_command_with,
+use crate::commands::{
+    passthrough::{SHIM_ACTIVE_ENV, capture_passthrough},
+    run::{PassthroughCapture, RunSpawn, run_command_with},
 };
 use crate::*;
 
@@ -48,9 +49,10 @@ pub(crate) const DEFAULT_SHIM_TOOLS: &[&str] = &[
 /// Interpreters and package runners agents call constantly, shimmed by
 /// default only when the real tool exists on `PATH`, so a shim never makes
 /// `command -v python` succeed on a machine without `python`. Only
-/// `python -m pytest|unittest` and `npx jest|vitest|playwright test` are
-/// captured; every other call is `exec`ed unchanged (about 10–20 ms).
-pub(crate) const CONDITIONAL_SHIM_TOOLS: &[&str] = &["npx", "python3", "python"];
+/// `python -m pytest|unittest`, `npx jest|vitest|playwright test`, and
+/// `node --test` are captured; every other call is `exec`ed unchanged (about
+/// 10–20 ms).
+pub(crate) const CONDITIONAL_SHIM_TOOLS: &[&str] = &["npx", "node", "python3", "python"];
 
 /// Comma-separated default shims to leave out (and remove, if prog generated
 /// them), for example `PROG_SHIM_SKIP=python,python3`.
@@ -451,7 +453,10 @@ pub(crate) async fn shim_exec(
 
     // Recording is best effort: a store problem must never change what the
     // caller sees, so every failure here is silent.
-    if let Ok(store) = Store::open_silently(dir) {
+    let recording = async {
+        let Ok(store) = Store::open_silently(dir) else {
+            return;
+        };
         let run_args = RunArgs {
             timeout_ms: 0,
             max_stdout_bytes: SHIM_CAPTURE_BYTES,
@@ -489,7 +494,8 @@ pub(crate) async fn shim_exec(
                 let _ = fs::write(pending.join(id), b"");
             }
         }
-    }
+    };
+    let _ = crate::storage_guard::guard_async(recording).await;
     finish_like_child(outcome)
 }
 

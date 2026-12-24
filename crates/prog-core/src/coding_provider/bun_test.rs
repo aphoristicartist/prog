@@ -15,7 +15,7 @@ use serde_json::json;
 use super::js_test::strip_ansi;
 use super::verification::Completion;
 use super::{
-    CodingProviderResult, InputLine, MAX_PROVIDER_ITEMS, NormalizedTest, bounded_text,
+    CodingProviderResult, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, bounded_text,
     provider_result,
 };
 use crate::SelectionCoverage;
@@ -182,7 +182,7 @@ fn parse(lines: &[InputLine<'_>]) -> (BTreeMap<String, Record>, Facts, bool, boo
             let id = bounded_text(&id);
             if records.contains_key(&id) {
                 repeated = true;
-            } else if records.len() >= MAX_PROVIDER_ITEMS {
+            } else if records.len() >= MAX_PROVIDER_TESTS {
                 bound_hit = true;
             } else {
                 records.insert(
@@ -306,6 +306,7 @@ pub(super) fn normalize(
         .iter()
         .map(|(id, record)| NormalizedTest {
             node_id: id.clone(),
+            harness: None,
             status: record.status.to_string(),
             message: record.message.clone(),
             evidence_stream: record.stream,
@@ -316,6 +317,7 @@ pub(super) fn normalize(
     if facts.unhandled > 0 || count("error") > 0 {
         tests.push(NormalizedTest {
             node_id: "<unhandled error between tests>".to_string(),
+            harness: None,
             status: "error".to_string(),
             message: Some("an error was thrown outside any test".to_string()),
             evidence_stream: "stderr",

@@ -1,0 +1,498 @@
+//! Receipts and verdicts for generated reports (JUnit, SARIF), and what a
+//! receipt says about the output it kept.
+
+use std::{fs, os::unix::fs::PermissionsExt};
+
+mod support;
+
+use support::replay::Runner;
+
+/// Test names with their status.
+type Cases<'a> = &'a [(&'a str, &'a str)];
+
+/// What Bun 1.3 writes: file and describe block apart, one case per attempt.
+fn bun_junit(cases: Cases<'_>) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"bun test\">\n  <testsuite name=\"a.test.ts\" file=\"a.test.ts\">\n",
+    );
+    for (name, status) in cases {
+        let open = format!(
+            "    <testcase name=\"{name}\" classname=\"d\" time=\"0.01\" file=\"a.test.ts\" line=\"2\" assertions=\"1\""
+        );
+        out.push_str(&match *status {
+            "failed" => {
+                format!("{open}>\n      <failure type=\"AssertionError\" />\n    </testcase>\n")
+            }
+            "skipped" => format!("{open}>\n      <skipped />\n    </testcase>\n"),
+            _ => format!("{open} />\n"),
+        });
+    }
+    out.push_str("  </testsuite>\n</testsuites>\n");
+    out
+}
+
+/// What Deno 2.9 and Vitest 5 write: the file is the class name.
+fn junit(file: &str, cases: Cases<'_>) -> String {
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n    <testsuite name=\"{file}\">\n"
+    );
+    for (name, status) in cases {
+        out.push_str(&format!(
+            "        <testcase name=\"{name}\" classname=\"{file}\" time=\"0.007\">\n"
+        ));
+        out.push_str(match *status {
+            "failed" => "            <failure message=\"boom\">Error: boom</failure>\n",
+            "skipped" => "            <skipped/>\n",
+            _ => "",
+        });
+        out.push_str("        </testcase>\n");
+    }
+    out.push_str("    </testsuite>\n</testsuites>\n");
+    out
+}
+
+/// Defect 10: the receipt of a failing report said `clean`.
+#[test]
+fn a_failing_report_never_gets_a_clean_receipt() {
+    let bun = Runner::new("bun");
+    bun.recipe(
+        &["bun-test"],
+        &["test"],
+        &bun_junit(&[("adds", "failed"), ("muls", "passed")]),
+        "",
+        1,
+    )
+    .is(
+        "failing",
+        "exit 1 · 1 passed, 1 failed: a.test.ts > d > adds",
+    );
+
+    // The exit code alone is enough: nothing in this report failed.
+    let bun = Runner::new("bun");
+    bun.recipe(
+        &["bun-test"],
+        &["test"],
+        &bun_junit(&[("muls", "passed")]),
+        "",
+        1,
+    )
+    .is(
+        "failing",
+        "exit 1 · 1 passed, failure not attributed to a test",
+    );
+
+    // An artifact someone else produced has no exit code.
+    let observed = Runner::new("bun");
+    let file = observed.project().join("report.xml");
+    fs::write(&file, junit("a_test.ts", &[("adds", "failed")])).unwrap();
+    observed.prog(&[
+        "observe",
+        "--file",
+        file.to_str().unwrap(),
+        "--mime",
+        "application/junit+xml",
+    ]);
+    observed.receipt().is(
+        "failing",
+        "report.xml · 0 passed, 1 failed: a_test.ts > adds",
+    );
+
+    let ruff = Runner::new("ruff");
+    ruff.recipe(&["ruff"], &["check"], &sarif("error"), "", 1)
+        .is("failing", "a.py:1:8: error[F401]: `os` imported but unused");
+    let file = ruff.project().join("report.sarif");
+    for (level, verdict) in [
+        ("note", "clean"),
+        ("error", "failing"),
+        ("note", "not_proven"),
+    ] {
+        fs::write(&file, sarif(level)).unwrap();
+        ruff.prog(&[
+            "observe",
+            "--file",
+            file.to_str().unwrap(),
+            "--mime",
+            "application/sarif+json",
+        ]);
+        ruff.receipt().is(verdict, "report.sarif");
+    }
+}
+
+/// What Ruff writes for one finding in `a.py`.
+fn sarif(level: &str) -> String {
+    serde_json::json!({"version": "2.1.0", "runs": [{
+        "tool": {"driver": {"name": "ruff"}},
+        "results": [{
+            "ruleId": "F401", "level": level, "message": {"text": "`os` imported but unused"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": "a.py"}, "region": {"startLine": 1, "startColumn": 8}
+            }}]
+        }]
+    }]})
+    .to_string()
+}
+
+/// A lint report proves its error fixed while the file is still there.
+#[test]
+fn a_lint_error_is_not_fixed_by_deleting_its_file() {
+    let clean =
+        r#"{"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "ruff"}}, "results": []}]}"#;
+    let stopped = r#"{"version": "2.1.0", "runs": [{"results": [], "invocations": [{"executionSuccessful": false}]}]}"#;
+    let ruff = |runner: &Runner, report: &str, code: i32| {
+        runner.recipe(&["ruff"], &["check"], report, "", code)
+    };
+    for (delete, report, code, verdict, text) in [
+        (false, clean, 0, "fixed", "fixed: a.py:1:8: error[F401]"),
+        (true, clean, 0, "not_proven", "a.py had the error"),
+        (false, clean, 2, "failing", "exit 2"),
+        (
+            false,
+            stopped,
+            0,
+            "not_proven",
+            "could not check everything",
+        ),
+    ] {
+        let runner = Runner::new("ruff");
+        let file = runner.project().join("a.py");
+        fs::write(&file, "import os\n").unwrap();
+        ruff(&runner, &sarif("error"), 1).is("failing", "a.py:1:8");
+        if delete {
+            fs::remove_file(&file).unwrap();
+        }
+        ruff(&runner, report, code).is(verdict, text);
+    }
+
+    // An error that names no file, or one that is not there, proves nothing.
+    for report in [
+        sarif("error").replace("a.py", "generated/b.py"),
+        sarif("error").replace("artifactLocation", "logicalLocation"),
+    ] {
+        let runner = Runner::new("ruff");
+        ruff(&runner, &report, 1).is("failing", "exit 1");
+        ruff(&runner, clean, 0).is("not_proven", "could not be located");
+    }
+}
+
+/// A report the recipe generated itself can prove a fix, and only then.
+#[test]
+fn a_generated_report_proves_a_fix_only_when_the_test_passed() {
+    let deno = |summary: &str| format!("running 2 tests from ./a_test.ts\n\n{summary}\n");
+    let broken = junit("./a_test.ts", &[("adds", "failed"), ("muls", "passed")]);
+    let ok = deno("ok | 2 passed | 0 failed (9ms)");
+    let cases: &[(&str, Cases<'_>, &str, i32, &str, &str)] = &[
+        (
+            "fixed",
+            &[("adds", "passed"), ("muls", "passed")],
+            &ok,
+            0,
+            "fixed",
+            "fixed: a_test.ts > adds",
+        ),
+        (
+            "deleted",
+            &[("muls", "passed")],
+            &ok,
+            0,
+            "not_proven",
+            "shrank",
+        ),
+        (
+            "renamed",
+            &[("sums", "passed"), ("muls", "passed")],
+            &ok,
+            0,
+            "not_proven",
+            "did not run again",
+        ),
+        (
+            "skipped",
+            &[("adds", "skipped"), ("muls", "passed")],
+            &ok,
+            0,
+            "not_proven",
+            "NOT PROVEN",
+        ),
+        (
+            "retried",
+            &[("adds", "passed"), ("muls", "passed")],
+            &deno("ok | 2 passed | 0 failed | 1 flaky (9ms)"),
+            0,
+            "not_proven",
+            "retried",
+        ),
+        (
+            "no summary",
+            &[("adds", "passed"), ("muls", "passed")],
+            "",
+            0,
+            "not_proven",
+            "no summary",
+        ),
+        (
+            "crashed",
+            &[("adds", "passed"), ("muls", "passed")],
+            &ok,
+            1,
+            "failing",
+            "exit 1",
+        ),
+    ];
+    for (name, now, stdout, code, verdict, text) in cases {
+        let runner = Runner::new("deno");
+        runner
+            .recipe(
+                &["deno-test"],
+                &["test"],
+                &broken,
+                &deno("FAILED | 1 passed | 1 failed (9ms)"),
+                1,
+            )
+            .is("failing", "a_test.ts > adds");
+        let receipt = runner.recipe(
+            &["deno-test"],
+            &["test"],
+            &junit("./a_test.ts", now),
+            stdout,
+            *code,
+        );
+        assert_eq!(receipt.verdict, *verdict, "{name}: {}", receipt.text);
+        receipt.is(verdict, text);
+    }
+
+    // A report cut off after the last case it needs.
+    let runner = Runner::new("deno");
+    runner.recipe(&["deno-test"], &["test"], &broken, "", 1);
+    let fixed = junit("./a_test.ts", &[("adds", "passed"), ("muls", "passed")]);
+    let cut = fixed.replace("    </testsuite>\n</testsuites>\n", "");
+    runner
+        .recipe(&["deno-test"], &["test"], &cut, &ok, 0)
+        .is("not_proven", "cut off");
+
+    // An observed file has no command behind it, so it proves nothing.
+    let observed = Runner::new("deno");
+    let file = observed.project().join("report.xml");
+    for (report, verdict) in [(&broken, "failing"), (&fixed, "not_proven")] {
+        fs::write(&file, report).unwrap();
+        observed.prog(&[
+            "observe",
+            "--file",
+            file.to_str().unwrap(),
+            "--mime",
+            "application/junit+xml",
+            "--selection-scope",
+            "suite",
+            "--selection-exhaustive",
+        ]);
+        observed.receipt().is(verdict, "report.xml");
+    }
+}
+
+/// Bun writes one case per attempt, and an expected failure as a pass.
+#[test]
+fn a_bun_report_proves_a_fix_with_its_test_files() {
+    let source = "import { test } from 'bun:test'; test('adds', f); test('muls', f);\n";
+    let passed: Cases<'_> = &[("adds", "passed"), ("muls", "passed")];
+    let retried: Cases<'_> = &[("adds", "failed"), ("adds", "passed"), ("muls", "passed")];
+    for (source, now, verdict, text) in [
+        (Some(source), passed, "fixed", "fixed: a.test.ts > d > adds"),
+        (Some(source), retried, "not_proven", "adds (flaky)"),
+        (
+            Some("test.failing('adds', f)"),
+            passed,
+            "not_proven",
+            "adds (xfailed)",
+        ),
+        (
+            Some("test.failing('other', f)"),
+            passed,
+            "fixed",
+            "fixed: a.test.ts > d > adds",
+        ),
+        (
+            Some("test.failing.each(rows)('adds', f)"),
+            passed,
+            "not_proven",
+            "NOT PROVEN",
+        ),
+        (None, passed, "not_proven", "NOT PROVEN"),
+    ] {
+        let runner = Runner::new("bun");
+        if let Some(source) = source {
+            fs::write(runner.project().join("a.test.ts"), source).unwrap();
+        }
+        let broken = bun_junit(&[("adds", "failed"), ("muls", "passed")]);
+        runner.recipe(&["bun-test"], &["test"], &broken, "", 1);
+        runner
+            .recipe(&["bun-test"], &["test"], &bun_junit(now), "", 0)
+            .is(verdict, text);
+    }
+}
+
+/// Defect 12: a truncated capture claimed that the full output was kept.
+#[test]
+fn a_receipt_says_when_output_was_cut() {
+    let runner = Runner::new("pytest");
+    let long = "x\n".repeat(400);
+    let kept = runner.run(&[], &long, "", 0);
+    kept.is("clean", "full output kept (400 lines)");
+    let program = runner.program().to_string();
+    runner.prog(&["run", "--max-stdout-bytes", "100", "--", &program]);
+    let cut = runner.receipt();
+    assert!(!cut.text.contains("full output"), "{}", cut.text);
+    cut.is("clean", "output cut off, 50 lines kept");
+}
+
+/// A recipe without a command asks the tool to name its tests, so its own
+/// rerun can prove the fix.
+#[test]
+fn default_recipe_commands_can_prove_a_fix() {
+    for (recipe, tool, failing, passing) in [
+        (
+            "pytest",
+            "pytest",
+            "t.py::test_a FAILED [ 50%]\nt.py::test_b PASSED [100%]\n==== 1 failed, 1 passed in 0.01s ====\n",
+            "t.py::test_a PASSED [ 50%]\nt.py::test_b PASSED [100%]\n==== 2 passed in 0.01s ====\n",
+        ),
+        (
+            "go-test",
+            "go",
+            "=== RUN   TestA\n--- FAIL: TestA (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\nFAIL\nFAIL\texample.com/m\t0.1s\nFAIL\n",
+            "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\nPASS\nok  \texample.com/m\t0.1s\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let output = dir.path().join("output");
+        let script = bin.join(tool);
+        // Without `-v`, a real runner names nothing.
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' -v '*) ;; *) echo quiet; exit 0;; esac\ncat '{0}'\n! grep -q FAIL '{0}'\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let store = dir.path().to_str().unwrap();
+        for text in [failing, passing] {
+            fs::write(&output, text).unwrap();
+            let run =
+                support::prog_with_env(&["--dir", store, "recipe", recipe], &[("PATH", &path)]);
+            assert!(run.status.success(), "{}", support::stdout(&run));
+        }
+        let receipt = support::prog(&["--dir", store, "receipt"]);
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+        assert_eq!(receipt["receipts"][0]["verdict"], "fixed", "{receipt:#}");
+    }
+}
+
+/// A report that lost its last suite names the fixed test and hides the rest.
+#[test]
+fn a_report_cut_off_between_two_suites_never_proves_a_fix() {
+    let bun = Runner::new("bun");
+    let source = "test('adds', f); test('muls', f);";
+    fs::write(bun.project().join("a.test.ts"), source).unwrap();
+    bun.recipe(
+        &["bun-test"],
+        &["test"],
+        &bun_junit(&[("adds", "failed"), ("muls", "passed")]),
+        "",
+        1,
+    )
+    .is("failing", "a.test.ts > d > adds");
+    let passing = bun_junit(&[("adds", "passed"), ("muls", "passed")]);
+    let cut = passing
+        .strip_suffix("</testsuites>\n")
+        .expect("the fixture ends with its root element");
+    bun.recipe(&["bun-test"], &["test"], cut, "", 0)
+        .is("not_proven", "ends before");
+}
+
+/// A JUnit file that is cut off, or that states totals it does not list, may
+/// be missing the failure: its passes are not a clean run.
+#[test]
+fn a_junit_file_that_is_missing_results_is_never_clean() {
+    let suite = |attributes: &str, cases: &str| {
+        format!("<testsuites {attributes}><testsuite name=\"s\" {attributes}>{cases}")
+    };
+    let adds = r#"<testcase name="adds" classname="c"/>"#;
+    let end = "</testsuite></testsuites>\n";
+    let two = r#"tests="2" failures="1""#;
+    let flaky = r#"<testcase name="muls" classname="c"><flakyFailure message="x"/></testcase>"#;
+    for (report, verdict, text) in [
+        (
+            suite(r#"tests="1" failures="0""#, adds) + end,
+            "clean",
+            "1 passed, 0 failed",
+        ),
+        (
+            suite(r#"tests="2" failures="0""#, &format!("{adds}{flaky}")) + end,
+            "clean",
+            "2 passed, 0 failed",
+        ),
+        // Cut off between two cases, inside one, and before the end tags.
+        (suite(two, adds), "not_proven", "ends before"),
+        (
+            suite(two, &format!("{adds}<testcase name=\"muls\"><fail")),
+            "not_proven",
+            "ends before",
+        ),
+        (
+            suite(r#"tests="1" failures="0""#, adds),
+            "not_proven",
+            "ends before",
+        ),
+        // Complete markup that lists fewer tests or failures than it states.
+        (
+            suite(r#"tests="2" failures="0""#, adds) + end,
+            "not_proven",
+            "declares 2 tests but lists 1",
+        ),
+        (
+            suite(r#"tests="1" failures="1""#, adds) + end,
+            "not_proven",
+            "declares 1 failing tests but lists 0",
+        ),
+        // A listed failure stays the answer.
+        (
+            suite(two, &format!("{adds}<testcase name=\"muls\"><failure/>")),
+            "failing",
+            "muls",
+        ),
+    ] {
+        let observed = Runner::new("pytest");
+        let file = observed.project().join("report.xml");
+        fs::write(&file, &report).unwrap();
+        observed.prog(&[
+            "observe",
+            "--file",
+            file.to_str().unwrap(),
+            "--mime",
+            "application/junit+xml",
+        ]);
+        observed.receipt().is(verdict, text);
+    }
+}
+
+/// A report recipe whose totals do not match cannot prove a fix either, even
+/// when its markup is complete and the command succeeded.
+#[test]
+fn a_report_recipe_with_wrong_totals_is_not_proof() {
+    let runner = Runner::new("deno");
+    let broken = junit("./a_test.ts", &[("adds", "failed"), ("muls", "passed")]);
+    let fixed = junit("./a_test.ts", &[("adds", "passed"), ("muls", "passed")]);
+    let ok = "ok | 2 passed | 0 failed (1ms)\n";
+    let wrong = fixed.replacen("<testsuites", "<testsuites tests=\"3\" failures=\"0\"", 1);
+    assert_ne!(wrong, fixed);
+    runner.recipe(&["deno-test"], &["test"], &broken, "", 1);
+    runner
+        .recipe(&["deno-test"], &["test"], &wrong, ok, 0)
+        .is("not_proven", "declares 3 tests but lists 2");
+    runner
+        .recipe(&["deno-test"], &["test"], &fixed, ok, 0)
+        .is("fixed", "adds");
+}

@@ -79,6 +79,9 @@ pub(crate) fn cursor_context(
     })
 }
 
+const MAX_INSPECT_LIMIT: usize = 100;
+const MAX_SEARCH_LIMIT: usize = 200;
+
 pub(crate) fn inspect_cursor(
     store: &Store,
     lens_dir: Option<&Path>,
@@ -91,26 +94,27 @@ pub(crate) fn inspect_cursor(
             reason: "--goal must not be empty".to_string(),
         });
     }
-    if args.limit > 100 {
+    if args.limit > MAX_INSPECT_LIMIT {
         return Err(CoreError::BadArgs {
             operation: "inspect".to_string(),
-            reason: "--limit must be at most 100".to_string(),
+            reason: format!("--limit must be at most {MAX_INSPECT_LIMIT}"),
         });
     }
     let context = cursor_context(store, &args.cursor, &args.path)?;
     let request = InspectRequest::builder(args.cursor.clone())
         .goal(args.goal.clone())
         .scope_path(context.target_path.clone())
-        .limit(args.limit.saturating_mul(4).min(100))
+        .limit(args.limit)
         .hints(CommandHintConfig::NAV_ALL)
         .build();
-    let mut response = build_inspect_response(context.payload.as_value(), &request)?;
-    let lens = cursor_lens(lens_dir, context.record.record(), &mut response.warnings);
+    let mut lens_warnings = Vec::new();
+    let lens = cursor_lens(lens_dir, context.record.record(), &mut lens_warnings);
     let options = FindingOptions {
         goal: Some(args.goal.clone()),
         cursor: Some(args.cursor.clone()),
         scope_path: Some(context.target_path.clone()),
-        limit: args.limit.saturating_mul(4).min(100),
+        kind: args.kind.clone(),
+        limit: args.limit,
         hints: CommandHintConfig::NAV_ALL,
         workspace_root: std::env::current_dir().ok(),
         identity: FindingIdentityContext {
@@ -128,17 +132,25 @@ pub(crate) fn inspect_cursor(
                 .and_then(|observation| observation.lens.clone()),
         },
     };
-    response.findings =
-        ranked_findings_with_lens(context.payload.as_value(), &options, lens.as_ref())?;
-    if let Some(kind) = &args.kind {
-        let kind = normalize_finding_kind(kind);
-        response
-            .findings
-            .retain(|finding| finding_matches_kind(finding, &kind));
+    let scan = scan_findings_with_lens(context.payload.as_value(), &options, lens.as_ref())?;
+    let total = scan.total;
+    if !scan.gaps.is_empty() {
+        lens_warnings.push(
+            "inspect findings are partial; narrow --path to traverse a smaller subtree".to_string(),
+        );
     }
-    response.findings.truncate(args.limit);
-    for (index, finding) in response.findings.iter_mut().enumerate() {
-        finding.rank = index as u64 + 1;
+    let partial = !scan.gaps.is_empty();
+    let mut response = inspect_response(&request, scan);
+    response.warnings.extend(lens_warnings);
+    if partial {
+        response.omitted.push(OmittedRegion {
+            path: context.target_path.clone(),
+            reason: OmissionReason::NodeBudget,
+            detail: Some("inspect finding traversal reached its bound".to_string()),
+            extra: Extra::new(),
+        });
+    }
+    for finding in &mut response.findings {
         if let Some(value) = prog_core::pointer::get(context.payload.as_value(), &finding.path)? {
             finding.evidence_ref = Some(evidence_ref(EvidenceRefInput {
                 source_id: &context.record.source_id,
@@ -156,26 +168,13 @@ pub(crate) fn inspect_cursor(
     }
     let cache_stale = cache_is_stale(Some(&context.cache));
     response.cache = Some(context.cache);
-    let scoped_value = prog_core::pointer::get(context.payload.as_value(), &context.target_path)?
-        .expect("cursor_context validated the target path");
-    if exceeds_node_budget(scoped_value, 10_000, 64) {
-        response.omitted.push(OmittedRegion {
-            path: context.target_path.clone(),
-            reason: OmissionReason::NodeBudget,
-            detail: Some("inspect finding traversal reached the 10000-node budget".to_string()),
-            extra: Extra::new(),
-        });
-        response.warnings.push(
-            "inspect findings are partial; narrow --path to traverse a smaller subtree".to_string(),
-        );
-    }
     if cache_stale {
         response.warnings.push(format!(
             "cached payload age_seconds={}; inspect did not contact upstream",
             context.age_seconds
         ));
     }
-    bound_inspect_response(&mut response, ctx.max_envelope_bytes())?;
+    bound_inspect_response(&mut response, total, args.limit, ctx.max_envelope_bytes())?;
     Ok(response)
 }
 
@@ -195,17 +194,19 @@ pub(crate) fn evidence_cursor(
     )?;
     let mut lens_warnings = Vec::new();
     let lens = cursor_lens(lens_dir, context.record.record(), &mut lens_warnings);
-    if let Some(finding) = ranked_findings_with_lens(
+    if let Some(finding) = scan_findings_with_lens(
         context.payload.as_value(),
         &FindingOptions {
             cursor: Some(args.cursor.clone()),
             scope_path: Some(context.target_path.clone()),
-            limit: 20,
+            // Any number of findings below this path may outrank the one on it.
+            limit: usize::MAX,
             hints: CommandHintConfig::NAV_ALL,
             ..FindingOptions::default()
         },
         lens.as_ref(),
     )?
+    .findings
     .into_iter()
     .find(|finding| finding.path == context.target_path)
     {
@@ -254,10 +255,10 @@ pub(crate) fn search_cursor(
     regex: bool,
     ctx: &InvocationContext,
 ) -> Result<SearchResponse> {
-    if limit > 200 {
+    if limit > MAX_SEARCH_LIMIT {
         return Err(CoreError::BadArgs {
             operation: "search".to_string(),
-            reason: "--limit must be at most 200".to_string(),
+            reason: format!("--limit must be at most {MAX_SEARCH_LIMIT}"),
         });
     }
     let context = cursor_context(store, cursor, path)?;
@@ -287,7 +288,7 @@ pub(crate) fn search_cursor(
             context.age_seconds
         ));
     }
-    bound_search_response(&mut response, ctx.max_envelope_bytes())?;
+    bound_search_response(&mut response, limit, ctx.max_envelope_bytes())?;
     Ok(response)
 }
 
@@ -308,22 +309,6 @@ fn cursor_lens(
     }
 }
 
-fn normalize_finding_kind(kind: &str) -> String {
-    kind.trim().to_ascii_lowercase().replace('-', "_")
-}
-
-fn finding_matches_kind(finding: &prog_core::Finding, kind: &str) -> bool {
-    normalize_finding_kind(&finding.kind) == kind
-        || (kind == "error"
-            && (finding.severity.as_deref() == Some("error")
-                || finding.kind.contains("error")
-                || finding.kind.contains("failure")
-                || finding.kind.contains("exception")
-                || finding.kind.contains("panic")
-                || finding.kind.contains("timeout")))
-        || (kind == "warning" && finding.severity.as_deref() == Some("warning"))
-}
-
 fn source_command_from_provenance(provenance: Option<&CallProvenance>) -> Option<String> {
     let argv = provenance?
         .extra
@@ -341,13 +326,52 @@ fn source_command_from_provenance(provenance: Option<&CallProvenance>) -> Option
     )
 }
 
-fn bound_inspect_response(response: &mut InspectResponse, max_envelope_bytes: usize) -> Result<()> {
-    let budget = max_envelope_bytes;
-    let original_len = response.findings.len();
-    while serde_json::to_vec(response)?.len() > budget && !response.findings.is_empty() {
+/// Say how many results are not shown and what actually shows more of them:
+/// a higher limit only helps while the limit is what cut the list.
+fn left_out_warning(
+    noun: &str,
+    shown: usize,
+    total: usize,
+    limit: usize,
+    max_limit: usize,
+    narrow: &str,
+) -> String {
+    let advice = if shown < limit {
+        format!("the rest did not fit the output budget; {narrow}, or raise --budget-bytes")
+    } else if limit < max_limit {
+        format!("raise --limit (at most {max_limit}), or {narrow}")
+    } else {
+        format!("--limit is at its maximum; {narrow}")
+    };
+    format!("showing {shown} of {total} {noun}; {advice}")
+}
+
+fn bound_inspect_response(
+    response: &mut InspectResponse,
+    total: usize,
+    limit: usize,
+    budget: usize,
+) -> Result<()> {
+    let core_warning = prog_core::findings_left_out(response.findings.len(), total);
+    response.warnings.retain(|warning| *warning != core_warning);
+    let requested = response.findings.len();
+    while total > response.findings.len() || serde_json::to_vec(response)?.len() > budget {
+        // Measure with the final warning in place, so that it always fits too.
+        response.warnings.push(left_out_warning(
+            "findings",
+            response.findings.len(),
+            total,
+            limit,
+            MAX_INSPECT_LIMIT,
+            "narrow with --kind or --path",
+        ));
+        if serde_json::to_vec(response)?.len() <= budget || response.findings.is_empty() {
+            break;
+        }
+        response.warnings.pop();
         response.findings.pop();
     }
-    if response.findings.len() < original_len
+    if response.findings.len() < requested
         && response
             .omitted
             .iter()
@@ -359,13 +383,9 @@ fn bound_inspect_response(response: &mut InspectResponse, max_envelope_bytes: us
             detail: Some("inspect findings were compacted to the disclosure budget".to_string()),
             extra: Extra::new(),
         });
-        response.warnings.push(format!(
-            "inspect retained {} of {original_len} findings to enforce the disclosure budget",
-            response.findings.len()
-        ));
-    }
-    while serde_json::to_vec(response)?.len() > budget && !response.findings.is_empty() {
-        response.findings.pop();
+        while serde_json::to_vec(response)?.len() > budget && !response.findings.is_empty() {
+            response.findings.pop();
+        }
     }
     if serde_json::to_vec(response)?.len() > budget {
         response.warnings.truncate(1);
@@ -374,29 +394,37 @@ fn bound_inspect_response(response: &mut InspectResponse, max_envelope_bytes: us
     Ok(())
 }
 
-fn bound_search_response(response: &mut SearchResponse, max_envelope_bytes: usize) -> Result<()> {
-    let budget = max_envelope_bytes;
-    let original_len = response.hits.len();
-    while serde_json::to_vec(response)?.len() > budget && !response.hits.is_empty() {
-        response.hits.pop();
-    }
-    if response.hits.len() < original_len {
-        response.omitted.push(OmittedRegion {
-            path: response.scope_path.clone().unwrap_or_default(),
-            reason: OmissionReason::NodeBudget,
-            detail: Some("search hits were compacted to the disclosure budget".to_string()),
-            extra: Extra::new(),
-        });
-        response.warnings.push(format!(
-            "search retained {} of {original_len} hits to enforce the disclosure budget",
-            response.hits.len()
+fn bound_search_response(response: &mut SearchResponse, limit: usize, budget: usize) -> Result<()> {
+    let matched = response
+        .extra
+        .get("matched")
+        .and_then(Value::as_u64)
+        .and_then(|matched| usize::try_from(matched).ok())
+        .unwrap_or(response.hits.len());
+    let core_warning = prog_core::matches_left_out(response.hits.len(), matched);
+    response.warnings.retain(|warning| *warning != core_warning);
+    while matched > response.hits.len() || serde_json::to_vec(response)?.len() > budget {
+        response.warnings.push(left_out_warning(
+            "matches",
+            response.hits.len(),
+            matched,
+            limit,
+            MAX_SEARCH_LIMIT,
+            "narrow with --path or a more specific query",
         ));
-    }
-    while serde_json::to_vec(response)?.len() > budget && !response.hits.is_empty() {
+        if serde_json::to_vec(response)?.len() <= budget || response.hits.is_empty() {
+            break;
+        }
+        response.warnings.pop();
         response.hits.pop();
-    }
-    for (index, hit) in response.hits.iter_mut().enumerate() {
-        hit.rank = index as u64 + 1;
+        if response.omitted.is_empty() {
+            response.omitted.push(OmittedRegion {
+                path: response.scope_path.clone().unwrap_or_default(),
+                reason: OmissionReason::NodeBudget,
+                detail: Some("search hits were compacted to the disclosure budget".to_string()),
+                extra: Extra::new(),
+            });
+        }
     }
     Ok(())
 }
@@ -426,30 +454,4 @@ fn bound_evidence_block(block: &mut EvidenceBlock, max_envelope_bytes: usize) ->
             .retain(|command| matches!(command, prog_core::NavigationCommand::Expand));
     }
     Ok(())
-}
-
-fn exceeds_node_budget(value: &Value, max_nodes: usize, max_depth: usize) -> bool {
-    fn visit(
-        value: &Value,
-        depth: usize,
-        max_depth: usize,
-        max_nodes: usize,
-        visited: &mut usize,
-    ) -> bool {
-        if depth > max_depth || *visited >= max_nodes {
-            return true;
-        }
-        *visited += 1;
-        match value {
-            Value::Array(items) => items
-                .iter()
-                .any(|item| visit(item, depth + 1, max_depth, max_nodes, visited)),
-            Value::Object(map) => map
-                .values()
-                .any(|item| visit(item, depth + 1, max_depth, max_nodes, visited)),
-            _ => false,
-        }
-    }
-    let mut visited = 0usize;
-    visit(value, 0, max_depth, max_nodes, &mut visited)
 }

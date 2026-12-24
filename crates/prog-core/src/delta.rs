@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::coding_provider::split_repeated_title;
 use crate::{
     ComparabilityAssessment, DeltaFinding, DeltaFindingStatus, EvidenceAvailability, Extra,
     Finding, OBSERVATION_DELTA_SCHEMA, ObservationDelta, ObservationRecord, ScopeRelationship,
@@ -19,6 +20,10 @@ const MAX_PROVIDER_WARNINGS: usize = 3;
 /// only failing tests. `tests` maps each named test id to its status.
 /// `warnings` are the provider's own explanations of why its selection may be
 /// unproven (for example Cargo's fail-fast), surfaced as delta remediation.
+///
+/// Ids of Cargo tests start with the test binary that ran them
+/// (`calc tests::adds`, `calc tests/it.rs adds`), because libtest ids repeat
+/// across crates. A test recorded more than once keeps its worst status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TestPopulation {
     pub tests: BTreeMap<String, String>,
@@ -35,37 +40,103 @@ pub struct TestPopulation {
     /// harness, package, or file that started also finished and named its
     /// tests, so a test absent from `tests` never ran in this run.
     pub names_every_test_that_ran: bool,
+    /// Cargo selected one package, so a binary named without its package is
+    /// still identified when only its build hash changed.
+    pub one_package: bool,
+}
+
+/// Worst outcome first: a test that failed anywhere in a run did not pass.
+fn severity(status: &str) -> u8 {
+    match status {
+        "error" => 4,
+        "failed" => 3,
+        "passed" => 0,
+        _ => 1,
+    }
+}
+
+/// `tests/it.rs#1f2e3d4c adds` without the build hash older Cargo versions
+/// need to tell two packages' `tests/it.rs` apart.
+fn without_build_hash(id: &str) -> Option<String> {
+    let (target, rest) = id.split_once('#')?;
+    let (hash, name) = rest.split_once(' ')?;
+    (!hash.is_empty()
+        && hash.len() <= 8
+        && !target.contains(' ')
+        && hash.chars().all(|ch| ch.is_ascii_hexdigit()))
+    .then(|| format!("{target} {name}"))
+}
+
+/// How the ids of tests inside an unimportable file or module start:
+/// `tests/test_b.py` (pytest), `unittest.loader._FailedTest.tests.test_b`,
+/// `src/b.test.js` (Jest, Vitest).
+fn inside_container(id: &str) -> Option<String> {
+    if let Some(module) = id.strip_prefix(crate::coding_provider::unittest::LOADER_FAILURE) {
+        return Some(format!("{module}."));
+    }
+    if id.contains("::") || id.contains(" > ") || id.contains(char::is_whitespace) {
+        return None;
+    }
+    if id.ends_with(".py") {
+        return Some(format!("{id}::"));
+    }
+    [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
+        .iter()
+        .any(|extension| id.ends_with(extension))
+        .then(|| format!("{id} > "))
+}
+
+/// A test id as people read it: without a build hash, and an unimportable
+/// unittest module by its own name.
+pub(crate) fn displayed_test_id(id: &str) -> String {
+    let module = id.strip_prefix(crate::coding_provider::unittest::LOADER_FAILURE);
+    without_build_hash(id).unwrap_or_else(|| module.unwrap_or(id).to_string())
 }
 
 impl TestPopulation {
-    /// Read `/provider/normalized` from a persisted run payload. `None` when
-    /// the observation has no coding-provider test records.
+    /// Read `/provider/normalized` from a persisted run payload, or the cases
+    /// of a JUnit report. `None` when the observation has no test records.
     pub fn from_payload(payload: &Value) -> Option<Self> {
-        let normalized = payload.pointer("/provider/normalized")?;
-        let records = normalized.get("tests")?.as_array()?;
-        let mut skipped_tests = records
-            .iter()
-            .filter(|record| record.get("status").and_then(Value::as_str) == Some("skipped"))
-            .filter_map(|record| record.get("node_id")?.as_str().map(ToOwned::to_owned))
-            .collect::<Vec<_>>();
+        let Some(normalized) = payload.pointer("/provider/normalized") else {
+            return crate::report::junit_population(payload);
+        };
+        normalized.get("tests")?.as_array()?;
+        let mut skipped_tests = Vec::new();
+        let mut tests = BTreeMap::<String, String>::new();
+        for (id, status) in crate::coding_provider::named_results(normalized) {
+            if status == "skipped" {
+                skipped_tests.push(id.clone());
+            }
+            match tests.get(&id) {
+                Some(known) if severity(known) >= severity(status) => {}
+                _ => {
+                    tests.insert(id, status.to_string());
+                }
+            }
+        }
         skipped_tests.sort();
-        let tests = records
-            .iter()
-            .filter_map(|record| {
-                Some((
-                    record.get("node_id")?.as_str()?.to_string(),
-                    record.get("status")?.as_str()?.to_string(),
-                ))
-            })
-            .collect();
+        // Tests, not results: a runner that counts two results of one test
+        // (failed subtests, a failed teardown) says so.
+        let repeated = |what: &str| {
+            normalized
+                .get(crate::coding_provider::REPEATED)
+                .and_then(|repeated| repeated.get(what))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
         let executed = normalized
             .pointer("/counts/executed")
-            .and_then(Value::as_u64);
+            .and_then(Value::as_u64)
+            .map(|executed| executed.saturating_sub(repeated("results")));
         let failing = normalized.get("counts").and_then(|counts| {
             let failed = counts.get("failed").and_then(Value::as_u64);
             let errors = counts.get("error").and_then(Value::as_u64);
-            (failed.is_some() || errors.is_some())
-                .then(|| failed.unwrap_or(0).saturating_add(errors.unwrap_or(0)))
+            (failed.is_some() || errors.is_some()).then(|| {
+                failed
+                    .unwrap_or(0)
+                    .saturating_add(errors.unwrap_or(0))
+                    .saturating_sub(repeated("failures"))
+            })
         });
         let skipped = normalized
             .pointer("/counts/skipped")
@@ -93,12 +164,68 @@ impl TestPopulation {
             skipped_tests,
             warnings,
             names_every_test_that_ran,
+            one_package: normalized
+                .get(crate::coding_provider::ONE_PACKAGE)
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
+    }
+
+    /// The status this run gives a test the `baseline` recorded as `id`.
+    /// A file or module that could not be imported is no test: it passed when
+    /// a test inside it did.
+    /// A title that several tests share now stands for the earlier ones when
+    /// there are no fewer of them.
+    /// When Cargo rebuilt `tests/it.rs` under another hash (a dependency
+    /// changed), it is the same binary only if the baseline selected one
+    /// package and exactly one binary here has that name.
+    pub fn status_of(&self, id: &str, baseline: &Self) -> Option<&str> {
+        if let Some(status) = self.tests.get(id) {
+            return Some(status);
+        }
+        if baseline
+            .tests
+            .get(id)
+            .is_some_and(|status| status == "error")
+            && let Some(inside) = inside_container(id)
+            && self
+                .tests
+                .iter()
+                .any(|(test, status)| status == "passed" && test.starts_with(&inside))
+        {
+            return Some("passed");
+        }
+        let (title, before) = split_repeated_title(id);
+        if let Some((_, status)) = self.tests.iter().find(|(other, _)| {
+            let (other, now) = split_repeated_title(other);
+            now > 1 && other == title && now >= before
+        }) {
+            return Some(status);
+        }
+        if !baseline.one_package {
+            return None;
+        }
+        let wanted = without_build_hash(id)?;
+        let target = wanted.split_once(' ')?.0;
+        let mut builds = BTreeSet::new();
+        let mut status = None;
+        for (candidate, found) in &self.tests {
+            let Some(name) = without_build_hash(candidate) else {
+                continue;
+            };
+            if name.split_once(' ').is_some_and(|(name, _)| name == target) {
+                builds.insert(candidate.split_once(' ').map_or("", |(build, _)| build));
+            }
+            if name == wanted {
+                status = Some(found.as_str());
+            }
+        }
+        (builds.len() == 1).then_some(status).flatten()
     }
 
     /// Whether passing tests are listed by name (verbose output), so a test
     /// missing from this population was not run rather than merely unnamed.
-    fn names_passing_tests(&self) -> bool {
+    pub(crate) fn names_passing_tests(&self) -> bool {
         self.tests.values().any(|status| status == "passed")
     }
 }
@@ -149,14 +276,15 @@ pub fn test_population_reasons(
         if !matches!(status.as_str(), "failed" | "error") {
             continue;
         }
-        match subject.tests.get(test).map(String::as_str) {
+        let shown = displayed_test_id(test);
+        match subject.status_of(test, baseline) {
             Some("passed" | "failed" | "error") => {}
-            Some(other) => narrowed.push(format!("{test} ({other})")),
-            None if subject.names_passing_tests() => narrowed.push(format!("{test} (missing)")),
+            Some(other) => narrowed.push(format!("{shown} ({other})")),
+            None if subject.names_passing_tests() => narrowed.push(format!("{shown} (missing)")),
             // Quiet output names only failures. An unnamed test may have
             // passed, or been deleted while another test took its place in
             // the count; the output cannot tell these apart.
-            None => unnamed.push(test.clone()),
+            None => unnamed.push(shown),
         }
     }
     if !unnamed.is_empty() {
@@ -286,12 +414,38 @@ pub fn compare_observations_with_tests(
     baseline_tests: Option<&TestPopulation>,
     subject_tests: Option<&TestPopulation>,
 ) -> ObservationDelta {
+    compare_observations_with_evidence(
+        baseline,
+        subject,
+        baseline_findings,
+        subject_findings,
+        baseline_tests,
+        subject_tests,
+        &[],
+    )
+}
+
+/// [`compare_observations_with_tests`] with what the caller knows beyond the
+/// two records: every reason in `unproven` blocks the absence proof.
+pub fn compare_observations_with_evidence(
+    baseline: &ObservationRecord,
+    subject: &ObservationRecord,
+    baseline_findings: &[Finding],
+    subject_findings: &[Finding],
+    baseline_tests: Option<&TestPopulation>,
+    subject_tests: Option<&TestPopulation>,
+    unproven: &[String],
+) -> ObservationDelta {
     let covered_skips = covered_skipped_tests(subject, baseline_tests, subject_tests);
     let mut assessment = assess(baseline, subject, covered_skips);
     let population_reasons = test_population_reasons(baseline_tests, subject_tests);
     if !population_reasons.is_empty() {
         assessment.can_prove_absence = false;
         assessment.reasons.extend(population_reasons);
+    }
+    if !unproven.is_empty() {
+        assessment.can_prove_absence = false;
+        assessment.reasons.extend(unproven.iter().cloned());
     }
     if !assessment.can_prove_absence {
         // The provider already knows how to make its selection provable (for
@@ -826,6 +980,7 @@ mod tests {
             skipped_tests: Vec::new(),
             warnings: Vec::new(),
             names_every_test_that_ran: false,
+            one_package: false,
         }
     }
 
@@ -850,6 +1005,47 @@ mod tests {
                 .insert((*name).to_string(), "skipped".to_string());
         }
         tests
+    }
+
+    #[test]
+    fn an_unimportable_file_passed_when_a_test_inside_it_did() {
+        let population = |tests: &[(&str, &str)]| TestPopulation {
+            tests: tests
+                .iter()
+                .map(|(id, status)| ((*id).to_string(), (*status).to_string()))
+                .collect(),
+            ..TestPopulation::default()
+        };
+        for (file, inside, elsewhere) in [
+            ("t/test_b.py", "t/test_b.py::x", "t/test_b.pyx::x"),
+            (
+                "src/b.test.ts",
+                "src/b.test.ts > b > x",
+                "src/b.test.tsx > x",
+            ),
+            ("unittest.loader._FailedTest.t.b", "t.b.B.x", "t.bb.B.x"),
+        ] {
+            let before = population(&[(file, "error")]);
+            let status = |id: &str, status: &str| {
+                population(&[(id, status)])
+                    .status_of(file, &before)
+                    .map(ToOwned::to_owned)
+            };
+            assert_eq!(
+                status(inside, "passed").as_deref(),
+                Some("passed"),
+                "{file}"
+            );
+            assert_eq!(status(inside, "skipped"), None, "{file}");
+            assert_eq!(status(inside, "failed"), None, "{file}");
+            assert_eq!(status(elsewhere, "passed"), None, "{file}");
+            // A failing test is not a container.
+            let failed = population(&[(file, "failed")]);
+            assert_eq!(
+                population(&[(inside, "passed")]).status_of(file, &failed),
+                None
+            );
+        }
     }
 
     #[test]

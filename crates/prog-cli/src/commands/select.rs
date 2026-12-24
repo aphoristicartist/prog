@@ -108,7 +108,15 @@ fn select_response(
     fields: &[String],
     result: prog_core::SelectResult,
 ) -> SelectResponse {
-    let mut warnings = Vec::new();
+    let mut warnings = result.warnings;
+    warnings.extend(
+        args.filters
+            .iter()
+            .filter(|filter| compares_with_doubled_equals(filter))
+            .map(|filter| {
+                format!("'{filter}' compares with a text that starts with '='; for equality write field=value, not ==")
+            }),
+    );
     if result.unknown > 0 {
         warnings.push(format!(
             "{} record(s) have a redacted filter field; they are counted as unknown, neither matching nor excluded",
@@ -140,6 +148,16 @@ fn select_response(
     }
 }
 
+/// Whether a filter was probably meant as `field == value`. A quoted operand
+/// (`formula="=SUM(A1)"`) is deliberate.
+fn compares_with_doubled_equals(filter: &str) -> bool {
+    prog_core::SelectFilter::parse(filter).is_ok_and(|parsed| {
+        parsed.op == prog_core::FilterOp::Equals
+            && parsed.operand.starts_with('=')
+            && filter.ends_with(&format!("={}", parsed.operand))
+    })
+}
+
 fn record_select_event(store: &Store, cursor: &str, path: &str, result: &prog_core::SelectResult) {
     let indices = result
         .returned
@@ -168,22 +186,46 @@ fn record_select_event(store: &Store, cursor: &str, path: &str, result: &prog_co
     let _ = store.release();
 }
 
-/// Session-event metadata naming the collection items an envelope preview
-/// returned, so `coverage` can count them later.
-pub(crate) fn envelope_covered_extra(envelope: &DisclosureEnvelope) -> Option<Value> {
-    let overview = envelope.extra.get("overview")?;
-    let path = overview.get("path")?.as_str()?;
+/// Session-event metadata naming the collection items an envelope returned, so
+/// `coverage` can count them later. `view` is the form that is sent: the
+/// compact one shows fewer items of a collection that its overview describes.
+pub(crate) fn envelope_covered_extra(
+    envelope: &DisclosureEnvelope,
+    view: prog_core::ResponseView,
+) -> Option<Value> {
     let root = envelope
         .observation
         .as_ref()
         .map(|observation| observation.completeness.root_path.as_str())
         .unwrap_or("");
-    let shown = visible_items(&envelope.data_preview, root, path)?;
-    if shown == 0 {
-        return None;
+    // A page was cut from the array at the root itself.
+    if let Some(offset) = envelope.extra.get("offset").and_then(Value::as_u64) {
+        let shown = visible_items(&envelope.data_preview, root, root)? as u64;
+        return covered_items(root, offset..offset + shown);
     }
-    let indices = (0..shown as u64).collect::<BTreeSet<_>>();
-    Some(json!({"path": path, "items": prog_core::index_ranges(&indices)}))
+    if let Some(overview) = envelope.extra.get("overview") {
+        let path = overview.get("path")?.as_str()?;
+        let mut shown = visible_items(&envelope.data_preview, root, path)?;
+        if view == prog_core::ResponseView::Compact {
+            shown = shown.min(prog_core::view::OVERVIEW_PREVIEW_ITEMS);
+        }
+        return covered_items(path, 0..shown as u64);
+    }
+    // Nothing was left out, so every collection below the root was returned.
+    let whole = envelope.omitted.is_empty()
+        && envelope
+            .observation
+            .as_ref()
+            .is_some_and(|observation| observation.completeness.preview_complete);
+    whole.then(|| json!({"path": root, "items": COVERED_WHOLE}))
+}
+
+/// Marks an event that returned everything below its path.
+const COVERED_WHOLE: &str = "all";
+
+fn covered_items(path: &str, items: std::ops::Range<u64>) -> Option<Value> {
+    let indices = items.collect::<BTreeSet<_>>();
+    (!indices.is_empty()).then(|| json!({"path": path, "items": prog_core::index_ranges(&indices)}))
 }
 
 /// Items of the collection at absolute `path` that a preview rooted at
@@ -199,7 +241,14 @@ pub(crate) fn visible_items(preview: &Value, root: &str, path: &str) -> Option<u
         preview.pointer(relative)
     };
     match node {
-        Some(Value::Array(items)) => Some(items.len()),
+        // Once a preview's node budget is spent, the items after it are only
+        // named (`«object: 7 fields»`), not shown.
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .rposition(|item| !is_omission_marker(item))
+                .map_or(0, |last| last + 1),
+        ),
         _ => Some(0),
     }
 }
@@ -239,11 +288,16 @@ pub(crate) fn coverage_cursor(store: &Store, args: &CoverageArgs) -> Result<Cove
             .filter(|event| event.cursor.as_deref() == Some(args.cursor.as_str()))
         {
             if let Some(covered) = event.extra.get(COVERED_KEY)
-                && covered.get("path").and_then(Value::as_str) == Some(path.as_str())
+                && let Some(covered_path) = covered.get("path").and_then(Value::as_str)
             {
-                returned.extend(prog_core::parse_index_ranges(
-                    covered.get("items").and_then(Value::as_str).unwrap_or(""),
-                ));
+                let items = covered.get("items").and_then(Value::as_str).unwrap_or("");
+                if items == COVERED_WHOLE {
+                    if prog_core::pointer::is_within(covered_path, &path)? {
+                        returned.extend(0..total);
+                    }
+                } else if covered_path == path {
+                    returned.extend(prog_core::parse_index_ranges(items));
+                }
             }
             if matches!(event.kind.as_str(), "expand" | "evidence")
                 && let Some(index) = event
@@ -280,6 +334,12 @@ pub(crate) fn coverage_cursor(store: &Store, args: &CoverageArgs) -> Result<Cove
         warnings,
     };
     Ok(report)
+}
+
+fn is_omission_marker(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text.starts_with('«') && text.ends_with('»'))
 }
 
 /// Index of the collection item that `event_path` points into, if any.

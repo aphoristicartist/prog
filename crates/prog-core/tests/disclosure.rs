@@ -144,6 +144,20 @@ fn expand_applies_fields_and_omit_to_objects_and_arrays_of_objects() {
 }
 
 #[test]
+fn partly_redacted_strings_stay_readable_and_are_reported_as_redacted() {
+    let text = "issued [REDACTED:value_secret] for bob";
+    let disclosed = project(&json!({"log": text}), &PreviewPolicy::default(), "");
+    assert_eq!(disclosed.preview["log"], text);
+    assert_eq!(disclosed.omitted.len(), 1);
+    assert_eq!(disclosed.omitted[0].path, "/log");
+    assert_eq!(disclosed.omitted[0].reason, OmissionReason::Redacted);
+    assert!(matches!(
+        prog_core::shape::infer(&json!(text)),
+        prog_core::Shape::Sensitive { .. }
+    ));
+}
+
+#[test]
 fn redaction_sentinel_never_reappears_through_projection_or_expansion() {
     let payload = json!({"outer": {"secret": "[REDACTED:api_key]"}});
     let redacted_payload = redacted(payload.clone());

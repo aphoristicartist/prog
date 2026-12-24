@@ -1,44 +1,62 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
-    process::Stdio,
     time::{Duration, Instant},
 };
 
 use prog_core::{
-    CachePolicy, CoreError, EffectSet, EvidenceGrade, Extra, OperationProfile, PreviewPolicy,
-    Result, SOURCE_PROFILE_SCHEMA, SourceKind, SourceProfile, TrustSettings, mcp_read_effects,
-    mcp_tool_annotation_effects, project, redact_sensitive_text, stamp_evidence_grade,
+    AuthRef, CachePolicy, CoreError, EffectSet, EvidenceGrade, Extra, OperationProfile,
+    PreviewPolicy, Result, SOURCE_PROFILE_SCHEMA, SourceKind, SourceProfile, TrustSettings,
+    mcp_read_effects, mcp_tool_annotation_effects, project, redact_sensitive_text,
+    stamp_evidence_grade,
 };
 use rmcp::{
     RoleClient, ServiceError,
     model::{
-        CallToolRequestParams, CallToolResult, CancelTaskParams, ClientCapabilities, ClientInfo,
-        ClientRequest, ContentBlock, GetTaskParams, GetTaskPayloadParams, Implementation, Prompt,
-        ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, ServerInfo,
-        ServerResult, Task, TaskMetadata, TaskRequestsCapability, TaskStatus, TasksCapability,
-        Tool, ToolAnnotations, ToolsTaskCapability,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
+        GetPromptRequestParams, GetPromptResult, Implementation, Prompt, ReadResourceRequestParams,
+        ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ServerPeerInfo, Tool,
+        ToolAnnotations,
     },
     serve_client,
-    service::RunningService,
-    transport::TokioChildProcess,
+    service::{ClientInitializeError, RunningService},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::process::Command;
 
-use crate::process::{OwnedProcessGroup, configure_capture_process};
+use crate::{
+    execution_context::ExecutionContext,
+    text::{normalize_text, parse_structured},
+};
 
+mod http;
 mod stderr;
-use stderr::{Capture, StderrDrain, StderrStopReason, normalize_text_capture};
+mod stdio;
+mod tasks;
+mod uri_template;
 
-use crate::execution_context::ExecutionContext;
+use http::FailureSlot;
+use stderr::{StderrStopReason, normalize_text_capture};
+use stdio::ServerProcess;
+use tasks::TaskAction;
+use uri_template::UriTemplate;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct McpSource {
     pub id: String,
+    /// Executable of a stdio server. Exactly one of `command` and `url` is set.
+    #[serde(default)]
     pub command: String,
+    /// Endpoint of a Streamable HTTP server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Credentials for `url`, each named by an environment variable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<AuthRef>,
+    /// Non-secret headers sent to `url` with every request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -51,6 +69,29 @@ pub struct McpSource {
     pub max_stderr_bytes: usize,
     #[serde(default = "default_max_schema_depth")]
     pub max_schema_depth: usize,
+    /// Largest single protocol message accepted from the server. A longer one
+    /// fails the request; it is never cut.
+    #[serde(default = "default_max_message_bytes")]
+    pub max_message_bytes: usize,
+}
+
+impl Default for McpSource {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            command: String::new(),
+            url: None,
+            auth: Vec::new(),
+            default_headers: BTreeMap::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_ms: default_timeout_ms(),
+            max_content_bytes: default_max_content_bytes(),
+            max_stderr_bytes: default_max_stderr_bytes(),
+            max_schema_depth: default_max_schema_depth(),
+            max_message_bytes: default_max_message_bytes(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,80 +156,17 @@ pub struct McpTaskResult {
     pub warnings: Vec<String>,
 }
 
-impl From<Task> for McpTask {
-    fn from(task: Task) -> Self {
-        Self {
-            task_id: task.task_id,
-            status: task.status.into(),
-            status_message: task.status_message,
-            created_at: task.created_at,
-            last_updated_at: task.last_updated_at,
-            ttl_ms: task.ttl,
-            poll_interval_ms: task.poll_interval,
-        }
-    }
-}
-
-impl From<TaskStatus> for McpTaskStatus {
-    fn from(status: TaskStatus) -> Self {
-        match status {
-            TaskStatus::Working => Self::Working,
-            TaskStatus::InputRequired => Self::InputRequired,
-            TaskStatus::Completed => Self::Completed,
-            TaskStatus::Failed => Self::Failed,
-            TaskStatus::Cancelled => Self::Cancelled,
-            _ => Self::Failed,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TaskAction {
-    CallTool,
-    Get,
-    Cancel,
-}
-
-fn require_task_capability(
-    server_info: Option<&ServerInfo>,
-    operation: &str,
-    action: TaskAction,
-) -> Result<()> {
-    let Some(tasks) = server_info.and_then(|info| info.capabilities.tasks.as_ref()) else {
-        return Err(CoreError::BadArgs {
-            operation: operation.to_string(),
-            reason: "MCP peer did not negotiate the Tasks extension".to_string(),
-        });
-    };
-    let supported = match action {
-        TaskAction::CallTool => tasks.supports_tools_call(),
-        TaskAction::Get => true,
-        TaskAction::Cancel => tasks.supports_cancel(),
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(CoreError::BadArgs {
-            operation: operation.to_string(),
-            reason: "MCP peer did not negotiate support for this task action".to_string(),
-        })
-    }
-}
-
-fn unexpected_task_response(operation: &str) -> CoreError {
-    CoreError::McpProtocol {
-        operation: operation.to_string(),
-        message: "MCP server returned an unexpected task response".to_string(),
-        preview: Value::Null,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct McpProvenance {
     pub source_id: String,
     pub operation: String,
+    /// The executable, then one placeholder per configured argument. Empty for
+    /// a server reached by URL.
     pub server_command: Vec<String>,
+    /// The endpoint without query or user information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
     #[serde(default)]
     pub protocol_version: Option<String>,
     pub duration_ms: u64,
@@ -205,67 +183,34 @@ pub struct McpDiagnostics {
 
 impl McpSource {
     pub async fn discover(&self) -> Result<McpDiscoveryResult> {
-        let started = Instant::now();
-        let mut session = self.connect("discover").await?;
-        let protocol_version = session.protocol_version();
+        let session = self.connect("discover", None).await?;
         let server_info = session.server_info();
-        let mut operations = Vec::new();
         let mut warnings = Vec::new();
+        let listed = self
+            .list_operations(&session, server_info.as_ref(), &mut warnings)
+            .await;
+        let (operations, closed) = session.finish(listed).await?;
+        warnings.extend(closed.warnings);
 
-        if server_info
-            .as_ref()
-            .is_none_or(|info| info.capabilities.tools.is_some())
-        {
-            let tools = self
-                .request("tools/list", session.client.peer().list_all_tools())
-                .await?;
-            for tool in tools {
-                operations.push(self.tool_operation(tool, &mut warnings));
-            }
-        }
-
-        if server_info
-            .as_ref()
-            .is_none_or(|info| info.capabilities.resources.is_some())
-        {
-            let resources = self
-                .request("resources/list", session.client.peer().list_all_resources())
-                .await?;
-            for resource in resources {
-                operations.push(resource_operation(resource));
-            }
-        }
-
-        if server_info
-            .as_ref()
-            .is_none_or(|info| info.capabilities.prompts.is_some())
-        {
-            let prompts = self
-                .request("prompts/list", session.client.peer().list_all_prompts())
-                .await?;
-            for prompt in prompts {
-                operations.push(prompt_operation(prompt));
-            }
-        }
-
-        let diagnostics = session.shutdown(self.timeout_ms, &mut warnings).await;
-        let duration_ms = elapsed_ms(started);
         let mut extra = Extra::new();
         extra.insert(
             "seed".to_string(),
-            json!({
-                "kind": "mcp",
-                "command": self.command,
-                "args": self.args,
-                "env": self.env.keys().cloned().collect::<Vec<_>>()
-            }),
+            match &self.url {
+                Some(url) => json!({"kind": "mcp", "url": url}),
+                None => json!({
+                    "kind": "mcp",
+                    "command": self.command,
+                    "args": self.args,
+                    "env": self.env.keys().cloned().collect::<Vec<_>>()
+                }),
+            },
         );
         if let Some(info) = &server_info {
             extra.insert(
                 "mcp_server".to_string(),
                 json!({
-                    "name": info.server_info.name,
-                    "version": info.server_info.version,
+                    "name": info.server_info.as_ref().map(|server| &server.name),
+                    "version": info.server_info.as_ref().map(|server| &server.version),
                     "protocol_version": info.protocol_version.as_str()
                 }),
             );
@@ -280,20 +225,100 @@ impl McpSource {
                 description: server_info
                     .as_ref()
                     .and_then(|info| info.instructions.clone())
-                    .or_else(|| Some(format!("MCP stdio source: {}", self.command))),
+                    .or_else(|| {
+                        Some(match &self.url {
+                            Some(url) => format!("MCP HTTP source: {}", http::display_url(url)),
+                            None => format!("MCP stdio source: {}", self.command),
+                        })
+                    }),
                 operations,
-                auth: Vec::new(),
+                auth: self.auth.clone(),
                 cache: CachePolicy::default(),
-                trust: TrustSettings::default(),
+                trust: TrustSettings {
+                    // Naming the server is what trusts it, as for HTTP sources.
+                    allow_network: self.url.is_some(),
+                    ..TrustSettings::default()
+                },
                 effect_defaults: EffectSet::default(),
                 redaction: prog_core::RedactionConfig::default(),
                 disclosure_budget: None,
                 extra,
             },
-            provenance: self.provenance("discover", protocol_version, duration_ms, 0, false, false),
-            diagnostics,
+            provenance: self.provenance("discover", &closed.connection, 0, false, false),
+            diagnostics: closed.diagnostics,
             warnings,
         })
+    }
+
+    async fn list_operations(
+        &self,
+        session: &McpSession,
+        server: Option<&ServerPeerInfo>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<OperationProfile>> {
+        let peer = session.client.peer();
+        let offers = |capability: fn(&ServerPeerInfo) -> bool| server.is_none_or(capability);
+        let mut operations = Vec::new();
+        if offers(|info| info.capabilities.tools.is_some()) {
+            let tools = self.request("tools/list", peer.list_all_tools()).await?;
+            for tool in tools {
+                operations.push(self.tool_operation(tool, warnings));
+            }
+        }
+        if offers(|info| info.capabilities.resources.is_some()) {
+            let resources = self
+                .request("resources/list", peer.list_all_resources())
+                .await?;
+            operations.extend(distinct_ids(resources.into_iter().map(|resource| {
+                let uri = resource.uri.clone();
+                (resource_operation(resource), format!("resource:{uri}"))
+            })));
+            // Older servers offer resources without this method.
+            match self
+                .request(
+                    "resources/templates/list",
+                    peer.list_all_resource_templates(),
+                )
+                .await
+            {
+                Ok(templates) => {
+                    operations.extend(distinct_ids(templates.into_iter().map(|template| {
+                        let uri = template.uri_template.clone();
+                        (
+                            resource_template_operation(template, warnings),
+                            format!("resource-template:{uri}"),
+                        )
+                    })));
+                }
+                Err(CoreError::McpProtocol { message, .. }) => {
+                    warnings.push(format!("resource templates were not listed: {message}"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if offers(|info| info.capabilities.prompts.is_some()) {
+            let prompts = self
+                .request("prompts/list", peer.list_all_prompts())
+                .await?;
+            operations.extend(prompts.into_iter().map(prompt_operation));
+        }
+        let mut seen = BTreeSet::new();
+        operations.retain(|operation| {
+            let first = seen.insert(operation.id.clone());
+            if !first {
+                warnings.push(format!(
+                    "server listed '{}' more than once; only the first is callable",
+                    operation.id
+                ));
+            }
+            first
+        });
+        if self.url.is_some() {
+            for operation in &mut operations {
+                operation.effects.network = true;
+            }
+        }
+        Ok(operations)
     }
 
     pub async fn call_tool(&self, tool_name: &str, args: &Value) -> Result<McpCallResult> {
@@ -306,27 +331,22 @@ impl McpSource {
         args: &Value,
         declared_output_schema: Option<&Value>,
     ) -> Result<McpCallResult> {
-        let context = ExecutionContext::inherit(None)?;
-        self.call_tool_in_context(tool_name, args, declared_output_schema, &context)
+        self.call_tool_in_context(tool_name, args, declared_output_schema, None)
             .await
     }
 
-    /// Call a tool with the same transient stdio context used for cache identity.
+    /// Call a tool with the same transient stdio context used for cache
+    /// identity. `None` inherits the current one; a URL server needs none.
     pub async fn call_tool_in_context(
         &self,
         tool_name: &str,
         args: &Value,
         declared_output_schema: Option<&Value>,
-        context: &ExecutionContext,
+        context: Option<&ExecutionContext>,
     ) -> Result<McpCallResult> {
-        let args = args.as_object().ok_or_else(|| CoreError::BadArgs {
-            operation: tool_name.to_string(),
-            reason: "MCP tool arguments must be a JSON object".to_string(),
-        })?;
+        let args = object_args(tool_name, args)?;
         let operation = format!("tools/call:{tool_name}");
-        let started = Instant::now();
-        let mut session = self.connect_in_context(&operation, context).await?;
-        let protocol_version = session.protocol_version();
+        let session = self.connect(&operation, context).await?;
         let result = self
             .request(
                 &operation,
@@ -334,7 +354,8 @@ impl McpSource {
                     CallToolRequestParams::new(tool_name.to_string()).with_arguments(args.clone()),
                 ),
             )
-            .await?;
+            .await;
+        let (result, closed) = session.finish(result).await?;
         let mut normalized = self.normalize_tool_result(tool_name, result)?;
         let output_schema_valid = normalized.structured_value.as_ref().and_then(|value| {
             declared_output_schema.map(|schema| validate_declared_output(schema, value))
@@ -344,24 +365,9 @@ impl McpSource {
                 "MCP tool '{tool_name}' structuredContent does not match its declared output schema: {issue}"
             ));
         }
-        let diagnostics = session
-            .shutdown(self.timeout_ms, &mut normalized.warnings)
-            .await;
-
         Ok(McpCallResult {
-            data: normalized.data,
-            provenance: self.provenance(
-                &operation,
-                protocol_version,
-                elapsed_ms(started),
-                normalized.response_bytes,
-                normalized.truncated,
-                normalized.structured_content,
-            ),
-            diagnostics,
-            received_error: normalized.received_error,
             output_schema_valid: output_schema_valid.map(|result| result.is_ok()),
-            warnings: normalized.warnings,
+            ..self.call_result(&operation, normalized, closed)
         })
     }
 
@@ -374,90 +380,66 @@ impl McpSource {
         args: &Value,
         ttl_ms: Option<u64>,
     ) -> Result<McpTaskResult> {
-        let args = args.as_object().ok_or_else(|| CoreError::BadArgs {
-            operation: tool_name.to_string(),
-            reason: "MCP tool arguments must be a JSON object".to_string(),
-        })?;
-        let operation = format!("tools/call-task:{tool_name}");
-        let started = Instant::now();
-        let mut session = self.connect(&operation).await?;
-        require_task_capability(
-            session.server_info().as_ref(),
-            &operation,
-            TaskAction::CallTool,
-        )?;
-        let mut task = TaskMetadata::new();
-        task.ttl = ttl_ms;
-        let result = self
-            .request(
-                &operation,
-                session
-                    .client
-                    .peer()
-                    .send_request(ClientRequest::CallToolRequest(rmcp::model::Request::new(
-                        CallToolRequestParams::new(tool_name.to_string())
-                            .with_arguments(args.clone())
-                            .with_task(task),
-                    ))),
+        let args = object_args(tool_name, args)?;
+        let mut started = self
+            .task_exchange(
+                &format!("tools/call-task:{tool_name}"),
+                TaskAction::CallTool,
+                tasks::start_request(tool_name, args, ttl_ms),
             )
             .await?;
-        let task = match result {
-            ServerResult::CreateTaskResult(result) => result.task,
-            _ => return Err(unexpected_task_response(&operation)),
-        };
-        let mut warnings = Vec::new();
-        let diagnostics = session.shutdown(self.timeout_ms, &mut warnings).await;
-        Ok(McpTaskResult {
-            task: task.into(),
-            provenance: self.provenance(
-                &operation,
-                session.protocol_version(),
-                elapsed_ms(started),
-                0,
-                false,
-                false,
-            ),
-            diagnostics,
-            warnings,
-        })
+        if self.url.is_none() {
+            started.warnings.push(
+                "this connection's server process has ended; the task can be read again only if the server keeps tasks outside that process"
+                    .to_string(),
+            );
+        }
+        Ok(started)
     }
 
     /// Fetch exactly one task status snapshot. Callers own polling cadence and
     /// must honor the server-provided `poll_interval_ms` and `ttl_ms` fields.
     pub async fn get_task(&self, task_id: &str) -> Result<McpTaskResult> {
-        let operation = "tasks/get";
-        let started = Instant::now();
-        let mut session = self.connect(operation).await?;
-        require_task_capability(session.server_info().as_ref(), operation, TaskAction::Get)?;
-        let result = self
-            .request(
-                operation,
-                session
-                    .client
-                    .peer()
-                    .send_request(ClientRequest::GetTaskRequest(rmcp::model::Request::new(
-                        GetTaskParams::new(task_id),
-                    ))),
-            )
-            .await?;
-        let task = match result {
-            ServerResult::GetTaskResult(result) => result.task,
-            _ => return Err(unexpected_task_response(operation)),
-        };
-        let mut warnings = Vec::new();
-        let diagnostics = session.shutdown(self.timeout_ms, &mut warnings).await;
+        self.task_exchange(
+            "tasks/get",
+            TaskAction::Get,
+            tasks::task_request("tasks/get", task_id),
+        )
+        .await
+    }
+
+    /// Explicitly request cancellation once. No retry or follow-up poll is
+    /// performed, so the returned snapshot is the only claimed transition.
+    pub async fn cancel_task(&self, task_id: &str) -> Result<McpTaskResult> {
+        self.task_exchange(
+            "tasks/cancel",
+            TaskAction::Cancel,
+            tasks::task_request("tasks/cancel", task_id),
+        )
+        .await
+    }
+
+    async fn task_exchange(
+        &self,
+        operation: &str,
+        action: TaskAction,
+        request: rmcp::model::ClientRequest,
+    ) -> Result<McpTaskResult> {
+        let session = self.connect(operation, None).await?;
+        let task = async {
+            tasks::require_capability(session.server_info().as_ref(), operation, action)?;
+            let result = self
+                .request(operation, session.client.peer().send_request(request))
+                .await?;
+            tasks::decode_task(operation, &result)
+        }
+        .await;
+        let (task, closed) = session.finish(task).await?;
         Ok(McpTaskResult {
-            task: task.into(),
-            provenance: self.provenance(
-                operation,
-                session.protocol_version(),
-                elapsed_ms(started),
-                0,
-                false,
-                false,
-            ),
-            diagnostics,
-            warnings,
+            task,
+            provenance: self.provenance(operation, &closed.connection, 0, false, false),
+            diagnostics: closed.diagnostics,
+            warnings: closed.warnings,
         })
     }
 
@@ -466,117 +448,33 @@ impl McpSource {
     /// lifecycle data can never masquerade as a completed tool observation.
     pub async fn get_task_result(&self, task_id: &str) -> Result<McpCallResult> {
         let operation = "tasks/result";
-        let started = Instant::now();
-        let mut session = self.connect(operation).await?;
-        require_task_capability(session.server_info().as_ref(), operation, TaskAction::Get)?;
-        let result = self
-            .request(
-                operation,
-                session
-                    .client
-                    .peer()
-                    .send_request(ClientRequest::GetTaskPayloadRequest(
-                        rmcp::model::Request::new(GetTaskPayloadParams::new(task_id)),
-                    )),
-            )
-            .await?;
-        let tool_result = match result {
-            // A task created from tools/call commonly matches the original
-            // CallToolResult variant before the generic payload catch-all.
-            ServerResult::CallToolResult(result) => result,
-            // Other valid task payloads first land in rmcp's open catch-all;
-            // only accept them when they really deserialize as tools/call.
-            ServerResult::CustomResult(result) => {
-                serde_json::from_value(result.0).map_err(|error| CoreError::McpProtocol {
-                    operation: operation.to_string(),
-                    message: "task result was not a tools/call result".to_string(),
-                    preview: json!({"error": error.to_string()}),
-                })?
-            }
-            _ => return Err(unexpected_task_response(operation)),
-        };
-        let mut normalized = self.normalize_tool_result("task result", tool_result)?;
-        let diagnostics = session
-            .shutdown(self.timeout_ms, &mut normalized.warnings)
-            .await;
-        Ok(McpCallResult {
-            data: normalized.data,
-            provenance: self.provenance(
-                operation,
-                session.protocol_version(),
-                elapsed_ms(started),
-                normalized.response_bytes,
-                normalized.truncated,
-                normalized.structured_content,
-            ),
-            diagnostics,
-            received_error: normalized.received_error,
-            output_schema_valid: None,
-            warnings: std::mem::take(&mut normalized.warnings),
-        })
-    }
-
-    /// Explicitly request cancellation once. No retry or follow-up poll is
-    /// performed, so the returned snapshot is the only claimed transition.
-    pub async fn cancel_task(&self, task_id: &str) -> Result<McpTaskResult> {
-        let operation = "tasks/cancel";
-        let started = Instant::now();
-        let mut session = self.connect(operation).await?;
-        require_task_capability(
-            session.server_info().as_ref(),
-            operation,
-            TaskAction::Cancel,
-        )?;
-        let result = self
-            .request(
-                operation,
-                session
-                    .client
-                    .peer()
-                    .send_request(ClientRequest::CancelTaskRequest(rmcp::model::Request::new(
-                        CancelTaskParams::new(task_id),
-                    ))),
-            )
-            .await?;
-        let task = match result {
-            ServerResult::CancelTaskResult(result) => result.task,
-            // Both task-status response types are structurally identical, so
-            // rmcp's untagged decoder may select GetTaskResult first.
-            ServerResult::GetTaskResult(result) => result.task,
-            _ => return Err(unexpected_task_response(operation)),
-        };
-        let mut warnings = Vec::new();
-        let diagnostics = session.shutdown(self.timeout_ms, &mut warnings).await;
-        Ok(McpTaskResult {
-            task: task.into(),
-            provenance: self.provenance(
-                operation,
-                session.protocol_version(),
-                elapsed_ms(started),
-                0,
-                false,
-                false,
-            ),
-            diagnostics,
-            warnings,
-        })
+        let session = self.connect(operation, None).await?;
+        let result = async {
+            tasks::require_capability(session.server_info().as_ref(), operation, TaskAction::Get)?;
+            let request = tasks::task_request(operation, task_id);
+            let result = self
+                .request(operation, session.client.peer().send_request(request))
+                .await?;
+            tasks::decode_tool_result(operation, result)
+        }
+        .await;
+        let (result, closed) = session.finish(result).await?;
+        let normalized = self.normalize_tool_result("task result", result)?;
+        Ok(self.call_result(operation, normalized, closed))
     }
 
     pub async fn read_resource(&self, uri: &str) -> Result<McpCallResult> {
-        let context = ExecutionContext::inherit(None)?;
-        self.read_resource_in_context(uri, &context).await
+        self.read_resource_in_context(uri, None).await
     }
 
     /// Read a resource with a previously resolved stdio execution context.
     pub async fn read_resource_in_context(
         &self,
         uri: &str,
-        context: &ExecutionContext,
+        context: Option<&ExecutionContext>,
     ) -> Result<McpCallResult> {
         let operation = format!("resources/read:{uri}");
-        let started = Instant::now();
-        let mut session = self.connect_in_context(&operation, context).await?;
-        let protocol_version = session.protocol_version();
+        let session = self.connect(&operation, context).await?;
         let result = self
             .request(
                 &operation,
@@ -585,97 +483,138 @@ impl McpSource {
                     .peer()
                     .read_resource(ReadResourceRequestParams::new(uri.to_string())),
             )
-            .await?;
-        let mut normalized = self.normalize_resource_result(result)?;
-        let diagnostics = session
-            .shutdown(self.timeout_ms, &mut normalized.warnings)
             .await;
-
-        Ok(McpCallResult {
-            data: normalized.data,
-            provenance: self.provenance(
-                &operation,
-                protocol_version,
-                elapsed_ms(started),
-                normalized.response_bytes,
-                normalized.truncated,
-                normalized.structured_content,
-            ),
-            diagnostics,
-            received_error: false,
-            output_schema_valid: None,
-            warnings: normalized.warnings,
-        })
+        let (result, closed) = session.finish(result).await?;
+        let normalized = self.normalize_resource_result(result)?;
+        Ok(self.call_result(&operation, normalized, closed))
     }
 
-    async fn connect(&self, operation: &str) -> Result<McpSession> {
-        let context = ExecutionContext::inherit(None)?;
-        self.connect_in_context(operation, &context).await
+    /// Expand a resource template with scalar arguments and read the result.
+    pub async fn read_resource_template_in_context(
+        &self,
+        uri_template: &str,
+        args: &Value,
+        context: Option<&ExecutionContext>,
+    ) -> Result<McpCallResult> {
+        let bad_args = |reason: String| CoreError::BadArgs {
+            operation: format!("resources/read:{uri_template}"),
+            reason,
+        };
+        let args = object_args(uri_template, args)?;
+        let uri = UriTemplate::parse(uri_template)
+            .ok_or_else(|| bad_args("the resource template uses unsupported syntax".to_string()))?
+            .expand(args)
+            .map_err(bad_args)?;
+        self.read_resource_in_context(&uri, context).await
     }
 
-    async fn connect_in_context(
+    /// Fetch one prompt, rendered by the server with `args`.
+    pub async fn get_prompt_in_context(
+        &self,
+        name: &str,
+        args: &Value,
+        context: Option<&ExecutionContext>,
+    ) -> Result<McpCallResult> {
+        let args = object_args(name, args)?;
+        // The protocol defines prompt arguments as strings.
+        if let Some((argument, _)) = args.iter().find(|(_, value)| !value.is_string()) {
+            return Err(CoreError::BadArgs {
+                operation: name.to_string(),
+                reason: format!("prompt argument '{argument}' must be a string"),
+            });
+        }
+        let operation = format!("prompts/get:{name}");
+        let session = self.connect(&operation, context).await?;
+        let mut params = GetPromptRequestParams::new(name.to_string());
+        if !args.is_empty() {
+            params.arguments = Some(args.clone());
+        }
+        let result = self
+            .request(&operation, session.client.peer().get_prompt(params))
+            .await;
+        let (result, closed) = session.finish(result).await?;
+        let normalized = self.normalize_prompt_result(&result)?;
+        Ok(self.call_result(&operation, normalized, closed))
+    }
+
+    async fn connect(
         &self,
         operation: &str,
-        context: &ExecutionContext,
+        context: Option<&ExecutionContext>,
     ) -> Result<McpSession> {
-        let mut command = Command::new(&self.command);
-        context.configure(&mut command);
-        command.args(&self.args).envs(&self.env);
-        configure_capture_process(&mut command);
-
-        let (transport, stderr) = TokioChildProcess::builder(command)
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| CoreError::McpTransport {
-                operation: operation.to_string(),
-                message: error.to_string(),
-            })?;
-        let group = OwnedProcessGroup::new(transport.id());
-        let stderr = stderr.map(|stderr| StderrDrain::spawn(stderr, self.max_stderr_bytes));
-        // Advertising this capability is a prerequisite for a later,
-        // explicit task command. Nothing in the synchronous path adds task
-        // fields or polls/cancels a task implicitly.
-        let mut tool_requests = ToolsTaskCapability::default();
-        tool_requests.call = Some(Default::default());
-        let mut requests = TaskRequestsCapability::default();
-        requests.tools = Some(tool_requests);
-        let mut tasks = TasksCapability::default();
-        tasks.requests = Some(requests);
-        tasks.list = Some(Default::default());
-        tasks.cancel = Some(Default::default());
+        let started = Instant::now();
         let mut capabilities = ClientCapabilities::default();
-        capabilities.tasks = Some(tasks);
-        let client_info = ClientInfo::new(
+        capabilities
+            .extra
+            .insert("tasks".to_string(), tasks::client_capability());
+        let client_info = ClientConfig::new(
             capabilities,
             Implementation::new("prog", env!("CARGO_PKG_VERSION")),
         );
-
-        let client = match tokio::time::timeout(
-            Duration::from_millis(self.timeout_ms),
-            serve_client(client_info, transport),
-        )
-        .await
-        {
-            Ok(Ok(client)) => client,
-            Ok(Err(error)) => {
-                return Err(CoreError::McpTransport {
-                    operation: operation.to_string(),
-                    message: error.to_string(),
-                });
+        let (client, peer) = match (&self.url, self.command.is_empty()) {
+            (Some(url), true) => {
+                let connection = http::connect(self, url, operation)?;
+                let peer = Peer::Url {
+                    failure: connection.failure,
+                    warnings: connection.warnings,
+                };
+                let client = self
+                    .handshake(operation, serve_client(client_info, connection.transport))
+                    .await;
+                (client, peer)
             }
-            Err(_) => {
-                return Err(CoreError::McpTimeout {
+            (None, false) => {
+                let inherited;
+                let context = match context {
+                    Some(context) => context,
+                    None => {
+                        inherited = ExecutionContext::inherit(None)?;
+                        &inherited
+                    }
+                };
+                let (transport, process) = stdio::spawn(self, operation, context)?;
+                let client = self
+                    .handshake(operation, serve_client(client_info, transport))
+                    .await;
+                (client, Peer::Process(process))
+            }
+            _ => {
+                return Err(CoreError::BadArgs {
                     operation: operation.to_string(),
-                    timeout_ms: self.timeout_ms,
+                    reason: "an MCP source needs either a server command or a url, not both"
+                        .to_string(),
                 });
             }
         };
+        match client {
+            Ok(client) => Ok(McpSession {
+                client,
+                peer,
+                started,
+                timeout: Duration::from_millis(self.timeout_ms),
+            }),
+            Err(error) => Err(peer.explain(error).await),
+        }
+    }
 
-        Ok(McpSession {
-            client,
-            stderr,
-            group,
-        })
+    async fn handshake(
+        &self,
+        operation: &str,
+        future: impl Future<
+            Output = std::result::Result<
+                RunningService<RoleClient, ClientConfig>,
+                ClientInitializeError,
+            >,
+        >,
+    ) -> Result<RunningService<RoleClient, ClientConfig>> {
+        tokio::time::timeout(Duration::from_millis(self.timeout_ms), future)
+            .await
+            .map_err(|_| self.timed_out(operation))?
+            .map_err(|error| match error {
+                ClientInitializeError::JsonRpcError(error) => protocol_error(operation, &error),
+                ClientInitializeError::ResponseTooLarge { .. } => self.too_large(operation),
+                error => transport_error(operation, &error.to_string()),
+            })
     }
 
     async fn request<T, F>(&self, operation: &str, future: F) -> Result<T>
@@ -684,11 +623,54 @@ impl McpSource {
     {
         tokio::time::timeout(Duration::from_millis(self.timeout_ms), future)
             .await
-            .map_err(|_| CoreError::McpTimeout {
-                operation: operation.to_string(),
-                timeout_ms: self.timeout_ms,
-            })?
-            .map_err(|error| map_service_error(operation, error))
+            .map_err(|_| self.timed_out(operation))?
+            .map_err(|error| match error {
+                ServiceError::McpError(error) => protocol_error(operation, &error),
+                ServiceError::Timeout { .. } => self.timed_out(operation),
+                ServiceError::ResponseTooLarge { .. } => self.too_large(operation),
+                other => transport_error(operation, &other.to_string()),
+            })
+    }
+
+    fn timed_out(&self, operation: &str) -> CoreError {
+        CoreError::McpTimeout {
+            operation: operation.to_string(),
+            timeout_ms: self.timeout_ms,
+        }
+    }
+
+    fn too_large(&self, operation: &str) -> CoreError {
+        transport_error(
+            operation,
+            &format!(
+                "MCP server response exceeded max_message_bytes ({})",
+                self.max_message_bytes
+            ),
+        )
+    }
+
+    fn call_result(
+        &self,
+        operation: &str,
+        normalized: NormalizedMcpData,
+        closed: ClosedSession,
+    ) -> McpCallResult {
+        let mut warnings = normalized.warnings;
+        warnings.extend(closed.warnings);
+        McpCallResult {
+            data: normalized.data,
+            provenance: self.provenance(
+                operation,
+                &closed.connection,
+                normalized.response_bytes,
+                normalized.truncated,
+                normalized.structured_content,
+            ),
+            diagnostics: closed.diagnostics,
+            received_error: normalized.received_error,
+            output_schema_valid: None,
+            warnings,
+        }
     }
 
     fn tool_operation(&self, tool: Tool, warnings: &mut Vec<String>) -> OperationProfile {
@@ -741,44 +723,10 @@ impl McpSource {
         let received_error = result.is_error.unwrap_or(false);
         let content = self.normalize_content_metadata(&result.content);
         let mut normalized = if let Some(data) = result.structured_content {
-            let response_bytes = serde_json::to_vec(&data).map_or(0, |bytes| bytes.len());
-            if response_bytes > self.max_content_bytes {
-                let projection = project(
-                    &data,
-                    &PreviewPolicy {
-                        max_envelope_bytes: self.max_content_bytes,
-                        ..PreviewPolicy::default()
-                    },
-                    "",
-                );
-                NormalizedMcpData {
-                    data: json!({
-                        "format": "structured_content",
-                        "preview": projection.preview,
-                        "omitted": projection.omitted,
-                        "byte_count": response_bytes,
-                        "truncated": true
-                    }),
-                    response_bytes,
-                    truncated: true,
-                    structured_content: true,
-                    warnings: vec![format!(
-                        "structuredContent exceeded max_content_bytes ({}); content was truncated",
-                        self.max_content_bytes
-                    )],
-                    received_error: false,
-                    structured_value: Some(data),
-                }
-            } else {
-                NormalizedMcpData {
-                    structured_value: Some(data.clone()),
-                    data,
-                    response_bytes,
-                    truncated: false,
-                    structured_content: true,
-                    warnings: Vec::new(),
-                    received_error: false,
-                }
+            NormalizedMcpData {
+                structured_content: true,
+                structured_value: Some(data.clone()),
+                ..self.bounded_structure(data, "structured_content", "structuredContent")
             }
         } else {
             self.normalize_content_blocks(&result.content)
@@ -803,22 +751,61 @@ impl McpSource {
         Ok(normalized)
     }
 
+    /// Keep a structured value whole, or its bounded projection when it exceeds
+    /// `max_content_bytes`.
+    fn bounded_structure(&self, data: Value, format: &str, label: &str) -> NormalizedMcpData {
+        let response_bytes = serde_json::to_vec(&data).map_or(0, |bytes| bytes.len());
+        if response_bytes <= self.max_content_bytes {
+            return NormalizedMcpData {
+                data,
+                response_bytes,
+                ..NormalizedMcpData::default()
+            };
+        }
+        let projection = project(
+            &data,
+            &PreviewPolicy {
+                max_envelope_bytes: self.max_content_bytes,
+                ..PreviewPolicy::default()
+            },
+            "",
+        );
+        NormalizedMcpData {
+            data: json!({
+                "format": format,
+                "preview": projection.preview,
+                "omitted": projection.omitted,
+                "byte_count": response_bytes,
+                "truncated": true
+            }),
+            response_bytes,
+            truncated: true,
+            warnings: vec![format!(
+                "{label} exceeded max_content_bytes ({}); content was truncated",
+                self.max_content_bytes
+            )],
+            ..NormalizedMcpData::default()
+        }
+    }
+
+    fn normalize_prompt_result(&self, result: &GetPromptResult) -> Result<NormalizedMcpData> {
+        let mut data = sanitize_mcp_metadata(serde_json::to_value(result)?);
+        if let Some(data) = data.as_object_mut() {
+            data.remove("resultType");
+        }
+        Ok(self.bounded_structure(data, "prompt", "prompt messages"))
+    }
+
     fn normalize_resource_result(&self, result: ReadResourceResult) -> Result<NormalizedMcpData> {
         let text = resource_text(&result.contents);
         if !text.is_empty() {
             return Ok(self.normalize_text(text));
         }
-        let data = serde_json::to_value(&result.contents)?;
-        let response_bytes = serde_json::to_vec(&data).map_or(0, |bytes| bytes.len());
-        Ok(NormalizedMcpData {
-            data,
-            response_bytes,
-            truncated: false,
-            structured_content: false,
-            warnings: Vec::new(),
-            received_error: false,
-            structured_value: None,
-        })
+        Ok(self.bounded_structure(
+            serde_json::to_value(&result.contents)?,
+            "resource",
+            "resource contents",
+        ))
     }
 
     fn normalize_content_blocks(&self, content: &[ContentBlock]) -> NormalizedMcpData {
@@ -826,17 +813,11 @@ impl McpSource {
         if !text.is_empty() {
             return self.normalize_text(text);
         }
-        let data = serde_json::to_value(content).unwrap_or_else(|_| json!([]));
-        let response_bytes = serde_json::to_vec(&data).map_or(0, |bytes| bytes.len());
-        NormalizedMcpData {
-            data,
-            response_bytes,
-            truncated: false,
-            structured_content: false,
-            warnings: Vec::new(),
-            received_error: false,
-            structured_value: None,
-        }
+        self.bounded_structure(
+            serde_json::to_value(content).unwrap_or_else(|_| json!([])),
+            "content_blocks",
+            "content blocks",
+        )
     }
 
     fn normalize_content_metadata(&self, content: &[ContentBlock]) -> Option<BoundedContent> {
@@ -877,61 +858,29 @@ impl McpSource {
     fn normalize_text(&self, text: String) -> NormalizedMcpData {
         let response_bytes = text.len();
         let truncated = response_bytes > self.max_content_bytes;
-        let bounded = if truncated {
-            &text[..safe_prefix_len(&text, self.max_content_bytes)]
-        } else {
-            text.as_str()
-        };
-        if !truncated && let Ok(data) = serde_json::from_str(bounded) {
-            return NormalizedMcpData {
-                data,
-                response_bytes,
-                truncated,
-                structured_content: false,
-                warnings: Vec::new(),
-                received_error: false,
-                structured_value: None,
-            };
-        }
-        let (redacted, _) = redact_sensitive_text(bounded);
-        let lines: Vec<String> = redacted.lines().map(str::to_string).collect();
-        let head: Vec<Value> = lines.iter().take(10).map(|line| json!(line)).collect();
-        let tail_start = lines.len().saturating_sub(10).max(head.len());
-        let tail: Vec<Value> = lines
-            .iter()
-            .skip(tail_start)
-            .map(|line| json!(line))
-            .collect();
-        let mut warnings = Vec::new();
-        if truncated {
-            warnings.push(format!(
-                "content exceeded max_content_bytes ({}); content was truncated",
-                self.max_content_bytes
-            ));
-        }
+        let bounded = &text.as_bytes()[..safe_prefix_len(&text, self.max_content_bytes)];
         NormalizedMcpData {
-            data: json!({
-                "format": "text",
-                "head": head,
-                "tail": tail,
-                "line_count": lines.len(),
-                "byte_count": response_bytes,
-                "truncated": truncated
-            }),
+            data: parse_structured(bounded, truncated)
+                .unwrap_or_else(|| normalize_text(bounded, response_bytes, truncated)),
             response_bytes,
             truncated,
-            structured_content: false,
-            warnings,
-            received_error: false,
-            structured_value: None,
+            warnings: truncated
+                .then(|| {
+                    format!(
+                        "content exceeded max_content_bytes ({}); content was truncated",
+                        self.max_content_bytes
+                    )
+                })
+                .into_iter()
+                .collect(),
+            ..NormalizedMcpData::default()
         }
     }
 
     fn provenance(
         &self,
         operation: &str,
-        protocol_version: Option<String>,
-        duration_ms: u64,
+        connection: &ConnectionFacts,
         response_bytes: usize,
         truncated: bool,
         structured_content: bool,
@@ -939,18 +888,18 @@ impl McpSource {
         McpProvenance {
             source_id: self.id.clone(),
             operation: operation.to_string(),
-            server_command: std::iter::once(self.command.clone())
+            server_command: (!self.command.is_empty())
+                .then(|| self.command.clone())
+                .into_iter()
                 // Source profiles own the exact configured argv. Repeating it
                 // in every retained observation creates a second secret
-                // channel, so provenance preserves only executable and arity.
-                .chain(
-                    self.args
-                        .iter()
-                        .map(|_| "[REDACTED:mcp_server_arg]".to_string()),
-                )
+                // channel, so provenance keeps only the executable and arity.
+                // This is not payload redaction, so it is not marked as such.
+                .chain(self.args.iter().map(|_| WITHHELD_ARG.to_string()))
                 .collect(),
-            protocol_version,
-            duration_ms,
+            server_url: self.url.as_deref().map(http::display_url),
+            protocol_version: connection.protocol_version.clone(),
+            duration_ms: connection.duration_ms,
             response_bytes,
             truncated,
             structured_content,
@@ -958,70 +907,126 @@ impl McpSource {
     }
 }
 
+const WITHHELD_ARG: &str = "<configured argument>";
+
+fn object_args<'a>(operation: &str, args: &'a Value) -> Result<&'a Map<String, Value>> {
+    args.as_object().ok_or_else(|| CoreError::BadArgs {
+        operation: operation.to_string(),
+        reason: "MCP arguments must be a JSON object".to_string(),
+    })
+}
+
 struct McpSession {
-    client: RunningService<RoleClient, ClientInfo>,
-    stderr: Option<StderrDrain>,
-    group: OwnedProcessGroup,
+    client: RunningService<RoleClient, ClientConfig>,
+    peer: Peer,
+    started: Instant,
+    timeout: Duration,
+}
+
+/// The server end of a connection, as far as prog can observe it.
+enum Peer {
+    Process(ServerProcess),
+    Url {
+        failure: FailureSlot,
+        warnings: Vec<String>,
+    },
+}
+
+struct ConnectionFacts {
+    protocol_version: Option<String>,
+    duration_ms: u64,
+}
+
+struct ClosedSession {
+    connection: ConnectionFacts,
+    diagnostics: McpDiagnostics,
+    warnings: Vec<String>,
+}
+
+impl Peer {
+    /// Add what the server end shows about a broken connection. Other errors
+    /// already say what happened.
+    async fn explain(self, error: CoreError) -> CoreError {
+        let CoreError::McpTransport { operation, message } = error else {
+            return error;
+        };
+        let message = match self {
+            Self::Process(mut process) => process.describe_failure(&message).await,
+            Self::Url { failure, warnings } => {
+                let cause = failure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+                    .unwrap_or(message);
+                std::iter::once(cause)
+                    .chain(warnings)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }
+        };
+        CoreError::McpTransport { operation, message }
+    }
 }
 
 impl McpSession {
-    fn protocol_version(&self) -> Option<String> {
-        self.client
-            .peer()
-            .peer_info()
-            .map(|info| info.protocol_version.as_str().to_string())
-    }
-
-    fn server_info(&self) -> Option<ServerInfo> {
+    fn server_info(&self) -> Option<ServerPeerInfo> {
         self.client.peer().peer_info().map(|info| (*info).clone())
     }
 
-    async fn shutdown(&mut self, timeout_ms: u64, warnings: &mut Vec<String>) -> McpDiagnostics {
-        let interrupted = match self
+    /// Close the connection, whatever the request's outcome was. A failed
+    /// request is returned with the server's own diagnostics; a successful one
+    /// with everything the caller records about the connection.
+    async fn finish<T>(mut self, outcome: Result<T>) -> Result<(T, ClosedSession)> {
+        let value = match outcome {
+            Ok(value) => value,
+            Err(error) => return Err(self.peer.explain(error).await),
+        };
+        let protocol_version = self
             .client
-            .close_with_timeout(Duration::from_millis(timeout_ms))
-            .await
-        {
+            .peer()
+            .peer_info()
+            .map(|info| info.protocol_version.as_str().to_string());
+        let interrupted = match self.client.close_with_timeout(self.timeout).await {
             Ok(Some(_)) => None,
             Ok(None) => Some(StderrStopReason::ShutdownTimeout),
             Err(_) => Some(StderrStopReason::ShutdownFailed),
         };
-        let capture = match self.stderr.as_mut() {
-            Some(stderr) => {
-                let (wait, reason) = match interrupted {
-                    None => (Duration::from_millis(timeout_ms), StderrStopReason::Timeout),
-                    Some(reason) => (Duration::ZERO, reason),
-                };
-                stderr.finish(wait, reason).await
+        let (stderr, warnings) = match self.peer {
+            Peer::Process(mut process) => {
+                let mut warnings = Vec::new();
+                let capture = process.finish(self.timeout, interrupted).await;
+                if interrupted.is_some() {
+                    warnings.push(
+                        "MCP stdio shutdown did not finish; connection process-group cleanup was requested"
+                            .to_string(),
+                    );
+                }
+                if !capture.complete() {
+                    warnings.push(format!(
+                        "MCP stderr collection is incomplete ({}); its total byte count is unknown",
+                        capture.stop_reason.as_str()
+                    ));
+                }
+                (normalize_text_capture(&capture), warnings)
             }
-            None => Capture::default(),
+            // A URL server's diagnostics stay on its own machine.
+            Peer::Url { warnings, .. } => (Value::Null, warnings),
         };
-        // Stop the reader before terminating the group: EOF caused by cleanup
-        // must not turn interrupted diagnostics into a complete capture.
-        if interrupted.is_none() && capture.complete() {
-            self.group.disarm();
-        } else {
-            self.group.terminate();
-        }
-        if interrupted.is_some() {
-            warnings.push(
-                "MCP stdio shutdown did not finish; connection process-group cleanup was requested"
-                    .to_string(),
-            );
-        }
-        if !capture.complete() {
-            warnings.push(format!(
-                "MCP stderr collection is incomplete ({}); its total byte count is unknown",
-                capture.stop_reason.as_str()
-            ));
-        }
-        McpDiagnostics {
-            stderr: normalize_text_capture(&capture),
-        }
+        Ok((
+            value,
+            ClosedSession {
+                connection: ConnectionFacts {
+                    protocol_version,
+                    duration_ms: elapsed_ms(self.started),
+                },
+                diagnostics: McpDiagnostics { stderr },
+                warnings,
+            },
+        ))
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct NormalizedMcpData {
     data: Value,
     response_bytes: usize,
@@ -1185,28 +1190,108 @@ fn resource_operation(resource: Resource) -> OperationProfile {
     OperationProfile {
         id: format!("resource:{}", resource.name),
         description: resource.description,
+        // The operation already names its URI, so callers need not repeat it.
         input_schema: json!({
             "type": "object",
-            "required": ["uri"],
             "properties": {
                 "uri": { "type": "string", "const": resource.uri }
             }
         }),
         output_shape: None,
         declared_output_schema: None,
-        effects: {
-            // An MCP resource is spec-defined read-only: graded Proven and
-            // stored gated so trust.auto_upgrade is a live runtime knob.
-            let mut effects = mcp_read_effects();
-            effects.requires_confirmation = true;
-            stamp_evidence_grade(&mut effects, EvidenceGrade::Proven);
-            effects
-        },
+        effects: resource_effects(),
         cache: CachePolicy::default(),
         pagination: None,
         source_state: None,
         extra,
     }
+}
+
+/// An MCP resource is spec-defined read-only: graded Proven and stored gated so
+/// trust.auto_upgrade is a live runtime knob.
+fn resource_effects() -> EffectSet {
+    let mut effects = mcp_read_effects();
+    effects.requires_confirmation = true;
+    stamp_evidence_grade(&mut effects, EvidenceGrade::Proven);
+    effects
+}
+
+fn resource_template_operation(
+    template: ResourceTemplate,
+    warnings: &mut Vec<String>,
+) -> OperationProfile {
+    let id = format!("resource-template:{}", template.name);
+    let variables = UriTemplate::parse(&template.uri_template).map(|parsed| {
+        parsed
+            .variables()
+            .into_iter()
+            .map(|(name, required)| (name.to_string(), required))
+            .collect::<Vec<_>>()
+    });
+    if variables.is_none() {
+        warnings.push(format!(
+            "'{id}' is listed but not callable: its URI template '{}' uses unsupported syntax",
+            template.uri_template
+        ));
+    }
+    let variables = variables.unwrap_or_default();
+    let mut extra = Extra::new();
+    extra.insert(
+        "invocation".to_string(),
+        json!({"mcp": {"kind": "resource_template", "uri_template": template.uri_template}}),
+    );
+    if let Some(title) = template.title {
+        extra.insert("title".to_string(), json!(title));
+    }
+    if let Some(mime_type) = template.mime_type {
+        extra.insert("mime_type".to_string(), json!(mime_type));
+    }
+    OperationProfile {
+        id,
+        description: template.description,
+        // No type: the template says where a value goes, not what it looks
+        // like, so nothing may invent an example and probe with it.
+        input_schema: json!({
+            "type": "object",
+            "required": variables
+                .iter()
+                .filter(|(_, required)| *required)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            "properties": variables
+                .iter()
+                .map(|(name, _)| (name.clone(), json!({"description": "part of the resource URI"})))
+                .collect::<Map<_, _>>()
+        }),
+        output_shape: None,
+        declared_output_schema: None,
+        effects: resource_effects(),
+        cache: CachePolicy::default(),
+        pagination: None,
+        source_state: None,
+        extra,
+    }
+}
+
+/// Names are labels and may repeat; URIs do not. Every member of a repeated
+/// name gets its URI-based id, so an id never depends on listing order.
+fn distinct_ids(
+    operations: impl Iterator<Item = (OperationProfile, String)>,
+) -> Vec<OperationProfile> {
+    let operations = operations.collect::<Vec<_>>();
+    let mut uses = BTreeMap::<String, usize>::new();
+    for (operation, _) in &operations {
+        *uses.entry(operation.id.clone()).or_default() += 1;
+    }
+    operations
+        .into_iter()
+        .map(|(mut operation, by_uri)| {
+            if uses[&operation.id] > 1 {
+                operation.id = by_uri;
+            }
+            operation
+        })
+        .collect()
 }
 
 fn prompt_operation(prompt: Prompt) -> OperationProfile {
@@ -1315,21 +1400,18 @@ fn is_external_ref(reference: &str) -> bool {
         || reference.starts_with("urn:")
 }
 
-fn map_service_error(operation: &str, error: ServiceError) -> CoreError {
-    match error {
-        ServiceError::McpError(error) => CoreError::McpProtocol {
-            operation: operation.to_string(),
-            message: error.to_string(),
-            preview: serde_json::to_value(&error).unwrap_or_else(|_| json!({})),
-        },
-        ServiceError::Timeout { timeout } => CoreError::McpTimeout {
-            operation: operation.to_string(),
-            timeout_ms: timeout.as_millis().try_into().unwrap_or(u64::MAX),
-        },
-        other => CoreError::McpTransport {
-            operation: operation.to_string(),
-            message: other.to_string(),
-        },
+fn protocol_error(operation: &str, error: &rmcp::ErrorData) -> CoreError {
+    CoreError::McpProtocol {
+        operation: operation.to_string(),
+        message: error.to_string(),
+        preview: serde_json::to_value(error).unwrap_or_else(|_| json!({})),
+    }
+}
+
+fn transport_error(operation: &str, message: &str) -> CoreError {
+    CoreError::McpTransport {
+        operation: operation.to_string(),
+        message: redact_sensitive_text(message).0,
     }
 }
 
@@ -1387,6 +1469,10 @@ fn default_max_content_bytes() -> usize {
 
 fn default_max_stderr_bytes() -> usize {
     64 * 1024
+}
+
+fn default_max_message_bytes() -> usize {
+    16 * 1024 * 1024
 }
 
 fn default_max_schema_depth() -> usize {

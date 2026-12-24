@@ -1,5 +1,6 @@
 //! Artifact observation and normalization commands.
 
+use crate::commands::markup;
 use crate::*;
 
 pub(crate) async fn observe_artifact(
@@ -11,7 +12,23 @@ pub(crate) async fn observe_artifact(
     store.release()?;
     ctx.set_capture(super::observe_input::budget(args));
     let input = read_observation_input(args).await?;
-    let normalized = normalize_observation(&input.bytes, &input.mime)?;
+    let mut normalized = normalize_observation(&input.bytes, &input.mime)?;
+    let selection = match &args.generated_by {
+        Some(generated) => {
+            let proven = prog_core::attach_report_command(
+                &mut normalized.payload,
+                prog_core::GeneratedReport {
+                    tool: generated.tool,
+                    command: generated.command.clone(),
+                    stdout: &generated.stdout,
+                    text: &String::from_utf8_lossy(&input.bytes),
+                    read_source: &|path| super::run::read_test_source(&generated.cwd.join(path)),
+                },
+            );
+            generated_report_selection(args, &input.name, &normalized.payload, proven)
+        }
+        None => selection_coverage(&args.selection_scopes, args.selection_exhaustive),
+    };
     let lens = match &args.lens {
         Some(id) => {
             let lens = load_lens(lens_dir, id, "observe --lens")?;
@@ -20,13 +37,19 @@ pub(crate) async fn observe_artifact(
         }
         None => None,
     };
-    let redaction = RedactionPolicy::default();
+    let redaction = resolve_redaction(None);
     let redacted = RawPayload::new(normalized.payload).redact(&redaction);
     let redacted_paths = redacted.redacted_paths;
     let value_scan = redacted.value_scan;
     let payload = redacted.payload;
     let redacted_bytes = serde_json::to_vec(payload.as_value())?;
     let payload_bytes = redacted_bytes.len().try_into().unwrap_or(u64::MAX);
+    // Text lines are redacted before they become values, so the value layer
+    // alone does not tell whether anything was removed.
+    let was_redacted = !redacted_paths.is_empty()
+        || redacted_bytes
+            .windows(b"[REDACTED:".len())
+            .any(|window| window == b"[REDACTED:");
     let cache_key = Store::cache_key(
         "observe",
         &input.name,
@@ -71,8 +94,7 @@ pub(crate) async fn observe_artifact(
         &normalized.kind,
         redacted_paths.len(),
     ));
-    let (availability, mut capture) =
-        complete_capture(payload_bytes, true, !redacted_paths.is_empty());
+    let (availability, mut capture) = complete_capture(payload_bytes, true, was_redacted);
     let input_bytes = input.bytes.len() as u64;
     capture.total_bytes = Some(input_bytes);
     capture.captured_bytes = input_bytes;
@@ -87,20 +109,26 @@ pub(crate) async fn observe_artifact(
         "observe".to_string(),
         input.name.clone(),
         args.comparison_family.clone(),
-        selection_coverage(&args.selection_scopes, args.selection_exhaustive),
+        selection,
         entry.provenance.clone(),
         Some(cache_key.clone()),
-        !redacted_paths.is_empty(),
+        was_redacted,
         None,
         Some(normalized.parser.id.to_string()),
         lens.as_ref(),
         None,
         // prog has no revalidation mechanism for observed artifacts (no
         // ETag/mtime check): the file could have changed since observation
-        // and there is no proof either way, so this stays Unknown.
-        prog_core::SourceValidity::Unknown,
+        // and there is no proof either way, so this stays Unknown. A report
+        // the recipe itself generated is that command's output, like stdout.
+        if args.generated_by.is_some() {
+            prog_core::SourceValidity::ConfirmedUnchanged
+        } else {
+            prog_core::SourceValidity::Unknown
+        },
     )?;
     entry.observation_id = Some(observation_id.clone());
+    super::open_failures::note_open_failures(store, &observation_id);
     let cache_retained = store.put_entry(&cache_key, &entry)?;
 
     let requested_view = SliceRequest {
@@ -122,7 +150,11 @@ pub(crate) async fn observe_artifact(
                 &cache_key,
                 "observe",
                 &input.name,
-                &root_path,
+                crate::commands::envelope::existing_view_root(
+                    lens.as_ref(),
+                    payload.as_value(),
+                    &root_path,
+                )?,
                 ttl,
                 cursor_lens_extra(lens.as_ref()),
             )
@@ -134,6 +166,8 @@ pub(crate) async fn observe_artifact(
             "redacted {} sensitive path(s) before persistence",
             redacted_paths.len()
         ));
+    } else if was_redacted {
+        warnings.push("redacted sensitive text before persistence".to_string());
     }
     if !cache_retained {
         warnings.push(
@@ -165,6 +199,7 @@ pub(crate) async fn observe_artifact(
                     ttl_seconds: None,
                     expires_at: None,
                     age_seconds: None,
+                    refresh_after_seconds: None,
                 }
             }),
             effects: None,
@@ -181,6 +216,34 @@ pub(crate) async fn observe_artifact(
         cursor,
         ctx.max_envelope_bytes(),
     )
+}
+
+/// A report covers everything its command selected, unless it cannot prove
+/// that. Scopes the caller declares keep their names and never widen it.
+fn generated_report_selection(
+    args: &ObserveArgs,
+    name: &str,
+    payload: &Value,
+    proven: bool,
+) -> SelectionCoverage {
+    let declared = !args.selection_scopes.is_empty();
+    let mut selection = if declared {
+        selection_coverage(&args.selection_scopes, args.selection_exhaustive)
+    } else {
+        selection_coverage(&[name.to_string()], true)
+    };
+    let covered = selection.exhaustive && proven;
+    let skipped = prog_core::TestPopulation::from_payload(payload)
+        .and_then(|tests| tests.skipped)
+        .unwrap_or(0);
+    selection.exhaustive = covered && skipped == 0;
+    if covered && skipped > 0 {
+        selection.extra.insert(
+            prog_core::SELECTION_EXCLUDES_SKIPPED_TESTS.to_string(),
+            Value::Bool(true),
+        );
+    }
+    selection
 }
 
 async fn read_observation_input(args: &ObserveArgs) -> Result<ObservationInput> {
@@ -205,7 +268,7 @@ async fn read_observation_input(args: &ObserveArgs) -> Result<ObservationInput> 
     let mime = args
         .mime
         .clone()
-        .unwrap_or_else(|| sniff_mime_from_bytes(&bytes).to_string());
+        .unwrap_or_else(|| infer_mime(args.file.as_deref(), &bytes).to_string());
     Ok(ObservationInput {
         name,
         input,
@@ -432,10 +495,16 @@ fn parse_junit_xml_observation(
     matched: ParserMatch,
 ) -> Result<NormalizedObservation> {
     let (text, mut warnings, utf8_valid) = decode_text(bytes);
-    let cases = parse_junit_cases(&text);
+    let report = markup::parse_junit(&text);
     let mut payload = text_payload(&text, bytes.len(), utf8_valid, "junit_xml");
-    payload["testcases"] = Value::Array(cases);
-    payload["testcase_count"] = json!(payload["testcases"].as_array().map_or(0, Vec::len));
+    payload["testcase_count"] = json!(report.cases.len());
+    payload["counts"] = report.counts;
+    payload["testcases"] = Value::Array(report.cases);
+    // Receipts and comparisons read the payload, not the warnings.
+    if let Some(reason) = report.warnings.first() {
+        payload["report"] = json!({ "incomplete": reason });
+    }
+    warnings.extend(report.warnings);
     Ok(NormalizedObservation {
         kind: "junit_xml".to_string(),
         payload,
@@ -477,15 +546,15 @@ fn parse_html_observation(
 ) -> Result<NormalizedObservation> {
     let (text, mut warnings, utf8_valid) = decode_text(bytes);
     let mut payload = text_payload(&text, bytes.len(), utf8_valid, "html");
-    payload["title"] = json!(extract_tag_text(&text, "title"));
+    payload["title"] = json!(markup::element_texts(&text, "title").into_iter().next());
     payload["headings"] = Value::Array(
         ["h1", "h2", "h3"]
             .into_iter()
-            .flat_map(|tag| extract_all_tag_text(&text, tag))
+            .flat_map(|tag| markup::element_texts(&text, tag))
             .map(Value::String)
             .collect(),
     );
-    payload["links"] = Value::Array(extract_links(&text));
+    payload["links"] = Value::Array(markup::links(&text));
     Ok(NormalizedObservation {
         kind: "html".to_string(),
         payload,
@@ -511,9 +580,7 @@ fn detect_diff_observation(bytes: &[u8], mime: &str) -> Option<ParserMatch> {
     let prefix = text_prefix(bytes);
     (normalized_mime.contains("diff")
         || normalized_mime.contains("patch")
-        || prefix.starts_with("diff --git")
-        || prefix.contains("\n--- ")
-        || prefix.contains("\n+++ "))
+        || markup::has_diff_header(&prefix))
     .then_some(ParserMatch {
         confidence: 0.86,
         reason: "mime or diff markers indicate unified diff",
@@ -525,9 +592,14 @@ fn parse_diff_observation(
     _mime: &str,
     matched: ParserMatch,
 ) -> Result<NormalizedObservation> {
-    let (text, warnings, utf8_valid) = decode_text(bytes);
+    let (text, mut warnings, utf8_valid) = decode_text(bytes);
     let mut payload = text_payload(&text, bytes.len(), utf8_valid, "unified_diff");
-    payload["files"] = Value::Array(parse_diff_files(&text));
+    let files = markup::parse_diff_files(&text);
+    let unparsed = files.is_empty() && !text.trim().is_empty();
+    if unparsed {
+        warnings.push("no file headers were recognized in this diff; read /lines".to_string());
+    }
+    payload["files"] = Value::Array(files);
     Ok(NormalizedObservation {
         kind: "unified_diff".to_string(),
         payload,
@@ -535,7 +607,7 @@ fn parse_diff_observation(
             id: "unified_diff",
             label: "Unified diff",
             confidence: matched.confidence,
-            lossy: false,
+            lossy: unparsed,
             fallback: false,
             reason: matched.reason,
             path_semantics: "json pointer over diff files and /lines",
@@ -647,13 +719,16 @@ fn parse_text_observation(
 }
 
 fn text_payload(text: &str, byte_count: usize, utf8_valid: bool, format: &str) -> Value {
-    let lines = text
-        .lines()
+    // The whole text at once: a PEM body or a value on the line after its name
+    // cannot be recognized one line at a time.
+    let (texts, _) = resolve_redaction(None).redact_text_lines(text);
+    let lines = texts
+        .into_iter()
         .enumerate()
         .map(|(index, line)| {
             json!({
                 "number": index + 1,
-                "text": redact_observed_text(line)
+                "text": line
             })
         })
         .collect::<Vec<_>>();
@@ -709,195 +784,6 @@ fn text_prefix(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_string()
 }
 
-fn parse_junit_cases(text: &str) -> Vec<Value> {
-    text.match_indices("<testcase")
-        .map(|(start, _)| {
-            let opening_end = text[start..]
-                .find('>')
-                .map(|offset| start + offset)
-                .unwrap_or(text.len());
-            let tag = &text[start..opening_end];
-            let self_closing = tag.trim_end().ends_with('/');
-            let case_end = if self_closing {
-                opening_end.saturating_add(1)
-            } else {
-                text[opening_end..]
-                    .find("</testcase>")
-                    .map(|offset| opening_end + offset + "</testcase>".len())
-                    .unwrap_or(opening_end.saturating_add(1))
-            }
-            .min(text.len());
-            let body = &text[opening_end.min(text.len())..case_end];
-            let failure = extract_tag_text(body, "failure")
-                .map(|value| value.chars().take(2_000).collect::<String>());
-            let error = extract_tag_text(body, "error")
-                .map(|value| value.chars().take(2_000).collect::<String>());
-            let skipped = body.to_ascii_lowercase().contains("<skipped");
-            let status = if error.is_some() {
-                "error"
-            } else if failure.is_some() {
-                "failed"
-            } else if skipped {
-                "skipped"
-            } else {
-                "passed"
-            };
-            json!({
-                "name": extract_attr(tag, "name"),
-                "classname": extract_attr(tag, "classname"),
-                "time": extract_attr(tag, "time"),
-                "status": status,
-                "failure": failure,
-                "error": error,
-                "line_start": line_number_at(text, start),
-                "line_end": line_number_at(text, case_end)
-            })
-        })
-        .collect()
-}
-
-fn parse_diff_files(text: &str) -> Vec<Value> {
-    let mut files = Vec::new();
-    let mut current: Option<Map<String, Value>> = None;
-    let mut hunk: Option<Map<String, Value>> = None;
-    for (index, line) in text.lines().enumerate() {
-        if let Some(path) = line.strip_prefix("diff --git ") {
-            finish_diff_hunk(&mut current, &mut hunk, index);
-            if let Some(file) = current.take() {
-                files.push(Value::Object(file));
-            }
-            let mut file = Map::new();
-            file.insert("header".to_string(), json!(path));
-            file.insert("line_start".to_string(), json!(index + 1));
-            file.insert("hunks".to_string(), Value::Array(Vec::new()));
-            current = Some(file);
-        } else if line.starts_with("@@") {
-            finish_diff_hunk(&mut current, &mut hunk, index);
-            let mut next = Map::new();
-            next.insert("header".to_string(), json!(line));
-            next.insert("line_start".to_string(), json!(index + 1));
-            next.insert("lines".to_string(), Value::Array(Vec::new()));
-            hunk = Some(next);
-        } else if let Some(hunk) = hunk.as_mut()
-            && let Some(lines) = hunk.get_mut("lines").and_then(Value::as_array_mut)
-        {
-            lines.push(Value::String(line.to_string()));
-        }
-    }
-    finish_diff_hunk(&mut current, &mut hunk, text.lines().count());
-    if let Some(file) = current {
-        files.push(Value::Object(file));
-    }
-    files
-}
-
-fn finish_diff_hunk(
-    file: &mut Option<Map<String, Value>>,
-    hunk: &mut Option<Map<String, Value>>,
-    end_index: usize,
-) {
-    let Some(mut completed) = hunk.take() else {
-        return;
-    };
-    completed.insert("line_end".to_string(), json!(end_index.max(1)));
-    if let Some(file) = file.as_mut()
-        && let Some(hunks) = file.get_mut("hunks").and_then(Value::as_array_mut)
-    {
-        hunks.push(Value::Object(completed));
-        file.insert("line_end".to_string(), json!(end_index.max(1)));
-    }
-}
-
-fn extract_tag_text(text: &str, tag: &str) -> Option<String> {
-    extract_all_tag_text(text, tag).into_iter().next()
-}
-
-fn extract_all_tag_text(text: &str, tag: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut values = Vec::new();
-    let mut offset = 0usize;
-    while let Some(start) = lower[offset..].find(&open) {
-        let absolute_start = offset + start;
-        let Some(tag_end) = lower[absolute_start..].find('>') else {
-            break;
-        };
-        let content_start = absolute_start + tag_end + 1;
-        let Some(end) = lower[content_start..].find(&close) else {
-            break;
-        };
-        let content_end = content_start + end;
-        values.push(
-            strip_tags(&text[content_start..content_end])
-                .trim()
-                .to_string(),
-        );
-        offset = content_end + close.len();
-    }
-    values
-}
-
-fn extract_links(text: &str) -> Vec<Value> {
-    let lower = text.to_ascii_lowercase();
-    let mut links = Vec::new();
-    let mut offset = 0usize;
-    while let Some(start) = lower[offset..].find("<a ") {
-        let absolute_start = offset + start;
-        let Some(tag_end) = lower[absolute_start..].find('>') else {
-            break;
-        };
-        let tag = &text[absolute_start..absolute_start + tag_end];
-        links.push(json!({
-            "href": extract_attr(tag, "href"),
-            "line_start": line_number_at(text, absolute_start)
-        }));
-        offset = absolute_start + tag_end + 1;
-    }
-    links
-}
-
-fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needles = [
-            format!(" {attr}={quote}"),
-            format!("\t{attr}={quote}"),
-            format!("\n{attr}={quote}"),
-        ];
-        if let Some((start, needle)) = needles
-            .iter()
-            .filter_map(|needle| tag.find(needle).map(|start| (start, needle)))
-            .next()
-        {
-            let value_start = start + needle.len();
-            let value_end = tag[value_start..]
-                .find(quote)
-                .map(|offset| value_start + offset)
-                .unwrap_or(tag.len());
-            return Some(tag[value_start..value_end].to_string());
-        }
-    }
-    None
-}
-
-fn strip_tags(raw: &str) -> String {
-    let mut output = String::new();
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => output.push(ch),
-            _ => {}
-        }
-    }
-    output
-}
-
-fn line_number_at(text: &str, byte_offset: usize) -> usize {
-    text[..byte_offset.min(text.len())].lines().count()
-}
-
 fn count_repeated_stack_trace_lines(text: &str) -> usize {
     let mut counts = BTreeMap::new();
     for line in text.lines().map(str::trim) {
@@ -908,17 +794,56 @@ fn count_repeated_stack_trace_lines(text: &str) -> usize {
     counts.values().filter(|count| **count > 1).count()
 }
 
-pub(crate) fn sniff_mime_from_bytes(bytes: &[u8]) -> &'static str {
-    if bytes
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| byte == b'{' || byte == b'[')
-    {
-        "application/json"
-    } else {
-        "text/plain"
+/// The media type of an artifact given without `--mime`: its extension when
+/// that names a format its bytes cannot contradict, else its bytes.
+fn infer_mime(path: Option<&Path>, bytes: &[u8]) -> &'static str {
+    let extension = path
+        .and_then(Path::extension)
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("ndjson" | "jsonl" | "jsonlines") => "application/x-ndjson",
+        Some("sarif") => "application/sarif+json",
+        Some("diff" | "patch") => "text/x-diff",
+        _ => sniff_mime_from_bytes(bytes),
     }
+}
+
+pub(crate) fn sniff_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    // A byte order mark is not content.
+    let body = bytes[start..]
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&bytes[start..]);
+    match body.first() {
+        Some(b'{' | b'[') if starts_with_two_json_lines(body) => "application/x-ndjson",
+        Some(b'{' | b'[') => "application/json",
+        Some(b'<') if body.starts_with(b"<?xml") || body.starts_with(b"<testsuite") => {
+            "application/xml"
+        }
+        _ => "text/plain",
+    }
+}
+
+/// Two complete JSON containers on the first two non-empty lines: NDJSON. A
+/// pretty-printed document's first line is not complete JSON by itself.
+fn starts_with_two_json_lines(bytes: &[u8]) -> bool {
+    let mut lines = bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty());
+    let container = |line: Option<&[u8]>| {
+        line.is_some_and(|line| {
+            serde_json::from_slice::<Value>(line).is_ok_and(|value| !is_scalar(&value))
+        })
+    };
+    container(lines.next()) && container(lines.next())
+}
+
+fn is_scalar(value: &Value) -> bool {
+    !matches!(value, Value::Object(_) | Value::Array(_))
 }
 
 fn is_binaryish(bytes: &[u8]) -> bool {
@@ -933,10 +858,6 @@ fn is_binaryish(bytes: &[u8]) -> bool {
         .filter(|byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t'))
         .count();
     suspicious.saturating_mul(10) > bytes.len()
-}
-
-pub(crate) fn redact_observed_text(line: &str) -> String {
-    prog_core::redact_sensitive_text(line).0
 }
 
 fn observation_provenance(

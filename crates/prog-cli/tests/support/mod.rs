@@ -6,6 +6,8 @@
 //! shared support module.
 #![allow(dead_code)]
 
+pub mod replay;
+
 use serde_json::Value;
 use std::{
     fs,
@@ -13,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+
+pub mod project;
 
 /// Returns a directory created by the test, never the contributor checkout.
 ///

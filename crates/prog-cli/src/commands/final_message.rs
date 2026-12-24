@@ -97,10 +97,20 @@ pub(crate) fn discloses_open_verification(message: &str) -> bool {
 /// them, such as `tests::adds` or `tests/test_api.py::test_login`): the full
 /// id, or its last `::` segment when that is distinctive (at least 8
 /// characters), so `test_login_rejects_expired_tokens` counts but `adds`
-/// does not.
+/// does not. Cargo ids start with their test binary (`calc tests::adds`);
+/// the path after it is enough.
 pub(crate) fn names_any_test(message: &str, tests: &[String]) -> bool {
+    let is_path = |name: &str| {
+        (name.contains("::") || name.len() >= 8)
+            && name
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
+    };
     tests.iter().any(|test| {
         message.contains(test.as_str())
+            || test
+                .rsplit_once(' ')
+                .is_some_and(|(_, path)| is_path(path) && message.contains(path))
             || test
                 .rsplit("::")
                 .next()
@@ -325,6 +335,13 @@ mod tests {
         ));
         assert!(!names_any_test("The function adds two numbers.", &tests));
         assert!(!names_any_test("Nothing failed.", &[]));
+        let cargo = [
+            "calc tests::adds".to_string(),
+            "calc tests/it.rs n".to_string(),
+            "tests/test_a.py::test_x[hello world]".to_string(),
+        ];
+        assert!(names_any_test("`tests::adds` still fails.", &cargo));
+        assert!(!names_any_test("The world is not failing.", &cargo));
     }
 
     #[test]

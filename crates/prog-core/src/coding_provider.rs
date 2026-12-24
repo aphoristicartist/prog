@@ -3,23 +3,35 @@
 //! Providers add deterministic structure to an already captured command. They
 //! never execute a tool and their failure never replaces the original bytes.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+pub use invocation::comparison_argv;
+pub use js_source::ReadSource;
 
 use crate::SelectionCoverage;
 
 mod bun_test;
 mod go_test;
-mod js_test;
+mod invocation;
+pub(crate) mod js_source;
+pub(crate) mod js_test;
+mod libtest;
+pub(crate) mod node_test;
 mod playwright;
-mod unittest;
+mod pytest_text;
+pub(crate) mod unittest;
 mod verification;
 
 const MAX_PROVIDER_BYTES: usize = 1024 * 1024;
 const MAX_PROVIDER_LINES: usize = 10_000;
+/// Full records in `tests` and `diagnostics`. Tests beyond it are kept by name
+/// in [`MORE_TESTS`].
 const MAX_PROVIDER_ITEMS: usize = 512;
+/// Tests one run may name; no run can print more lines than are read.
+const MAX_PROVIDER_TESTS: usize = MAX_PROVIDER_LINES;
 const MAX_PROVIDER_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGE_CHARS: usize = 2_048;
 
@@ -27,6 +39,27 @@ const MAX_MESSAGE_CHARS: usize = 2_048;
 /// every harness, package, or file that started also finished. Only then is a
 /// test absent from its names provably never reached.
 pub const NAMES_EVERY_TEST_THAT_RAN: &str = "names_every_test_that_ran";
+
+/// `/provider/normalized` marker: Cargo's rerun hints name no package, so the
+/// invocation selected one package and `tests/it.rs` names one test binary.
+pub(crate) const ONE_PACKAGE: &str = "one_package";
+
+/// `/provider/normalized` reason why the results a run names may not be the
+/// runner's own (uncaptured output, a binary that never reported). Such a run
+/// proves nothing about a test it names as passing.
+pub const UNRELIABLE_RESULTS: &str = "unreliable_results";
+
+/// `/provider/normalized` counts of `failures` and `results` in the runner's
+/// summary beyond one per test (failed subtests, failed teardowns).
+pub(crate) const REPEATED: &str = "repeated";
+
+/// `/provider/normalized` tests beyond the full records: their identities by
+/// status, one per line. Failing tests get the full records first.
+pub(crate) const MORE_TESTS: &str = "more_tests";
+
+/// Files a failed build names in its errors, when the provider keeps no
+/// diagnostics with spans. An error in a file that is deleted is not fixed.
+pub(crate) const FAILED_SOURCES: &str = "failed_sources";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +104,10 @@ struct InputLine<'a> {
 struct NormalizedTest {
     node_id: String,
     status: String,
+    /// The Cargo test binary that ran it (`calc tests/it.rs`): libtest ids
+    /// repeat across binaries, so the id alone does not name a test.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     evidence_stream: &'static str,
@@ -112,12 +149,22 @@ pub fn normalize_coding_output(
     capture_complete: bool,
     exit_code: Option<i32>,
 ) -> Option<CodingProviderResult> {
-    normalize_coding_output_in(None, argv, stdout, stderr, capture_complete, exit_code)
+    normalize_coding_output_in(
+        None,
+        argv,
+        stdout,
+        stderr,
+        capture_complete,
+        exit_code,
+        &|_| None,
+    )
 }
 
 /// [`normalize_coding_output`] for a command that ran in `cwd`. Runners that
 /// report absolute test file paths (Jest, Vitest) get ids relative to it, so
-/// receipts name tests instead of directories.
+/// receipts name tests instead of directories. `read_source` returns a test
+/// file named by a report, for facts the report leaves out (`test.fails` in
+/// Vitest).
 pub fn normalize_coding_output_in(
     cwd: Option<&str>,
     argv: &[String],
@@ -125,6 +172,7 @@ pub fn normalize_coding_output_in(
     stderr: &str,
     capture_complete: bool,
     exit_code: Option<i32>,
+    read_source: ReadSource<'_>,
 ) -> Option<CodingProviderResult> {
     let (lines, input_bytes, bound_hit) = bounded_lines(stdout, stderr);
     let mut result = match provider_kind(argv)? {
@@ -144,6 +192,7 @@ pub fn normalize_coding_output_in(
             let normalized = js_test::normalize(
                 &launch,
                 cwd,
+                read_source,
                 stdout,
                 &lines,
                 input_bytes,
@@ -151,8 +200,8 @@ pub fn normalize_coding_output_in(
                 capture_complete,
                 exit_code,
             );
-            // A `test` script that is not Jest or Vitest may be Playwright or
-            // Bun; each claims the run only when it recognizes the output.
+            // A `test` script that is not Jest or Vitest may be Playwright,
+            // Bun, or Node; each claims the run only when it recognizes it.
             let (mut result, completion) = match (normalized, &launch) {
                 (Some(normalized), _) => normalized,
                 (None, js_test::Launch::Script(program, args)) => script_runner(
@@ -209,6 +258,18 @@ pub fn normalize_coding_output_in(
             verification::apply_completion(&mut result, completion);
             return Some(result);
         }
+        ProviderKind::NodeTest { args } => {
+            let (mut result, completion) = node_test::normalize(
+                &node_test::Launch::Direct(args),
+                &lines,
+                input_bytes,
+                bound_hit,
+                capture_complete,
+                exit_code,
+            );
+            verification::apply_completion(&mut result, completion);
+            return Some(result);
+        }
         ProviderKind::GoTest { args } => {
             let (mut result, completion) = go_test::normalize(
                 args,
@@ -244,7 +305,8 @@ pub fn normalize_coding_output_in(
 }
 
 /// A package script (`npm test`, `npm run e2e`) whose runner only its output
-/// reveals: Playwright first, then Bun. `None` when neither recognizes it.
+/// reveals: Playwright first, then Bun, then Node. `None` when none of them
+/// recognizes it.
 #[allow(clippy::too_many_arguments)]
 fn script_runner(
     program: &str,
@@ -275,6 +337,17 @@ fn script_runner(
             exit_code,
         )
     })
+    .or_else(|| {
+        let (launch, start) = node_test::script_run(lines)?;
+        Some(node_test::normalize(
+            &launch,
+            &lines[start..],
+            input_bytes,
+            bound_hit,
+            capture_complete,
+            exit_code,
+        ))
+    })
 }
 
 enum ProviderKind<'a> {
@@ -296,6 +369,9 @@ enum ProviderKind<'a> {
         args: &'a [String],
     },
     GoTest {
+        args: &'a [String],
+    },
+    NodeTest {
         args: &'a [String],
     },
     JsTest {
@@ -341,6 +417,9 @@ fn provider_kind(argv: &[String]) -> Option<ProviderKind<'_>> {
     }
     if program == "go" && argv.get(1).map(String::as_str) == Some("test") {
         return Some(ProviderKind::GoTest { args: &argv[2..] });
+    }
+    if node_test::is_test_run(program, &argv[1..]) {
+        return Some(ProviderKind::NodeTest { args: &argv[1..] });
     }
     if let Some(args) = playwright::launch(program, argv) {
         return Some(ProviderKind::Playwright { args });
@@ -580,35 +659,28 @@ fn normalize_pytest(
     if !bound_hit && let Some((stream, report)) = pytest_json_report(stdout, stderr) {
         return normalize_pytest_json(args, stream, &report, input_bytes, capture_complete);
     }
-    let mut tests = Vec::new();
+    let pytest_text::PytestText {
+        mut tests,
+        repeated_failures,
+        repeated_results,
+        mut retried,
+        bound_hit: parse_bound_hit,
+    } = pytest_text::parse(lines);
+    bound_hit |= parse_bound_hit;
     let mut summary_seen = false;
     // pytest prints its final outcome summary last; keep the last one seen.
     let mut summary_counts = None;
     let mut early_terminated = pytest_stateful_selection_args(args);
     for line in lines {
-        let trimmed = line.text.trim();
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = line.text.trim().to_ascii_lowercase();
         if pytest_summary_line(&lower) {
             summary_seen = true;
             summary_counts = Some(pytest_summary_counts(&lower));
+            retried |= pytest_summary_retries(&lower);
         }
         early_terminated |= lower.contains("stopping after")
             || lower.contains("interrupted:")
             || lower.contains("keyboardinterrupt");
-        if let Some((node_id, status, message)) = pytest_test_line(trimmed) {
-            if tests.len() >= MAX_PROVIDER_ITEMS {
-                bound_hit = true;
-                continue;
-            }
-            tests.push(NormalizedTest {
-                node_id,
-                status,
-                message,
-                evidence_stream: line.stream,
-                evidence_line: Some(line.number.try_into().unwrap_or(u64::MAX)),
-                report_pointer: None,
-            });
-        }
     }
     tests.sort();
     tests.dedup_by(|left, right| left.node_id == right.node_id && left.status == right.status);
@@ -644,7 +716,7 @@ fn normalize_pytest(
     if early_terminated {
         warnings.push("pytest selection stopped early; broader absence is unprovable".to_string());
     }
-    provider_result(
+    let mut result = provider_result(
         "pytest.v1",
         "pytest_text",
         if tests.is_empty() { 0.72 } else { 0.96 },
@@ -662,7 +734,44 @@ fn normalize_pytest(
             "targets": targets
         }),
         warnings,
+    );
+    if let Some(normalized) = result.normalized.as_object_mut() {
+        if repeated_failures > 0 || repeated_results > 0 {
+            normalized.insert(
+                REPEATED.to_string(),
+                json!({"failures": repeated_failures, "results": repeated_results}),
+            );
+        }
+        if let Some(reason) = pytest_gap(args, retried) {
+            normalized.insert(UNRELIABLE_RESULTS.to_string(), Value::from(reason));
+        }
+    }
+    result
+}
+
+/// Why the passes this pytest run names cannot prove a fix, if so.
+fn pytest_gap(args: &[String], retried: bool) -> Option<&'static str> {
+    if pytest_text::uncaptured(args) {
+        return Some(
+            "with -s a test can print lines that read like test results; rerun without it to prove a fix",
+        );
+    }
+    retried.then_some(
+        "a test passed only after a rerun, which does not prove it fixed; rerun without retries to prove a fix",
     )
+}
+
+/// `2 passed, 1 rerun in 0.05s` (pytest-rerunfailures), `1 retried`
+/// (pytest-retry).
+fn pytest_summary_retries(lower: &str) -> bool {
+    lower.split(',').any(|part| {
+        let mut words = part
+            .trim_matches(|ch: char| ch == '=' || ch.is_whitespace())
+            .split_whitespace();
+        let count = words.next().and_then(|count| count.parse::<u64>().ok());
+        count.is_some_and(|count| count > 0)
+            && matches!(words.next(), Some("rerun" | "reruns" | "retried"))
+    })
 }
 
 fn pytest_json_report(stdout: &str, stderr: &str) -> Option<(&'static str, Value)> {
@@ -697,13 +806,12 @@ fn normalize_pytest_json(
     capture_complete: bool,
 ) -> CodingProviderResult {
     let report_tests = report["tests"].as_array().expect("validated pytest tests");
-    let mut bound_hit =
-        report_tests.len() > MAX_PROVIDER_ITEMS || report_tests.len() > MAX_PROVIDER_LINES;
+    let mut bound_hit = report_tests.len() > MAX_PROVIDER_TESTS;
     bound_hit |= report["collectors"]
         .as_array()
-        .is_some_and(|items| items.len() > MAX_PROVIDER_ITEMS);
+        .is_some_and(|items| items.len() > MAX_PROVIDER_TESTS);
     let mut tests = Vec::new();
-    for (index, test) in report_tests.iter().take(MAX_PROVIDER_ITEMS).enumerate() {
+    for (index, test) in report_tests.iter().take(MAX_PROVIDER_TESTS).enumerate() {
         let Some(node_id) = test.get("nodeid").and_then(Value::as_str) else {
             bound_hit = true;
             continue;
@@ -721,6 +829,7 @@ fn normalize_pytest_json(
         }
         tests.push(NormalizedTest {
             node_id: bounded_text(node_id),
+            harness: None,
             status: status.to_string(),
             message: pytest_json_message(test).map(bounded_text),
             evidence_stream: stream,
@@ -786,6 +895,18 @@ fn normalize_pytest_json(
     if !diagnostics.is_empty() {
         normalized["diagnostics"] = Value::Array(diagnostics);
     }
+    // The report keeps only a test's last attempt, so a possible retry is
+    // visible only in the argv or as a `flaky` marker.
+    let retried = pytest_text::retries_requested(args)
+        || report_tests.iter().any(|test| {
+            test["outcome"] == "passed"
+                && test["keywords"]
+                    .as_array()
+                    .is_some_and(|keywords| keywords.iter().any(|keyword| keyword == "flaky"))
+        });
+    if let Some(reason) = pytest_gap(&[], retried) {
+        normalized[UNRELIABLE_RESULTS] = Value::from(reason);
+    }
     provider_result(
         "pytest.v1",
         "pytest_json_report",
@@ -807,7 +928,7 @@ fn pytest_json_diagnostics(stream: &str, report: &Value) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .take(MAX_PROVIDER_ITEMS)
+        .take(MAX_PROVIDER_TESTS)
         .enumerate()
     {
         if collector["outcome"] == "failed" {
@@ -825,7 +946,7 @@ fn pytest_json_diagnostics(stream: &str, report: &Value) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .take(MAX_PROVIDER_ITEMS)
+        .take(MAX_PROVIDER_TESTS)
         .enumerate()
     {
         if test["outcome"] != "passed" {
@@ -876,48 +997,6 @@ fn pytest_json_message(test: &Value) -> Option<&str> {
         }
     }
     None
-}
-
-fn pytest_test_line(line: &str) -> Option<(String, String, Option<String>)> {
-    for (prefix, status) in [
-        ("FAILED ", "failed"),
-        ("PASSED ", "passed"),
-        ("ERROR ", "error"),
-        ("SKIPPED ", "skipped"),
-        ("XFAIL ", "xfail"),
-        ("XPASS ", "xpass"),
-    ] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            let (node, message) = rest
-                .split_once(" - ")
-                .map_or((rest, None), |(node, message)| (node, Some(message)));
-            let node = node.split_whitespace().next()?;
-            if is_pytest_node_id(node) {
-                return Some((
-                    bounded_text(node),
-                    status.to_string(),
-                    message.map(bounded_text),
-                ));
-            }
-        }
-    }
-    let node = line.split_whitespace().next()?;
-    if !is_pytest_node_id(node) {
-        return None;
-    }
-    let upper = line.to_ascii_uppercase();
-    let status = if upper.contains(" FAILED") {
-        "failed"
-    } else if upper.contains(" PASSED") {
-        "passed"
-    } else if upper.contains(" SKIPPED") {
-        "skipped"
-    } else if upper.contains(" ERROR") {
-        "error"
-    } else {
-        return None;
-    };
-    Some((bounded_text(node), status.to_string(), None))
 }
 
 /// Outcome counts reported by a runner's own completion summary. Keys use the
@@ -989,10 +1068,6 @@ fn pytest_summary_counts(lower: &str) -> SummaryCounts {
     counts
 }
 
-fn is_pytest_node_id(value: &str) -> bool {
-    value.contains(".py::") && !value.contains(char::is_whitespace)
-}
-
 fn pytest_summary_line(lower: &str) -> bool {
     (lower.contains(" passed")
         || lower.contains(" failed")
@@ -1051,51 +1126,55 @@ fn normalize_cargo_rust(
     let mut test_counts = SummaryCounts::default();
     let test_invocation = program == "cargo"
         && cargo_subcommand(args).is_some_and(|(_, subcommand)| subcommand == "test");
-    // Harness accounting (#313): Cargo announces each test binary on stderr
-    // (`Running tests/a.rs (…)`, `Doc-tests crate`) and libtest opens and
-    // closes its report on stdout (`running N tests` … `test result:`). A
-    // harness that opened but never closed crashed or was killed.
-    let mut harness_names = Vec::new();
-    let mut harness_reports: Vec<bool> = Vec::new();
-    // #308: tests libtest announced (`running N tests`), tests it named, and
-    // whether a test binary died from a signal.
-    let mut announced_tests = 0u64;
-    let mut named_tests = 0u64;
+    // Harness accounting (#313): see [`libtest`].
+    let mut harnesses = libtest::Reports::default();
+    // #308: whether a test binary died from a signal.
     let mut binary_crashed = false;
+    // The report each entry of `tests` came from, to label it afterwards.
+    let mut owners: Vec<Option<usize>> = Vec::new();
     // libtest lists failing tests under a closing `failures:` header even in
     // quiet mode, where no `test <name> ... FAILED` line is printed.
     let mut in_failure_list = false;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.text.trim();
         if test_invocation {
-            if let Some(name) = cargo_harness_start(trimmed) {
-                if harness_names.len() < MAX_PROVIDER_ITEMS {
-                    harness_names.push(bounded_text(&name));
-                } else {
-                    bound_hit = true;
+            if line.stream == "stderr" {
+                harnesses.rerun_hint(trimmed);
+                if let Some(harness) = libtest::harness_start(trimmed) {
+                    if harnesses.starts.len() < MAX_PROVIDER_TESTS {
+                        harnesses.starts.push(harness);
+                    } else {
+                        bound_hit = true;
+                    }
                 }
             } else if let Some(announced) = libtest_report_size(trimmed) {
-                harness_reports.push(false);
-                announced_tests = announced_tests.saturating_add(announced);
-            } else if trimmed.starts_with("test result:")
-                && let Some(open) = harness_reports.last_mut().filter(|finished| !**finished)
-            {
-                *open = true;
+                harnesses.announce(announced);
             }
             binary_crashed |=
                 trimmed.contains("didn't exit successfully") && trimmed.contains("(signal: ");
+            if trimmed == "successes:" {
+                harnesses.section();
+            }
         }
         if trimmed == "failures:" {
             in_failure_list = true;
+            harnesses.section();
             continue;
         }
         if in_failure_list {
             match libtest_failure_list_entry(line.text) {
                 Some(name) => {
+                    let owner = match harnesses.listed_failure() {
+                        libtest::Owner::NoReports => None,
+                        libtest::Owner::Report(report) => Some(report),
+                        libtest::Owner::Printed => continue,
+                    };
                     test_failure_seen = true;
-                    if tests.len() < MAX_PROVIDER_ITEMS {
+                    if tests.len() < MAX_PROVIDER_TESTS {
+                        owners.push(owner);
                         tests.push(NormalizedTest {
                             node_id: bounded_text(name),
+                            harness: None,
                             status: "failed".to_string(),
                             message: None,
                             evidence_stream: line.stream,
@@ -1142,21 +1221,31 @@ fn normalize_cargo_rust(
                 Err(_) => malformed_structured = true,
             }
         }
-        if let Some(test) = libtest_line(trimmed, line) {
-            named_tests = named_tests.saturating_add(1);
+        if let Some(test) = libtest_line(trimmed, line)
+            && let Some(owner) = match harnesses.result(&test.node_id, &test.status) {
+                libtest::Owner::NoReports => Some(None),
+                libtest::Owner::Report(report) => Some(Some(report)),
+                libtest::Owner::Printed => None,
+            }
+        {
             test_failure_seen |= test.status == "failed";
-            if tests.len() < MAX_PROVIDER_ITEMS {
+            if tests.len() < MAX_PROVIDER_TESTS {
+                owners.push(owner);
                 tests.push(test);
             } else {
                 bound_hit = true;
             }
         }
         if let Some(summary) = trimmed.strip_prefix("test result:") {
-            test_summary_seen = true;
-            test_failure_seen |= summary.trim_start().starts_with("FAILED");
             // `FAILED. 1 passed; 1 failed; 0 ignored; ...` once per harness.
             let pairs = summary.split_once('.').map_or(summary, |(_, rest)| rest);
-            add_summary_pairs(&mut test_counts, pairs, ';');
+            let mut counts = SummaryCounts::default();
+            add_summary_pairs(&mut counts, pairs, ';');
+            if harnesses.close(&counts, measured_count(pairs)) {
+                test_summary_seen = true;
+                test_failure_seen |= summary.trim_start().starts_with("FAILED");
+                add_summary_pairs(&mut test_counts, pairs, ';');
+            }
         }
         if let Some(diagnostic) = rust_text_diagnostic(lines, index) {
             if diagnostics.len() < MAX_PROVIDER_ITEMS {
@@ -1168,8 +1257,17 @@ fn normalize_cargo_rust(
     }
     diagnostics.sort();
     diagnostics.dedup();
+    if let Some(labels) = harnesses.owners() {
+        for (test, owner) in tests.iter_mut().zip(&owners) {
+            test.harness = owner.and_then(|report| labels.get(report).cloned().flatten());
+        }
+    }
     tests.sort();
-    tests.dedup_by(|left, right| left.node_id == right.node_id && left.status == right.status);
+    tests.dedup_by(|left, right| {
+        left.node_id == right.node_id
+            && left.status == right.status
+            && left.harness == right.harness
+    });
 
     let exact_harness = test_invocation && cargo_exact_test_harness(args);
     let no_fail_fast = test_invocation && cargo_no_fail_fast(args);
@@ -1238,36 +1336,71 @@ fn normalize_cargo_rust(
     // a report announced is named (`cargo test -q` names none), so a test
     // absent from this run's names never ran in it. A compile failure starts
     // no harness, so Cargo's text cannot say nothing was built: no marker.
+    let unreliable = test_invocation
+        .then(|| cargo_test_gap(args, &harnesses, &result))
+        .flatten();
     let names_every_test_that_ran = test_invocation
         && result.complete
         && !binary_crashed
-        && !harness_names.is_empty()
-        && harness_names.len() == harness_reports.len()
-        && harness_reports.iter().all(|finished| *finished)
-        && named_tests == announced_tests;
+        && !harnesses.starts.is_empty()
+        && harnesses.owners().is_some()
+        && unreliable.is_none()
+        && harnesses.names_every_test();
     if test_invocation && let Some(normalized) = result.normalized.as_object_mut() {
         normalized.insert(
             "harnesses".to_string(),
-            harness_accounting(&harness_names, &harness_reports),
+            json!({
+                "started": harnesses.starts.len(),
+                "reports": harnesses.len(),
+                "finished": harnesses.finished(),
+                "unfinished": harnesses.unfinished(),
+            }),
         );
         normalized.insert(
             NAMES_EVERY_TEST_THAT_RAN.to_string(),
             Value::Bool(names_every_test_that_ran),
         );
+        if harnesses.one_package() {
+            normalized.insert(ONE_PACKAGE.to_string(), Value::Bool(true));
+        }
+        if let Some(reason) = unreliable {
+            normalized.insert(UNRELIABLE_RESULTS.to_string(), Value::from(reason));
+        }
     }
     result
 }
 
-/// The test binary a `Running …` or `Doc-tests …` progress line announces:
-/// `Running tests/a.rs (target/debug/deps/a-1f2e)` is `tests/a.rs`.
-fn cargo_harness_start(line: &str) -> Option<String> {
-    if let Some(rest) = line.strip_prefix("Running ") {
-        let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name).trim();
-        return (!name.is_empty() && !name.starts_with('`')).then(|| name.to_string());
+/// Why this `cargo test` run's named results cannot prove anything, if so.
+fn cargo_test_gap(
+    args: &[String],
+    harnesses: &libtest::Reports,
+    result: &CodingProviderResult,
+) -> Option<&'static str> {
+    let named = named_results(&result.normalized).next().is_some();
+    if libtest::uncaptured(args) {
+        return Some(
+            "with --nocapture a test can print lines that read like test results; rerun without it to prove a fix",
+        );
     }
-    let krate = line.strip_prefix("Doc-tests ")?.trim();
-    (!krate.is_empty() && !krate.contains(char::is_whitespace))
-        .then(|| format!("Doc-tests {krate}"))
+    if let Some(gap) = harnesses.gap() {
+        return Some(gap);
+    }
+    (named
+        && harnesses.any()
+        && harnesses.starts.is_empty()
+        && harnesses.names_every_test()
+        && libtest::hides_binaries(args))
+    .then_some(
+        "quiet Cargo output does not say which test binary ran each test; rerun without -q to prove a fix",
+    )
+}
+
+fn measured_count(pairs: &str) -> u64 {
+    pairs
+        .split(';')
+        .filter_map(|part| part.trim().strip_suffix(" measured"))
+        .filter_map(|count| count.trim().parse::<u64>().ok())
+        .sum()
 }
 
 /// The size libtest announces in its `running 3 tests` / `running 1 test`
@@ -1281,29 +1414,6 @@ fn libtest_report_size(line: &str) -> Option<u64> {
         .filter(|count| !count.is_empty() && count.chars().all(|ch| ch.is_ascii_digit()))?
         .parse()
         .ok()
-}
-
-/// How many harnesses Cargo started and how many libtest reports finished.
-/// A harness is named as unfinished only when every start has exactly one
-/// report to pair with; otherwise only the counts are kept.
-fn harness_accounting(names: &[String], reports: &[bool]) -> Value {
-    let finished = reports.iter().filter(|finished| **finished).count();
-    let unfinished = if names.len() == reports.len() {
-        names
-            .iter()
-            .zip(reports)
-            .filter(|(_, finished)| !**finished)
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    json!({
-        "started": names.len(),
-        "reports": reports.len(),
-        "finished": finished,
-        "unfinished": unfinished,
-    })
 }
 
 fn cargo_exact_test_harness(args: &[String]) -> bool {
@@ -1561,6 +1671,7 @@ fn libtest_line(line: &str, input: &InputLine<'_>) -> Option<NormalizedTest> {
     };
     Some(NormalizedTest {
         node_id: bounded_text(node_id),
+        harness: None,
         status: status.to_string(),
         message: None,
         evidence_stream: input.stream,
@@ -1612,6 +1723,54 @@ fn provider_result(
     }
 }
 
+/// The identity of one `tests` record: its name, inside the test binary that
+/// ran it when the runner has several.
+fn test_identity(record: &Value) -> Option<String> {
+    let id = record.get("node_id")?.as_str()?;
+    Some(match record.get("harness").and_then(Value::as_str) {
+        Some(harness) => format!("{harness} {id}"),
+        None => id.to_string(),
+    })
+}
+
+/// The id of a title that several tests of one run share, when the runner says
+/// nothing else about them. Deleting one of them changes the id.
+fn repeated_title(title: &str, count: usize) -> String {
+    format!("{title} [{count}{REPEATED_TITLE}")
+}
+
+/// The title and how many tests have it.
+pub(crate) fn split_repeated_title(id: &str) -> (&str, u64) {
+    id.strip_suffix(REPEATED_TITLE)
+        .and_then(|id| id.rsplit_once(" ["))
+        .and_then(|(title, count)| Some((title, count.parse().ok()?)))
+        .unwrap_or((id, 1))
+}
+
+const REPEATED_TITLE: &str = " tests with this title]";
+
+/// Every test result a provider named, as `(identity, status)`.
+pub(crate) fn named_results(normalized: &Value) -> impl Iterator<Item = (String, &str)> {
+    let records = normalized
+        .get("tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|record| Some((test_identity(record)?, record.get("status")?.as_str()?)));
+    let more = normalized
+        .get(MORE_TESTS)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .flat_map(|(status, ids)| {
+            ids.as_str()
+                .unwrap_or_default()
+                .lines()
+                .map(|id| (id.to_string(), status.as_str()))
+        });
+    records.chain(more)
+}
+
 fn bound_normalized_output(mut normalized: Value) -> (Value, usize, bool, usize) {
     let mut pending = Vec::new();
     {
@@ -1629,9 +1788,45 @@ fn bound_normalized_output(mut normalized: Value) -> (Value, usize, bool, usize)
     let mut output_bytes = serde_json::to_vec(&normalized).map_or(0, |encoded| encoded.len());
     let mut emitted = 0usize;
     let mut bound_hit = false;
+    let mut more_tests = BTreeMap::<String, String>::new();
     for (key, items) in pending {
         let mut kept = Vec::new();
+        let room = MAX_PROVIDER_ITEMS.saturating_sub(emitted);
+        let failing = |item: &Value| matches!(item["status"].as_str(), Some("failed" | "error"));
+        let failures = items.iter().filter(|item| failing(item)).count();
+        let (mut failing_room, mut other_room) = (room, room.saturating_sub(failures));
         for item in items {
+            bound_hit |= item["node_id"].as_str().is_some_and(is_cut);
+            if key == "tests" {
+                let room = if failing(&item) {
+                    &mut failing_room
+                } else {
+                    &mut other_room
+                };
+                if *room == 0 {
+                    let (Some(id), Some(status)) = (test_identity(&item), item["status"].as_str())
+                    else {
+                        bound_hit = true;
+                        continue;
+                    };
+                    // The encoded name, and the keys around the first one.
+                    let bytes = serde_json::to_string(&id).map_or(id.len(), |id| id.len())
+                        + if more_tests.is_empty() { 256 } else { 0 };
+                    // One line per test: an id with a line break has no place.
+                    if id.contains(['\n', '\r'])
+                        || output_bytes.saturating_add(bytes) > MAX_PROVIDER_OUTPUT_BYTES
+                    {
+                        bound_hit = true;
+                        continue;
+                    }
+                    output_bytes = output_bytes.saturating_add(bytes);
+                    let ids = more_tests.entry(status.to_string()).or_default();
+                    ids.push_str(&id);
+                    ids.push('\n');
+                    continue;
+                }
+                *room -= 1;
+            }
             let item_bytes = serde_json::to_vec(&item).map_or(MAX_PROVIDER_OUTPUT_BYTES, |value| {
                 value.len().saturating_add(1)
             });
@@ -1650,8 +1845,17 @@ fn bound_normalized_output(mut normalized: Value) -> (Value, usize, bool, usize)
             .expect("provider normalized output stays an object")
             .insert(key, Value::Array(kept));
     }
+    if !more_tests.is_empty() {
+        normalized[MORE_TESTS] = json!(more_tests);
+    }
     output_bytes = serde_json::to_vec(&normalized).map_or(output_bytes, |encoded| encoded.len());
     (normalized, output_bytes, bound_hit, emitted)
+}
+
+/// Whether [`bounded_text`] cut this id. Two long ids that share their first
+/// characters became the same test, so the result cannot be complete.
+fn is_cut(id: &str) -> bool {
+    id.ends_with('…') && id.chars().count() == MAX_MESSAGE_CHARS
 }
 
 fn bounded_text(value: &str) -> String {
@@ -1673,6 +1877,27 @@ mod tests {
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn a_cut_test_id_never_identifies_a_test() {
+        let long = "x".repeat(MAX_MESSAGE_CHARS);
+        for (argv, out) in [
+            (
+                ["pytest", "-v"],
+                format!("t/a.py::p[{long}a] PASSED\n1 passed in 0.01s\n"),
+            ),
+            (
+                ["cargo", "test"],
+                format!(
+                    "running 1 test\ntest {long}a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+                ),
+            ),
+        ] {
+            let result = normalize_coding_output(&strings(&argv), &out, "", true, Some(0)).unwrap();
+            assert!(!result.complete, "{argv:?}");
+            assert!(!result.selection.exhaustive, "{argv:?}");
+        }
     }
 
     /// #312: `uv run` is judged by the command it runs; an option whose
@@ -2111,7 +2336,7 @@ mod tests {
         assert_eq!(long.limits.lines_examined, 0);
         assert!(!long.complete);
 
-        let mut flood = (0..MAX_PROVIDER_ITEMS + 20)
+        let mut flood = (0..MAX_PROVIDER_TESTS + 20)
             .map(|index| format!("tests/test_many.py::test_{index} PASSED"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2122,6 +2347,38 @@ mod tests {
         assert_eq!(flooded.limits.items_emitted, MAX_PROVIDER_ITEMS as u64);
         assert!(!flooded.complete);
         assert!(!flooded.selection.exhaustive);
+    }
+
+    #[test]
+    fn tests_beyond_the_full_records_keep_their_names_failures_first() {
+        let status = |index: usize| match index {
+            700..=701 => "FAILED",
+            800 => "SKIPPED (no)",
+            _ => "PASSED",
+        };
+        let run = |name: &dyn Fn(usize) -> String| {
+            let mut out = (0..1_000)
+                .map(|index| format!("t.py::{} {}\n", name(index), status(index)))
+                .collect::<String>();
+            out.push_str("==== 2 failed, 997 passed, 1 skipped in 1.0s ====\n");
+            normalize_coding_output(&strings(&["pytest", "-v"]), &out, "", true, Some(1)).unwrap()
+        };
+        let result = run(&|index| format!("test_{index:04}"));
+        assert!(result.complete, "{:?}", result.warnings);
+        assert_eq!(result.limits.items_emitted, MAX_PROVIDER_ITEMS as u64);
+        assert_eq!(result.normalized[NAMES_EVERY_TEST_THAT_RAN], true);
+        let records = result.normalized["tests"].as_array().unwrap();
+        assert_eq!(records.len(), MAX_PROVIDER_ITEMS);
+        let failed = |record: &&Value| record["status"] == "failed";
+        assert_eq!(records.iter().filter(failed).count(), 2);
+        let named = named_results(&result.normalized).collect::<BTreeMap<_, _>>();
+        assert_eq!(named.len(), 1_000);
+        assert_eq!(named["t.py::test_0800"], "skipped");
+        assert_eq!(named["t.py::test_0999"], "passed");
+
+        // Names too long for the output limit: the run is not complete.
+        let long = run(&|index| format!("test_{index:04}{}", "x".repeat(1_030)));
+        assert!(!long.complete);
     }
 
     proptest! {

@@ -81,6 +81,33 @@ evidence with an explicit warning. A non-zero command that did produce a valid
 report returns the report findings and retains the non-zero status under
 `recipe.command_result`; it is never relabeled as command success.
 
+## Comparing report runs
+
+A recipe knows which command wrote its report and how that command ended, so
+`prog receipt` and `prog delta` can compare two runs of the same recipe argv.
+The rule is the one for [captured test runs](delta.md): every test that failed
+before must be in the new report as a plain pass, and no fewer tests may have
+run. JUnit has no field for a retry or for a test that is expected to fail, so
+each tool needs one more fact:
+
+| Recipe | Can prove a fix | Because |
+|---|---|---|
+| `bun-test` | yes | Each attempt is a case of its own. The test files the report names are searched for `test.failing`. |
+| `deno-test` | yes | The printed summary counts `flaky` tests. Without a summary nothing is proven. |
+| `playwright` | yes | The printed summary counts `flaky` tests, and `test.fail()` leaves a `fail` property in the report. |
+| `vitest` | no | Neither the report nor the output shows a retry. `prog run -- vitest run --reporter=json` can prove a fix. |
+| `ruff`, `biome`, `semgrep` | yes | The files with errors are looked for again: an error is not fixed when its file is gone. Every error must name an existing file. |
+
+A report that is cut off, that states other totals than it lists, that lists
+failures although the command succeeded, or that lists none although it failed
+proves nothing. A `test.failing` behind
+an alias or a helper is not found. A lint error that is suppressed (`# noqa`),
+or whose file or rule is excluded by configuration, counts as fixed.
+
+If the command fails before it writes a report (a type error in Deno, for
+example), the receipt describes the command's own output. The next report has
+no earlier report to be compared with.
+
 The checked-in `fixtures/cli/modern_reporter.py` control emits more than 50 KiB
 of raw console noise for every failing tool. The executable recipe matrix caps
 each final model-visible envelope at 16 KiB while retaining the JUnit failure or

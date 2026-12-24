@@ -359,6 +359,16 @@ pub(crate) fn cli_stream_captured_bytes(
 /// disclosure conveniences, not finding-derivation windows. The later
 /// `record_capture` guard still rejects proof when any persisted normalizer is
 /// genuinely incomplete.
+/// Why one stream's capture ended. Bytes lost for another reason than the
+/// limit are unavailable, not limited: raising the limit would not help.
+fn stream_stop_reason(capture: &RunCapture) -> CaptureStopReason {
+    match (capture.truncated, capture.gap) {
+        (false, _) => CaptureStopReason::Complete,
+        (true, None) => CaptureStopReason::ByteLimit,
+        (true, Some(_)) => CaptureStopReason::Unavailable,
+    }
+}
+
 pub(crate) fn run_capture_completeness(
     stdout: &RunCapture,
     stderr: &RunCapture,
@@ -374,7 +384,11 @@ pub(crate) fn run_capture_completeness(
     } else if matches!(status, RunProcessStatus::Cancelled { .. }) {
         CaptureStopReason::Cancelled
     } else if truncated {
-        CaptureStopReason::ByteLimit
+        if stdout.truncated {
+            stream_stop_reason(stdout)
+        } else {
+            stream_stop_reason(stderr)
+        }
     } else if redacted {
         CaptureStopReason::Redacted
     } else {
@@ -404,22 +418,14 @@ pub(crate) fn run_capture_completeness(
                     scope: "stdout".to_string(),
                     total_bytes: Some(stdout.total_bytes as u64),
                     captured_bytes: stdout.bytes.len() as u64,
-                    stop_reason: if stdout.truncated {
-                        CaptureStopReason::ByteLimit
-                    } else {
-                        CaptureStopReason::Complete
-                    },
+                    stop_reason: stream_stop_reason(stdout),
                     extra: Extra::new(),
                 },
                 CaptureScope {
                     scope: "stderr".to_string(),
                     total_bytes: Some(stderr.total_bytes as u64),
                     captured_bytes: stderr.bytes.len() as u64,
-                    stop_reason: if stderr.truncated {
-                        CaptureStopReason::ByteLimit
-                    } else {
-                        CaptureStopReason::Complete
-                    },
+                    stop_reason: stream_stop_reason(stderr),
                     extra: Extra::new(),
                 },
             ],
@@ -536,13 +542,18 @@ pub(crate) fn cursor_for_projection(
     if !input.may_cache {
         return Ok(None);
     }
+    let root_path = existing_view_root(input.lens, input.payload.as_value(), input.root_path)?;
+    let mut slice = input.slice.clone();
+    if root_path != input.root_path {
+        slice.path = None;
+    }
     // Validate the projected root before minting the cursor. Cacheable calls
     // always get a cursor so inspect/search/evidence work even when the first
     // preview happens to contain the entire small payload.
     project_with_lens(
         input.payload,
-        input.root_path,
-        input.slice,
+        root_path,
+        &slice,
         &PreviewPolicy::default(),
         input.lens,
     )?;
@@ -550,10 +561,25 @@ pub(crate) fn cursor_for_projection(
         input.cache_key,
         input.source_id,
         input.operation,
-        input.root_path,
+        root_path,
         ttl_seconds(input.cache),
         cursor_lens_extra(input.lens),
     )?))
+}
+
+/// Where a view starts: the lens root, or the whole document when the payload
+/// has nothing there. A clean report often omits the list a lens starts from.
+pub(crate) fn existing_view_root<'a>(
+    lens: Option<&LensManifest>,
+    payload: &Value,
+    root_path: &'a str,
+) -> Result<&'a str> {
+    let missing = prog_core::missing_view_root(lens, payload)?;
+    Ok(if missing == Some(root_path) {
+        ""
+    } else {
+        root_path
+    })
 }
 
 pub(crate) fn envelope_for_payload(
@@ -562,104 +588,341 @@ pub(crate) fn envelope_for_payload(
     cursor: Option<String>,
     max_envelope_bytes: usize,
 ) -> Result<DisclosureEnvelope> {
-    let observation_record = input
-        .observation_id
-        .as_deref()
-        .map(|id| store.get_observation(id))
-        .transpose()?
-        .flatten();
-    let changes_since = automatic_changes_since(store, &input);
-    let mut policy = PreviewPolicy {
-        // Envelope fitting is handled by the outer search below. Keeping the
-        // projection's own byte ceiling independent from the caller budget is
-        // essential: otherwise `project()` runs a second, budget-dependent
-        // coarsening loop and two invocations walk different policy ladders.
+    EnvelopeBuilder::new(store, input, cursor)?.fit_preview(max_envelope_bytes)
+}
+
+/// Everything about an envelope that does not depend on how much of the
+/// payload is shown. It is derived once; fitting then only varies the preview.
+struct EnvelopeBuilder {
+    input: EnvelopeInput,
+    cursor: Option<String>,
+    observation_record: Option<prog_core::ObservationRecord>,
+    changes_since: Option<Value>,
+    findings: Vec<prog_core::Finding>,
+    findings_total: usize,
+    preview_root: String,
+    overview: Option<prog_core::CollectionOverview>,
+}
+
+/// Envelope fitting is the only place that enforces the caller's budget. A
+/// projection with its own byte ceiling would run a second, budget-dependent
+/// coarsening loop, and two invocations would walk different policy ladders.
+fn unbounded_policy() -> PreviewPolicy {
+    PreviewPolicy {
         max_envelope_bytes: usize::MAX,
         ..PreviewPolicy::default()
-    };
-    let mut last = None;
-    let findings = ranked_findings_with_lens(
-        input.payload.as_value(),
-        &FindingOptions {
-            goal: None,
-            cursor: cursor.clone(),
-            scope_path: Some(input.root_path.clone()),
-            limit: 3,
-            hints: CommandHintConfig::NAV_ALL,
-            workspace_root: std::env::current_dir().ok(),
-            identity: FindingIdentityContext {
-                provider: observation_record
-                    .as_ref()
-                    .and_then(|observation| observation.provider.clone()),
-                parser: observation_record
-                    .as_ref()
-                    .and_then(|observation| observation.parser.clone()),
-                lens: observation_record
-                    .as_ref()
-                    .and_then(|observation| observation.lens.clone()),
-            },
-        },
-        input.lens.as_ref(),
-    )
-    .unwrap_or_default();
-    let preview_root = input
-        .slice
-        .path
-        .clone()
-        .unwrap_or_else(|| input.root_path.clone());
-    let overview = collection_overview(input.payload.as_value(), &preview_root);
-    for _ in 0..16 {
-        let lens_projection = project_with_lens(
-            &input.payload,
-            &input.root_path,
-            &input.slice,
-            &policy,
+    }
+}
+
+impl EnvelopeBuilder {
+    fn new(store: &Store, mut input: EnvelopeInput, cursor: Option<String>) -> Result<Self> {
+        let observation_record = input
+            .observation_id
+            .as_deref()
+            .map(|id| store.get_observation(id))
+            .transpose()?
+            .flatten();
+        if existing_view_root(
             input.lens.as_ref(),
-        )?;
+            input.payload.as_value(),
+            &input.root_path,
+        )? != input.root_path
+        {
+            input.warnings.push(format!(
+                "this payload has nothing at '{}', where the lens view and its finding rules start; the whole document is shown and only general failure patterns were checked",
+                input.root_path
+            ));
+            input.root_path.clear();
+            input.slice.path = None;
+        }
+        let changes_since = automatic_changes_since(store, &input);
+        let scan = scan_findings_with_lens(
+            input.payload.as_value(),
+            &FindingOptions {
+                goal: None,
+                cursor: cursor.clone(),
+                scope_path: Some(input.root_path.clone()),
+                kind: None,
+                limit: 3,
+                hints: CommandHintConfig::NAV_ALL,
+                workspace_root: std::env::current_dir().ok(),
+                identity: FindingIdentityContext {
+                    provider: observation_record
+                        .as_ref()
+                        .and_then(|observation| observation.provider.clone()),
+                    parser: observation_record
+                        .as_ref()
+                        .and_then(|observation| observation.parser.clone()),
+                    lens: observation_record
+                        .as_ref()
+                        .and_then(|observation| observation.lens.clone()),
+                },
+            },
+            input.lens.as_ref(),
+        )
+        .unwrap_or_else(|error| prog_core::FindingScan {
+            gaps: vec![format!("the payload was not checked for failures: {error}")],
+            ..prog_core::FindingScan::default()
+        });
+        // An empty `findings` list must never pass for "no failures" when part
+        // of the payload was not checked.
+        input.warnings.extend(scan.gaps);
+        let preview_root = input
+            .slice
+            .path
+            .clone()
+            .unwrap_or_else(|| input.root_path.clone());
+        let overview = collection_overview(input.payload.as_value(), &preview_root);
+        Ok(Self {
+            input,
+            cursor,
+            observation_record,
+            changes_since,
+            findings: scan.findings,
+            findings_total: scan.total,
+            preview_root,
+            overview,
+        })
+    }
+
+    fn envelope(&self, projection: prog_core::LensProjection) -> DisclosureEnvelope {
         let mut envelope = make_envelope(
-            &input,
-            lens_projection,
-            cursor.clone(),
-            findings.clone(),
-            observation_record.as_ref(),
+            &self.input,
+            projection,
+            self.cursor.clone(),
+            self.findings.clone(),
+            self.observation_record.as_ref(),
         );
-        attach_overview(&mut envelope, overview.as_ref(), &preview_root);
-        // Prefer optional delta context at the same disclosure level, but
-        // never coarsen primary evidence merely to make that metadata fit.
-        // Detail first, then counts only: the summary that says what changed
-        // is worth more than the preview's last few bytes, and `prog delta`
-        // still returns every finding and record.
-        if let Some(changes_since) = &changes_since {
+        if self.findings_total > self.findings.len() {
+            envelope
+                .extra
+                .insert("findings_total".to_string(), json!(self.findings_total));
+        }
+        envelope
+    }
+
+    /// Finish an envelope if it fits. Optional delta context is added at the
+    /// same disclosure level, but primary evidence is never coarsened merely
+    /// to make that metadata fit. Detail first, then counts only: the summary
+    /// that says what changed is worth more than the preview's last few bytes,
+    /// and `prog delta` still returns every finding and record.
+    fn fitted(
+        &self,
+        envelope: &mut DisclosureEnvelope,
+        max_envelope_bytes: usize,
+    ) -> Result<Option<DisclosureEnvelope>> {
+        if let Some(changes_since) = &self.changes_since {
             for summary in [changes_since.clone(), changes_since_counts(changes_since)] {
                 let mut with_delta = envelope.clone();
                 with_delta
                     .extra
                     .insert("changes_since".to_string(), summary);
-                let bytes = finalize_envelope_bytes(&mut with_delta)?;
-                if bytes <= max_envelope_bytes {
-                    return Ok(with_delta);
+                if finalize_envelope_bytes(&mut with_delta)? <= max_envelope_bytes {
+                    return Ok(Some(with_delta));
                 }
             }
         }
-        let mut envelope = envelope;
-        let bytes = finalize_envelope_bytes(&mut envelope)?;
-        if bytes <= max_envelope_bytes {
-            return Ok(envelope);
-        }
-        last = Some(envelope);
-        let next = shrink_policy(&policy);
-        if next == policy {
-            break;
-        }
-        policy = next;
+        let fits = finalize_envelope_bytes(envelope)? <= max_envelope_bytes;
+        Ok(fits.then(|| envelope.clone()))
     }
-    let mut envelope = last.expect("envelope loop always builds at least once");
-    // One ladder, not three. The previous three-stage sequence dropped findings
-    // before `next_actions` and `data_preview`, and each stage truncated
-    // `warnings` — so the highest-value field was surrendered first and the
-    // note explaining it could be evicted by the next stage.
-    compact_envelope_to_budget(&mut envelope, max_envelope_bytes)?;
-    Ok(envelope)
+
+    fn fit_preview(&self, max_envelope_bytes: usize) -> Result<DisclosureEnvelope> {
+        let mut policy = unbounded_policy();
+        let mut last = None;
+        for _ in 0..16 {
+            let projection = project_with_lens(
+                &self.input.payload,
+                &self.input.root_path,
+                &self.input.slice,
+                &policy,
+                self.input.lens.as_ref(),
+            )?;
+            let mut envelope = self.envelope(projection);
+            attach_overview(&mut envelope, self.overview.as_ref(), &self.preview_root);
+            if let Some(fitted) = self.fitted(&mut envelope, max_envelope_bytes)? {
+                return Ok(fitted);
+            }
+            last = Some(envelope);
+            let next = shrink_policy(&policy);
+            if next == policy {
+                break;
+            }
+            policy = next;
+        }
+        let mut envelope = last.expect("envelope loop always builds at least once");
+        // One ladder, not three. The previous three-stage sequence dropped
+        // findings before `next_actions` and `data_preview`, and each stage
+        // truncated `warnings` — so the highest-value field was surrendered
+        // first and the note explaining it could be evicted by the next stage.
+        compact_envelope_to_budget(&mut envelope, max_envelope_bytes)?;
+        Ok(envelope)
+    }
+
+    /// One page of `selected`, the value at the preview root. The page holds as
+    /// many units as fit, up to `requested`, and names where the next starts.
+    fn fit_page(
+        &mut self,
+        selected: &Value,
+        requested: prog_core::Page,
+        max_envelope_bytes: usize,
+    ) -> Result<DisclosureEnvelope> {
+        let total = prog_core::page_units(selected).unwrap_or(0);
+        // Every unit takes at least one byte, so more can never fit.
+        let most = requested
+            .count
+            .min(total - requested.offset)
+            .min(max_envelope_bytes);
+        let nested = self.input.slice.limit;
+        let mut policy = unbounded_policy().with_limit_and_depth(nested, self.input.slice.depth);
+        policy.node_budget = max_envelope_bytes;
+
+        // The limit also bounds the arrays inside an object. Shorten those
+        // first: dropping whole fields would hide that they exist.
+        if selected.is_object() {
+            while policy.array_items > 1 {
+                if let Some(page) = self.page(
+                    selected,
+                    &policy,
+                    requested,
+                    most,
+                    total,
+                    max_envelope_bytes,
+                )? {
+                    return Ok(page);
+                }
+                policy.array_items /= 2;
+            }
+        }
+        if let Some(page) = self.page(
+            selected,
+            &policy,
+            requested,
+            most,
+            total,
+            max_envelope_bytes,
+        )? {
+            return Ok(page);
+        }
+        let (mut fits, mut too_many) = (None, most);
+        let mut count = 0;
+        while too_many - count > 1 {
+            let middle = count + (too_many - count) / 2;
+            match self.page(
+                selected,
+                &policy,
+                requested,
+                middle,
+                total,
+                max_envelope_bytes,
+            )? {
+                Some(page) => {
+                    fits = Some(page);
+                    count = middle;
+                }
+                None => too_many = middle,
+            }
+        }
+        if let Some(page) = fits {
+            return Ok(page);
+        }
+        // Not even one unit fits in full. Show it coarsened, and say so.
+        let mut last = None;
+        for _ in 0..16 {
+            let mut envelope = self.page_envelope(selected, &policy, requested, 1, total);
+            if let Some(fitted) = self.fitted(&mut envelope, max_envelope_bytes)? {
+                return Ok(fitted);
+            }
+            last = Some(envelope);
+            let next = shrink_policy(&policy);
+            if next == policy {
+                break;
+            }
+            policy = next;
+        }
+        let mut envelope = last.expect("page loop always builds at least once");
+        compact_envelope_to_budget(&mut envelope, max_envelope_bytes)?;
+        Ok(envelope)
+    }
+
+    fn page(
+        &self,
+        selected: &Value,
+        policy: &PreviewPolicy,
+        requested: prog_core::Page,
+        count: usize,
+        total: usize,
+        max_envelope_bytes: usize,
+    ) -> Result<Option<DisclosureEnvelope>> {
+        let mut envelope = self.page_envelope(selected, policy, requested, count, total);
+        self.fitted(&mut envelope, max_envelope_bytes)
+    }
+
+    fn page_envelope(
+        &self,
+        selected: &Value,
+        policy: &PreviewPolicy,
+        requested: prog_core::Page,
+        count: usize,
+        total: usize,
+    ) -> DisclosureEnvelope {
+        let page = prog_core::Page {
+            offset: requested.offset,
+            count,
+        };
+        let projection = prog_core::project_page(selected, policy, &self.preview_root, page);
+        let mut envelope = self.envelope(prog_core::LensProjection {
+            projection,
+            next_actions: Vec::new(),
+        });
+        let unit = match selected {
+            Value::Array(_) => "item(s)",
+            Value::Object(_) => "field(s)",
+            _ => "character(s)",
+        };
+        let next = requested.offset + count;
+        let cut = count < requested.count && next < total;
+        envelope
+            .extra
+            .insert("offset".to_string(), json!(requested.offset));
+        envelope.extra.insert("total".to_string(), json!(total));
+        if next < total && count > 0 {
+            envelope
+                .extra
+                .insert("next_offset".to_string(), json!(next));
+        }
+        if cut {
+            envelope.warnings.push(format!(
+                "returned {count} of the {} requested {unit} to fit the response budget; continue with --offset {next}",
+                requested.count
+            ));
+        }
+        if let Some(limit) = self.input.slice.limit
+            && policy.array_items < limit
+            && envelope
+                .omitted
+                .iter()
+                .any(|region| region.reason == OmissionReason::LongArray)
+        {
+            envelope.warnings.push(format!(
+                "--limit {limit} did not fit, so arrays inside this object show at most {} item(s); expand one with --path and --offset to continue",
+                policy.array_items
+            ));
+        }
+        envelope
+    }
+}
+
+/// One explicitly requested page of an array, object, or string. The caller
+/// asked for these units, so none of them is replaced by an overview.
+pub(crate) fn envelope_for_page(
+    store: &Store,
+    input: EnvelopeInput,
+    cursor: Option<String>,
+    selected: &Value,
+    page: prog_core::Page,
+    max_envelope_bytes: usize,
+) -> Result<DisclosureEnvelope> {
+    EnvelopeBuilder::new(store, input, cursor)?.fit_page(selected, page, max_envelope_bytes)
 }
 
 /// Counted overview of the largest record collection under the preview root,
@@ -975,8 +1238,18 @@ pub(crate) fn observation_metadata(
                 .and_then(|cache| cache.expires_at.clone()),
             stale_after_seconds: input.cache.as_ref().and_then(|cache| cache.ttl_seconds),
             stale,
-            refresh_recommended: stale,
-            extra: Extra::new(),
+            refresh_recommended: stale
+                || input.cache.as_ref().is_some_and(|cache| {
+                    let captured_at = input.provenance.as_ref().map(|p| p.captured_at.as_str());
+                    cache_refresh_due(cache, captured_at)
+                }),
+            extra: input
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.refresh_after_seconds)
+                .map(|after| ("refresh_after_seconds".to_string(), json!(after)))
+                .into_iter()
+                .collect(),
         },
         trust: ObservationTrust {
             profile_backed: !matches!(input.source_id.as_str(), "observe" | "prog"),
@@ -1207,10 +1480,17 @@ pub(crate) fn compact_envelope_to_budget(
             observation.extra.clear();
             dropped.push("observation.extra".to_string());
         }
+        // How many findings there are explains the ones that are listed, and
+        // the page position is the only way to reach the rest.
+        let kept = ["findings_total", "offset", "total", "next_offset"]
+            .into_iter()
+            .filter_map(|key| envelope.extra.remove_entry(key))
+            .collect::<Extra>();
         if !envelope.extra.is_empty() {
             envelope.extra.clear();
             dropped.push("extra".to_string());
         }
+        envelope.extra.extend(kept);
     }
 
     // 6. data_preview — recoverable through the cursor.

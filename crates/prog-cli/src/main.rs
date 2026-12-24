@@ -31,12 +31,12 @@ use prog_core::{
     SelectResponse, SelectionCoverage, SliceRequest, SourceProfile, SourceStateToken,
     StorageBudget, Store, Summary, TrustSettings, VERIFICATION_SCHEMA, ValidatedCursor,
     VerificationObligation, VerificationOperation, VerificationStateRelationship,
-    VerificationStatus, build_inspect_response, cache_allowed, call_effect_warnings,
-    canonical_json, check_call, check_discovery, cli_adapter_effects, cli_hardening_effects,
-    effective_effects, evidence_block, expand, finding_derivation_is_complete,
-    http_adapter_effects, http_hardening_effects, infer, join, lens_slice_request, new_cache_entry,
-    project, project_with_lens, public_contract_schemas, ranked_findings_with_lens, render_hints,
-    search_payload_with_lens, slice_value, tighten_effects, validate_lens_manifest,
+    VerificationStatus, cache_allowed, call_effect_warnings, canonical_json, check_call,
+    check_discovery, cli_adapter_effects, cli_hardening_effects, effective_effects, evidence_block,
+    expand, finding_derivation_is_complete, http_adapter_effects, http_hardening_effects, infer,
+    inspect_response, join, lens_slice_request, new_cache_entry, project, project_with_lens,
+    public_contract_schemas, render_hints, scan_findings_with_lens, search_payload_with_lens,
+    slice_value, tighten_effects, validate_lens_manifest,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -52,6 +52,7 @@ mod cli_args;
 mod commands;
 mod obligation;
 mod reports;
+mod storage_guard;
 
 use cli_args::*;
 use commands::{
@@ -66,9 +67,9 @@ use commands::{
     discover::{discover_from_seed, discover_source, profile_operation},
     envelope::{
         adapter_capture, compact_envelope_to_budget, compact_pagination_extra_to_budget,
-        complete_capture, cursor_for_projection, cursor_lens_extra, envelope_for_payload,
-        evidence_ref, record_capture, run_capture_completeness, selection_coverage, shrink_policy,
-        source_kind_provider, source_state_from_response,
+        complete_capture, cursor_for_projection, cursor_lens_extra, envelope_for_page,
+        envelope_for_payload, evidence_ref, record_capture, run_capture_completeness,
+        selection_coverage, shrink_policy, source_kind_provider, source_state_from_response,
     },
     expand::expand_cursor,
     harness_log::harness_log_report,
@@ -82,13 +83,8 @@ use commands::{
     mcp_task::mcp_task_command,
     meta::meta_contracts,
     navigation::{evidence_cursor, inspect_cursor, search_cursor},
-    observe::{
-        normalize_observation, observe_artifact, redact_observed_text, sniff_mime_from_bytes,
-    },
-    paths::{
-        action_templates, annotate_path_omissions, append_missing_omitted_paths, collect_paths,
-        expansion_next_actions, paths_cursor,
-    },
+    observe::{observe_artifact, sniff_mime_from_bytes},
+    paths::{action_templates, expansion_next_actions, paths_cursor},
     profiles::*,
     receipt::receipt_report,
     recipe::run_recipe,
@@ -98,7 +94,10 @@ use commands::{
         collection_search_root, coverage_cursor, envelope_covered_extra, select_cursor,
         visible_items,
     },
-    session::{bound_readiness_report, declare_recipe_obligation, readiness_report, session_show},
+    session::{
+        bound_readiness_report, bound_session_trail, declare_recipe_obligation, readiness_report,
+        session_show,
+    },
     shim::{shim_env, shim_exec, shim_install, shim_list, shim_uninstall},
     source::{shell_quote, source_command},
     status::status_report,
@@ -207,6 +206,7 @@ impl InvocationContext {
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
+    storage_guard::install_panic_hook();
 
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -241,13 +241,14 @@ async fn main() -> ExitCode {
         command: HarnessCommand::Hook(args),
     } = &cli.command
     {
-        let output = match args.host.as_str() {
+        let output = storage_guard::guard(|| match args.host.as_str() {
             "claude-code" => claude_code_hook(&read_hook_input()),
             "codex" => codex_hook(&read_hook_input()),
             _ => None,
-        };
+        })
+        .unwrap_or_default();
         if let Some(output) = output {
-            println!("{output}");
+            let _ = print_response(&output.to_string());
         }
         return ExitCode::SUCCESS;
     }
@@ -277,7 +278,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    match run(&cli, &mut ctx).await {
+    let outcome = storage_guard::guard_async(run(&cli, &mut ctx)).await;
+    match outcome.and_then(|result| result) {
         Ok(exit_code) => exit_code,
         Err(error) => write_error(&error, cli.pretty, &ctx),
     }
@@ -416,7 +418,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         Command::Call(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut result = call_source(&store, cli.lens_dir.as_deref(), args, ctx).await?;
-            record_envelope_event(&store, &mut result.envelope, "call");
+            record_envelope_event(&store, &mut result.envelope, "call", ctx);
             write_success(&result.envelope, cli.pretty, ctx)?;
             Ok(if result.received_error {
                 ExitCode::FAILURE
@@ -427,14 +429,14 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         Command::Observe(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut envelope = observe_artifact(&store, cli.lens_dir.as_deref(), args, ctx).await?;
-            record_envelope_event(&store, &mut envelope, "observe");
+            record_envelope_event(&store, &mut envelope, "observe", ctx);
             write_success(&envelope, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut result = run_command(&store, cli.lens_dir.as_deref(), args, ctx).await?;
-            record_envelope_event(&store, &mut result.envelope, "run");
+            record_envelope_event(&store, &mut result.envelope, "run", ctx);
             write_success(&result.envelope, cli.pretty, ctx)?;
             Ok(if args.preserve_exit_code {
                 child_exit_code(result.exit_code)
@@ -446,7 +448,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
             let store = open_store(&cli.dir, ctx)?;
             let mut envelope = run_recipe(&store, cli.lens_dir.as_deref(), args, ctx).await?;
             declare_recipe_obligation(&store, args, &envelope)?;
-            record_envelope_event(&store, &mut envelope, "recipe");
+            record_envelope_event(&store, &mut envelope, "recipe", ctx);
             write_success(&envelope, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -467,13 +469,13 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Cost(args) => {
-            let report = cost_report(args)?;
+            let report = cost_report(args, ctx).await?;
             write_success(&report, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Paths(args) => {
             let store = open_store(&cli.dir, ctx)?;
-            let response = paths_cursor(&store, args)?;
+            let response = paths_cursor(&store, args, ctx)?;
             record_navigation_event(
                 &store,
                 "paths",
@@ -600,7 +602,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
                 ShimCommand::Env(args) => {
                     let env = shim_env(args);
                     if args.shell {
-                        print!("{}", env["exports"].as_str().unwrap_or_default());
+                        print_response(env["exports"].as_str().unwrap_or_default().trim_end())?;
                         return Ok(ExitCode::SUCCESS);
                     }
                     env
@@ -667,7 +669,8 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
                         bound_readiness_report(&mut report, ctx.max_envelope_bytes())?;
                         write_success(&report, cli.pretty, ctx)?;
                     } else {
-                        let trail = session_show(&store, args)?;
+                        let mut trail = session_show(&store, args)?;
+                        bound_session_trail(&mut trail, ctx.max_envelope_bytes())?;
                         write_success(&trail, cli.pretty, ctx)?;
                     }
                 }
@@ -694,6 +697,8 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
                         declared_by: args.declared_by.into(),
                         expected_operation: if !args.expected_argv.is_empty() {
                             Some(VerificationOperation::Argv(args.expected_argv.clone()))
+                        } else if !args.expected_command.is_empty() {
+                            Some(VerificationOperation::Argv(args.expected_command.clone()))
                         } else {
                             args.source_operation
                                 .clone()
@@ -733,7 +738,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         Command::Expand(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut envelope = expand_cursor(&store, args, ctx)?;
-            record_envelope_event(&store, &mut envelope, "expand");
+            record_envelope_event(&store, &mut envelope, "expand", ctx);
             write_success(&envelope, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -786,7 +791,12 @@ fn resolve_redaction(profile: Option<&SourceProfile>) -> RedactionPolicy {
     policy
 }
 
-fn record_envelope_event(store: &Store, envelope: &mut DisclosureEnvelope, kind: &str) {
+fn record_envelope_event(
+    store: &Store,
+    envelope: &mut DisclosureEnvelope,
+    kind: &str,
+    ctx: &InvocationContext,
+) {
     let evidence_ref = envelope
         .extra
         .get("evidence_ref")
@@ -800,12 +810,18 @@ fn record_envelope_event(store: &Store, envelope: &mut DisclosureEnvelope, kind:
     {
         extra.insert("observation_id".to_string(), json!(observation_id));
     }
-    if let Some(covered) = envelope_covered_extra(envelope) {
+    if let Some(covered) = envelope_covered_extra(envelope, ctx.view) {
         extra.insert("covered".to_string(), covered);
     }
+    // An expansion returns what is at one path; `coverage` counts it from there.
+    let expanded_path = (kind == "expand")
+        .then_some(envelope.observation.as_ref())
+        .flatten()
+        .map(|observation| observation.completeness.root_path.clone());
     let _ = store.record_session_event(NewSessionEvent {
         kind: kind.to_string(),
         cursor: envelope.cursor.clone(),
+        path: expanded_path,
         evidence_ref: evidence_ref.map(str::to_string),
         summary: Some(format!(
             "{} {} byte payload; {} finding(s)",
@@ -814,7 +830,6 @@ fn record_envelope_event(store: &Store, envelope: &mut DisclosureEnvelope, kind:
             envelope.findings.len()
         )),
         extra,
-        ..NewSessionEvent::default()
     });
     let _ = store.release();
 }
@@ -950,13 +965,22 @@ fn operation_sensitive_args(operation: &OperationProfile) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Write `bytes` so that only the owner can ever read them: a new file is
+/// created private, and an existing one is made private before it is filled.
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // Devices such as /dev/stdout have no permissions of their own to change.
+    if file.metadata()?.is_file() {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(bytes)?;
     Ok(())
 }
 
@@ -1035,7 +1059,7 @@ fn write_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> Exit
         .and_then(|value| render_budgeted_json(value, pretty, ctx));
     match rendered {
         Ok(json) => {
-            println!("{json}");
+            let _ = print_response(&json);
             ExitCode::FAILURE
         }
         Err(_) => {
@@ -1048,12 +1072,10 @@ fn write_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> Exit
                     "retryable": false
                 }
             });
-            println!(
-                "{}",
-                serde_json::to_string(&fallback).unwrap_or_else(|_| {
-                    "{\"error\":{\"kind\":\"json\",\"message\":\"failed to render error\",\"hint\":\"Report this bug.\",\"retryable\":false}}".to_string()
-                })
-            );
+            let fallback = serde_json::to_string(&fallback).unwrap_or_else(|_| {
+                "{\"error\":{\"kind\":\"json\",\"message\":\"failed to render error\",\"hint\":\"Report this bug.\",\"retryable\":false}}".to_string()
+            });
+            let _ = print_response(&fallback);
             ExitCode::FAILURE
         }
     }
@@ -1377,12 +1399,14 @@ mod capture_lifecycle_tests {
             bytes: vec![b'x'; 64],
             total_bytes: 100,
             truncated: true,
+            gap: None,
         };
         let stderr = RunCapture {
             stream: "stderr",
             bytes: Vec::new(),
             total_bytes: 0,
             truncated: false,
+            gap: None,
         };
         let (availability, capture) = run_capture_completeness(
             &stdout,
@@ -1627,9 +1651,11 @@ mod capture_lifecycle_tests {
             ttl_seconds: Some(60),
             expires_at: None,
             age_seconds: Some(59),
+            refresh_after_seconds: None,
         };
         let expired = CacheInfo {
             age_seconds: Some(60),
+            refresh_after_seconds: None,
             ..fresh.clone()
         };
 

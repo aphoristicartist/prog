@@ -36,16 +36,25 @@ impl SelectFilter {
     /// Parse `field=value`, `field!=value`, or `field~text`. The field may be
     /// written with or without a leading `/`; a quoted operand is a JSON
     /// string, so `name="a=b"` is unambiguous.
+    ///
+    /// `~0` and `~1` in the field are JSON Pointer escapes when an operator
+    /// follows them (`a~1b=x` tests the key `a/b`). Without one, the `~` is the
+    /// operator (`count~10`). Quote the operand to force that reading.
     pub fn parse(text: &str) -> Result<Self> {
         let bad = |reason: &str| CoreError::BadArgs {
             operation: "select --where".to_string(),
             reason: format!("{reason}: {text:?} (use field=value, field!=value, or field~text)"),
         };
-        let position = text
-            .char_indices()
-            .find(|(_, ch)| matches!(ch, '=' | '~' | '!'))
-            .map(|(index, _)| index)
+        let is_operator = |ch: char| matches!(ch, '=' | '~' | '!');
+        let mut position = text
+            .find(is_operator)
             .ok_or_else(|| bad("missing operator"))?;
+        while text[position..].starts_with("~0") || text[position..].starts_with("~1") {
+            let Some(next) = text[position + 2..].find(is_operator) else {
+                break;
+            };
+            position += 2 + next;
+        }
         let (field, rest) = text.split_at(position);
         let (op, operand) = if let Some(operand) = rest.strip_prefix("!=") {
             (FilterOp::NotEquals, operand)
@@ -108,6 +117,8 @@ pub struct SelectResult {
     pub next_offset: Option<u64>,
     /// Item positions (array index or member key) of the returned rows.
     pub returned: Vec<String>,
+    /// Requests the collection cannot answer, such as a field no item has.
+    pub warnings: Vec<String>,
 }
 
 /// Select rows from the array or object at `path` within `value`.
@@ -130,6 +141,41 @@ pub fn select_rows(value: &Value, path: &str, request: &SelectRequest<'_>) -> Re
             });
         }
     };
+    // A field that no item has is a typo or belongs to another collection. It
+    // must not make `!=` match everything or turn rows into empty objects.
+    let missing = |field: &str| {
+        !items.is_empty()
+            && !items
+                .iter()
+                .any(|(_, item)| matches!(pointer::get(item, field), Ok(Some(_))))
+    };
+    let mut warnings = Vec::new();
+    let mut untestable = false;
+    for filter in request.filters {
+        if missing(&filter.field) {
+            untestable = true;
+            warnings.push(format!(
+                "no item has the field '{}', so its filter matches nothing{}",
+                filter.field,
+                known_fields(&items)
+            ));
+        }
+    }
+    for field in request.fields {
+        let field = normalize_field(field);
+        if missing(&field) {
+            warnings.push(format!(
+                "no item has the field '{field}', so it is not in any row{}",
+                known_fields(&items)
+            ));
+        }
+    }
+    if !request.fields.is_empty() && items.iter().any(|(_, item)| !item.is_object()) {
+        warnings.push(
+            "items that are not objects are shown whole; --fields does not apply to them"
+                .to_string(),
+        );
+    }
     let policy = PreviewPolicy {
         array_items: 5,
         object_fields: 32,
@@ -145,7 +191,7 @@ pub fn select_rows(value: &Value, path: &str, request: &SelectRequest<'_>) -> Re
     let mut returned = Vec::new();
     let mut next_offset = None;
     for (segment, item) in &items {
-        let mut verdict = Some(true);
+        let mut verdict = Some(!untestable);
         for filter in request.filters {
             match filter.test(item) {
                 Some(true) => {}
@@ -197,7 +243,25 @@ pub fn select_rows(value: &Value, path: &str, request: &SelectRequest<'_>) -> Re
         omitted,
         next_offset,
         returned,
+        warnings,
     })
+}
+
+/// Field names of the first object item, to correct a misspelled one.
+fn known_fields(items: &[(String, &Value)]) -> String {
+    const LISTED: usize = 12;
+    let Some(map) = items.iter().find_map(|(_, item)| item.as_object()) else {
+        return String::new();
+    };
+    let mut names = map
+        .keys()
+        .take(LISTED)
+        .map(|key| pointer::push("", key))
+        .collect::<Vec<_>>();
+    if map.len() > LISTED {
+        names.push("…".to_string());
+    }
+    format!("; fields include {}", names.join(", "))
 }
 
 /// Encode item indices as inclusive ranges: `0-4,16,41-42`.
@@ -318,10 +382,12 @@ fn insert_at(target: &mut Value, segments: &[String], leaf: Value) {
     insert_at(child, rest, leaf);
 }
 
+/// A string with any part redacted cannot answer a filter: the hidden part
+/// might match, and the marker's own words must not.
 fn is_redacted(value: &Value) -> bool {
     value
         .as_str()
-        .is_some_and(|text| text.starts_with("[REDACTED"))
+        .is_some_and(|text| text.contains("[REDACTED"))
 }
 
 /// The text a filter compares: strings verbatim, other scalars as JSON, and
@@ -379,6 +445,15 @@ mod tests {
         assert_eq!(SelectFilter::parse("name=\"a=b\"").unwrap().operand, "a=b");
         assert!(SelectFilter::parse("state").is_err());
         assert!(SelectFilter::parse("=open").is_err());
+    }
+
+    #[test]
+    fn partly_redacted_fields_are_unknown_to_every_filter() {
+        let item = json!({"title": "login with password=[REDACTED:value_secret]"});
+        for filter in ["title~secret", "title~hunter2", "title!=x", "title=x"] {
+            let filter = SelectFilter::parse(filter).unwrap();
+            assert_eq!(filter.test(&item), None, "{filter:?}");
+        }
     }
 
     #[test]

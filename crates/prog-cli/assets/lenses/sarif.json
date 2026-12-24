@@ -2,12 +2,12 @@
   "schema": "prog.lens_manifest",
   "id": "sarif",
   "match": {"source_id": "observe", "artifact_kind": "sarif"},
-  "view": {"root": "/runs/0/results", "limit": 20, "depth": 5, "fields": {"rule_id": "/ruleId", "level": "/level", "message": "/message/text", "locations": "/locations"}},
-  "omit": [{"path": "/runs/0/results/*/codeFlows", "reason": "deep_object", "detail": "SARIF code flows remain cursor-expandable", "expandable": true}],
+  "view": {"root": "/runs", "limit": 20, "depth": 5, "fields": {"tool": "/tool/driver/name", "rule_id": "/results/*/ruleId", "level": "/results/*/level", "message": "/results/*/message/text", "file": "/results/*/locations/0/physicalLocation/artifactLocation/uri", "line": "/results/*/locations/0/physicalLocation/region/startLine"}},
+  "omit": [{"path": "/runs/*/results/*/codeFlows", "reason": "deep_object", "detail": "SARIF code flows remain cursor-expandable", "expandable": true}],
   "findings": [
-    {"kind": "sarif_error", "path": "/runs/0/results/*", "confidence": 0.95, "reason": "SARIF result has error severity", "title": "SARIF diagnostic", "severity": "error", "contains_any": ["error"]}
+    {"kind": "sarif_error", "path": "/runs/*/results/*", "confidence": 0.95, "reason": "SARIF result has the level error", "title": "SARIF diagnostic", "severity": "error", "contains_any": ["error"], "contains_in": ["/level"]}
   ],
-  "next_actions": [{"kind": "evidence", "path": "/runs/0/results/{index}", "reason": "cite the selected SARIF result"}],
-  "invariants": ["rule_ids_and_locations_come_from_sarif", "code_flows_remain_expandable", "redaction_precedes_lens_projection"],
-  "fixtures": {"positive": ["fixtures/sarif.json"], "negative": ["fixtures/counterexamples/text-log-normalized.json"]}
+  "next_actions": [{"kind": "evidence", "path": "/runs/{run}/results/{index}", "reason": "cite the selected SARIF result"}],
+  "invariants": ["every_run_is_shown", "severity_comes_from_the_sarif_level", "rule_ids_and_locations_come_from_sarif", "code_flows_remain_expandable", "redaction_precedes_lens_projection"],
+  "fixtures": {"positive": ["fixtures/sarif.json"], "negative": ["fixtures/passing/sarif.json", "fixtures/counterexamples/text-log-normalized.json"]}
 }

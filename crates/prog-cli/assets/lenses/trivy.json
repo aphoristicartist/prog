@@ -7,7 +7,7 @@
     "limit": 4,
     "depth": 3,
     "fields": {
-      "artifact": "/ArtifactName",
+      "target": "/Target",
       "vulnerability_id": "/Vulnerabilities/*/VulnerabilityID",
       "package": "/Vulnerabilities/*/PkgName",
       "installed": "/Vulnerabilities/*/InstalledVersion",
@@ -22,9 +22,11 @@
   ],
   "findings": [
     {"kind": "critical_vulnerability", "path": "/Results/*/Vulnerabilities/*/Severity", "confidence": 0.97, "reason": "Trivy reports the vulnerability severity as CRITICAL", "title": "critical vulnerability", "severity": "critical", "contains_any": ["critical"]},
-    {"kind": "high_vulnerability", "path": "/Results/*/Vulnerabilities/*/Severity", "confidence": 0.95, "reason": "Trivy reports the vulnerability severity as HIGH", "title": "high vulnerability", "severity": "error", "contains_any": ["high"]}
+    {"kind": "high_vulnerability", "path": "/Results/*/Vulnerabilities/*/Severity", "confidence": 0.95, "reason": "Trivy reports the vulnerability severity as HIGH", "title": "high vulnerability", "severity": "error", "contains_any": ["high"]},
+    {"kind": "exposed_secret", "path": "/Results/*/Secrets", "confidence": 0.95, "reason": "Trivy reports secrets in the scanned files", "title": "exposed secret", "severity": "error"},
+    {"kind": "failed_misconfiguration", "path": "/Results/*/Misconfigurations/*/Status", "confidence": 0.9, "reason": "Trivy reports a configuration check with the status FAIL", "title": "failed configuration check", "severity": "warning", "contains_any": ["fail"]}
   ],
   "next_actions": [{"kind": "evidence", "path": "/Results/{index}/Vulnerabilities/{vuln}", "reason": "cite the selected vulnerability advisory"}],
   "invariants": ["severity_comes_from_trivy_not_recomputed", "advisory_details_remain_expandable", "fixed_versions_are_not_fabricated_when_unknown"],
-  "fixtures": {"positive": ["fixtures/trivy.json"], "negative": ["fixtures/counterexamples/text-log-normalized.json"]}
+  "fixtures": {"positive": ["fixtures/trivy.json"], "negative": ["fixtures/passing/trivy.json", "fixtures/counterexamples/text-log-normalized.json"]}
 }

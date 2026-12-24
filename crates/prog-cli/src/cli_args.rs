@@ -331,8 +331,13 @@ pub(crate) struct DiscoverArgs {
     #[arg(long = "import", value_enum)]
     pub(crate) import: Option<ImportFormat>,
 
+    /// Command an import describes; `{name}` is an argument
     #[arg(long)]
     pub(crate) command_base: Option<String>,
+
+    /// Server for an OpenAPI import, or URL a schema describes
+    #[arg(long)]
+    pub(crate) base_url: Option<String>,
 
     #[arg(long, default_value_t = 10)]
     pub(crate) max_schema_depth: usize,
@@ -448,6 +453,10 @@ pub(crate) struct CallArgs {
     /// pages into the local cache under hard page/byte/time caps.
     #[arg(long, default_value_t = 1)]
     pub(crate) pages: usize,
+
+    /// Next-page URL offered by an earlier paginated call
+    #[arg(long, value_name = "URL")]
+    pub(crate) page_url: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -487,13 +496,28 @@ pub(crate) struct ObserveArgs {
     #[arg(long, requires = "selection_scopes")]
     pub(crate) selection_exhaustive: bool,
 
-    #[arg(long, default_value_t = 86_400)]
+    #[arg(long, default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(..=prog_core::MAX_LIFETIME_SECONDS))]
     pub(crate) ttl_seconds: u64,
 
     /// Internal stable identity for generated artifacts whose temporary path
     /// must not make otherwise identical observations incomparable.
     #[arg(skip)]
     pub(crate) invocation_identity: Option<Value>,
+
+    /// Internal: how the command that just generated this artifact ended.
+    #[arg(skip)]
+    pub(crate) generated_by: Option<Box<GeneratedBy>>,
+}
+
+/// The command behind a report `prog recipe` generated and observed itself.
+#[derive(Debug, Clone)]
+pub(crate) struct GeneratedBy {
+    pub(crate) tool: prog_core::ReportTool,
+    /// The fields of a run payload's `/command` that describe its outcome.
+    pub(crate) command: Value,
+    pub(crate) stdout: String,
+    /// Where the command ran; test files in the report are relative to it.
+    pub(crate) cwd: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -509,7 +533,7 @@ pub(crate) struct RunArgs {
     #[arg(long, default_value_t = 1024 * 1024)]
     pub(crate) max_stderr_bytes: usize,
 
-    #[arg(long, default_value_t = 86_400)]
+    #[arg(long, default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(..=prog_core::MAX_LIFETIME_SECONDS))]
     pub(crate) ttl_seconds: u64,
 
     #[arg(long)]
@@ -614,7 +638,7 @@ pub(crate) struct RecipeArgs {
     #[arg(long, value_name = "BYTES", default_value_t = crate::commands::observe_input::DEFAULT_MAX_INPUT_BYTES)]
     pub(crate) max_input_bytes: u64,
 
-    #[arg(long, default_value_t = 86_400)]
+    #[arg(long, default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(..=prog_core::MAX_LIFETIME_SECONDS))]
     pub(crate) ttl_seconds: u64,
 
     /// Comparison family for successive observations.
@@ -1056,8 +1080,13 @@ pub(crate) struct ObligationAddArgs {
     pub(crate) declared_by: ObligationDeclarerArg,
 
     /// Exact argv represented by suitable evidence; never interpreted as a shell command.
+    /// Write a command that contains options after `--` instead.
     #[arg(long, num_args = 1.., conflicts_with = "source_operation")]
     pub(crate) expected_argv: Vec<String>,
+
+    /// The expected argv written after `--`, options included: `… -- cargo test --all`.
+    #[arg(last = true, value_name = "EXPECTED_COMMAND", conflicts_with_all = ["expected_argv", "source_operation"])]
+    pub(crate) expected_command: Vec<String>,
 
     /// Source-native operation represented by suitable evidence.
     #[arg(long, conflicts_with = "expected_argv")]
@@ -1068,6 +1097,7 @@ pub(crate) struct ObligationAddArgs {
     pub(crate) required_state: StateRelationshipArg,
 
     /// Advisory exact argv hint. It is displayed only and is never auto-run.
+    /// Write an element that starts with `-` as `--advisory-argv=--flag`.
     #[arg(long, num_args = 1..)]
     pub(crate) advisory_argv: Vec<String>,
 }
@@ -1125,12 +1155,18 @@ pub(crate) struct ExpandArgs {
     #[arg(long, default_value = "")]
     pub(crate) path: String,
 
+    /// Items or characters to return; `next_offset` continues
     #[arg(long)]
     pub(crate) limit: Option<usize>,
+
+    /// Items, fields, or characters to skip
+    #[arg(long)]
+    pub(crate) offset: Option<usize>,
 
     #[arg(long)]
     pub(crate) depth: Option<usize>,
 
+    /// Fields to keep from each object
     #[arg(long, value_delimiter = ',')]
     pub(crate) fields: Vec<String>,
 
@@ -1140,8 +1176,8 @@ pub(crate) struct ExpandArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum CacheCommand {
-    /// List cache entries with their keys, sizes, and expiry.
-    List,
+    /// List cache entries with their keys, sizes, and expiry, newest first.
+    List(CacheListArgs),
     /// List stored observations, most recent first.
     Observations(CacheObservationsArgs),
     /// Show one cache entry's metadata by key.
@@ -1153,9 +1189,37 @@ pub(crate) enum CacheCommand {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct CacheObservationsArgs {
-    #[arg(long, default_value_t = 20)]
+pub(crate) struct CacheListArgs {
+    /// List at most this many entries. A page also ends where the disclosure
+    /// budget does.
+    #[arg(long, default_value_t = 100, value_parser = page_limit)]
     pub(crate) limit: usize,
+
+    /// Skip this many of the newest entries; pass `next_offset` to continue.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) offset: usize,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CacheObservationsArgs {
+    /// List at most this many observations, up to 100. A page also ends where
+    /// the disclosure budget does.
+    #[arg(long, default_value_t = 20, value_parser = page_limit)]
+    pub(crate) limit: usize,
+
+    /// Skip this many of the newest observations; pass `next_offset` to
+    /// continue.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) offset: usize,
+}
+
+/// A page of zero items would repeat the same `next_offset` forever.
+fn page_limit(value: &str) -> std::result::Result<usize, String> {
+    match value.parse() {
+        Ok(0) => Err("must be at least 1".to_string()),
+        Ok(limit) => Ok(limit),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1189,7 +1253,7 @@ pub(crate) struct CacheRetentionArgs {
 
     /// Persist a maximum cache-entry age in seconds. Omit to keep the current
     /// value; use --clear-max-age-seconds to remove the cap.
-    #[arg(long, conflicts_with = "clear_max_age_seconds")]
+    #[arg(long, conflicts_with = "clear_max_age_seconds", value_parser = clap::value_parser!(u64).range(..=prog_core::MAX_LIFETIME_SECONDS))]
     pub(crate) max_age_seconds: Option<u64>,
 
     #[arg(long)]

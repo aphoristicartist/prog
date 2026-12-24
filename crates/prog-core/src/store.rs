@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    ops::Deref,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     thread,
@@ -17,10 +17,10 @@ use uuid::Uuid;
 use crate::{
     ACTION_INTENT_SCHEMA, ActionIntent, CacheEntryMeta, CallProvenance, CaptureCompleteness,
     CoreError, CursorRecord, EvidenceAvailability, OBSERVATION_SCHEMA, ObservationLineage,
-    ObservationRecord, PersistedPayload, READBACK_VERIFICATION_SCHEMA, ReadbackVerificationReceipt,
-    RedactedPayload, RedactionPolicy, Result, SESSION_SCHEMA, SessionEvent, SessionTrail,
-    SourceProfile, StorageBudget, VERIFICATION_SCHEMA, ValidatedCursor, VerificationObligation,
-    canonical_json, validate_source_profile,
+    ObservationRecord, OpenFailures, PersistedPayload, READBACK_VERIFICATION_SCHEMA,
+    ReadbackVerificationReceipt, RedactedPayload, RedactionPolicy, Result, SESSION_SCHEMA,
+    SessionEvent, SessionTrail, SourceProfile, StorageBudget, VERIFICATION_SCHEMA, ValidatedCursor,
+    VerificationObligation, canonical_json, validate_source_profile,
 };
 
 const PAYLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("payloads");
@@ -38,7 +38,23 @@ const CURRENT_SESSION_KEY: &str = "current_session";
 const STORE_SCHEMA_KEY: &str = "store_schema";
 const LATEST_OBSERVATION_KEY: &str = "latest_observation";
 const STORAGE_BUDGET_KEY: &str = "storage_budget";
+const NEXT_SWEEP_KEY: &str = "next_sweep_at";
+/// Set in the transaction that removes payloads and cleared once their text is
+/// erased, so an interrupted purge is finished by the next sweep.
+const UNERASED_KEY: &str = "unerased_pages";
+/// Expired entries are no longer served, but deltas and receipts can still
+/// need their payload as a baseline. After this many more days they go.
+const EXPIRED_GRACE_DAYS: i64 = 7;
+const SWEEP_INTERVAL_HOURS: i64 = 1;
+/// Erasing holds the database for a few seconds per 100 MB. Above this size a
+/// capture does not pay for it; an explicit purge still does.
+const AUTOMATIC_ERASE_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Holds nothing but overwrites of freed pages, and only during a scrub.
+const SCRUB: TableDefinition<u64, &[u8]> = TableDefinition::new("scrub");
 const STORE_OPEN_ATTEMPTS: usize = 200;
+/// Reopening after [`Store::release`] waits longer, about 20 seconds: an
+/// operation has already run, and giving up loses its result.
+const STORE_REOPEN_ATTEMPTS: usize = 800;
 const STORE_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(2);
 const STORE_RETRY_MAX_DELAY: Duration = Duration::from_millis(25);
 // Pre-release storage is intentionally reset, rather than migrated, whenever
@@ -46,22 +62,39 @@ const STORE_RETRY_MAX_DELAY: Duration = Duration::from_millis(25);
 // compatibility version.
 const STORE_SCHEMA: &str = "prog.store.coding_completion_evidence";
 
+/// Longest accepted TTL and retention age: 100 years. Longer values are a
+/// mistake, and far enough out they no longer name a representable date.
+pub const MAX_LIFETIME_SECONDS: u64 = 3_155_760_000;
+
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
     db: Mutex<Option<Database>>,
+    reopen_attempts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct CacheList {
     pub entries: Vec<CacheEntryMeta>,
+    /// Stored items, including those not listed here.
+    #[serde(default)]
+    pub total: usize,
+    /// Offset of the next page. Absent when nothing older is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ObservationList {
     pub observations: Vec<ObservationRecord>,
+    /// Stored items, including those not listed here.
+    #[serde(default)]
+    pub total: usize,
+    /// Offset of the next page. Absent when nothing older is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -106,6 +139,10 @@ pub struct PurgeSummary {
     pub purged_sessions: usize,
     #[serde(default)]
     pub purged_observations: usize,
+    /// Bytes the database file shrank by. Removed text is erased from the
+    /// file, not only unlinked.
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
 }
 
 /// Result of enforcing a maximum retained size over redacted payload blobs.
@@ -163,13 +200,11 @@ impl Store {
         let profiles = dir.join("profiles");
         let cache = dir.join("cache");
         let logs = dir.join("logs");
-        fs::create_dir_all(&profiles)?;
-        fs::create_dir_all(&cache)?;
-        fs::create_dir_all(&logs)?;
-        set_dir_permissions(&dir)?;
-        set_dir_permissions(&profiles)?;
-        set_dir_permissions(&cache)?;
-        set_dir_permissions(&logs)?;
+        // A directory that already exists may be the user's own (`--dir .`), so
+        // its permissions stay. Everything below it that holds data is private.
+        for path in [&dir, &profiles, &cache, &logs] {
+            create_private_dir(path)?;
+        }
 
         let db_path = cache.join("data.redb");
         let store_existed = db_path.exists();
@@ -226,6 +261,12 @@ impl Store {
                     .open_table(READBACK_RECEIPTS)
                     .map_err(CoreError::storage)?;
                 let mut state = write.open_table(STATE).map_err(CoreError::storage)?;
+                // The retention policy is the user's setting, not cached data.
+                let retention = state
+                    .get(STORAGE_BUDGET_KEY)
+                    .map_err(CoreError::storage)?
+                    .map(|value| value.value().to_vec())
+                    .filter(|value| serde_json::from_slice::<StorageBudget>(value).is_ok());
                 dropped = if store_existed {
                     retain_none(&mut entries)?
                         + retain_none(&mut payloads)?
@@ -243,6 +284,11 @@ impl Store {
                 state
                     .insert(STORE_SCHEMA_KEY, STORE_SCHEMA.as_bytes())
                     .map_err(CoreError::storage)?;
+                if let Some(retention) = retention {
+                    state
+                        .insert(STORAGE_BUDGET_KEY, retention.as_slice())
+                        .map_err(CoreError::storage)?;
+                }
             }
             write.commit().map_err(CoreError::storage)?;
             if store_existed && announce_reset {
@@ -253,6 +299,7 @@ impl Store {
         Ok(Self {
             dir,
             db: Mutex::new(Some(db)),
+            reopen_attempts: STORE_REOPEN_ATTEMPTS,
         })
     }
 
@@ -267,7 +314,24 @@ impl Store {
             .lock()
             .map_err(|_| CoreError::storage("store handle mutex was poisoned"))?;
         if guard.is_none() {
-            *guard = Some(open_database_with_retry(&self.dir.join("cache/data.redb"))?);
+            // The handle is only absent after `release`, so an external
+            // operation has run and a plain retry could repeat its effects.
+            let path = self.dir.join("cache/data.redb");
+            let db = open_store_handle_with_policy(
+                || Database::create(&path),
+                self.reopen_attempts,
+                STORE_RETRY_INITIAL_DELAY,
+                STORE_RETRY_MAX_DELAY,
+            )
+            .map_err(|error| match error {
+                CoreError::StorageBusy { attempts, message } => CoreError::CaptureNotSaved {
+                    attempts,
+                    message,
+                    saved_to: None,
+                },
+                error => error,
+            })?;
+            *guard = Some(db);
         }
         Ok(StoreDatabaseGuard { guard })
     }
@@ -286,10 +350,26 @@ impl Store {
         Ok(())
     }
 
+    /// Persist a redacted payload. When the store cannot be reopened after the
+    /// operation ran, the payload is kept in a private file instead, and the
+    /// error names it.
     pub fn put_payload(&self, payload: &RedactedPayload) -> Result<String> {
         let bytes = serde_json::to_vec(payload.as_value())?;
-        let hash = format!("sha256:{}", hex_sha256(&bytes));
-        let db = self.open_database()?;
+        let digest = hex_sha256(&bytes);
+        let hash = format!("sha256:{digest}");
+        let db = self.open_database().map_err(|error| match error {
+            CoreError::CaptureNotSaved {
+                attempts, message, ..
+            } => CoreError::CaptureNotSaved {
+                attempts,
+                message,
+                saved_to: self
+                    .keep_unsaved(&digest, &bytes)
+                    .ok()
+                    .map(|path| path.display().to_string()),
+            },
+            error => error,
+        })?;
         let write = db.begin_write().map_err(CoreError::storage)?;
         {
             let mut table = write.open_table(PAYLOADS).map_err(CoreError::storage)?;
@@ -299,6 +379,39 @@ impl Store {
         }
         write.commit().map_err(CoreError::storage)?;
         Ok(hash)
+    }
+
+    fn unsaved_dir(&self) -> PathBuf {
+        self.dir.join("cache/unsaved")
+    }
+
+    fn keep_unsaved(&self, digest: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let dir = self.unsaved_dir();
+        create_private_dir(&dir)?;
+        let path = dir.join(format!("{digest}.json"));
+        write_private_atomically(&path, bytes)?;
+        Ok(path)
+    }
+
+    /// Remove results kept outside the database, or only those last written
+    /// before `cutoff`.
+    fn purge_unsaved(&self, cutoff: Option<DateTime<Utc>>) -> Result<()> {
+        let entries = match fs::read_dir(self.unsaved_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let expired = match cutoff {
+                Some(cutoff) => DateTime::<Utc>::from(entry.metadata()?.modified()?) <= cutoff,
+                None => true,
+            };
+            if expired {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// Read the durable retention policy. Stores created before this policy
@@ -316,7 +429,12 @@ impl Store {
     /// Persist a retention policy. Applying it immediately prevents a policy
     /// update from leaving a store above its declared limits until a later
     /// capture happens.
+    ///
+    /// An out-of-range age is rejected before anything is written.
     pub fn set_storage_budget(&self, budget: &StorageBudget) -> Result<StorageBudgetSummary> {
+        if let Some(max_age_seconds) = budget.max_age_seconds {
+            validate_lifetime("cache retention", "max_age_seconds", max_age_seconds)?;
+        }
         let bytes = serde_json::to_vec(budget)?;
         let db = self.open_database()?;
         let write = db.begin_write().map_err(CoreError::storage)?;
@@ -328,12 +446,32 @@ impl Store {
         }
         write.commit().map_err(CoreError::storage)?;
         drop(db);
-        self.enforce_storage_budget(Utc::now())
+        let summary = self.enforce_storage_budget(Utc::now())?;
+        let evicted = summary
+            .quota
+            .as_ref()
+            .map_or(0, |quota| quota.evicted_payloads)
+            + summary
+                .age_purge
+                .as_ref()
+                .map_or(0, |purge| purge.purged_payloads);
+        if evicted > 0 {
+            self.erase_free_pages()?;
+        }
+        Ok(summary)
     }
 
     /// Apply the durable retention policy. This is intentionally callable on
     /// every write and after policy changes; each component is idempotent.
     pub fn enforce_storage_budget(&self, now: DateTime<Utc>) -> Result<StorageBudgetSummary> {
+        self.enforce_storage_budget_after(now, None)
+    }
+
+    fn enforce_storage_budget_after(
+        &self,
+        now: DateTime<Utc>,
+        just_written: Option<&str>,
+    ) -> Result<StorageBudgetSummary> {
         let budget = self.storage_budget()?;
         let age_purge = budget
             .max_age_seconds
@@ -341,7 +479,7 @@ impl Store {
             .transpose()?;
         let quota = budget
             .max_payload_bytes
-            .map(|max_payload_bytes| self.enforce_payload_quota(max_payload_bytes))
+            .map(|max_payload_bytes| self.evict_to_payload_quota(max_payload_bytes, just_written))
             .transpose()?;
         Ok(StorageBudgetSummary {
             budget,
@@ -458,6 +596,34 @@ impl Store {
         }
     }
 
+    /// Remember what was still open after a run. This is derived from recorded
+    /// observations and never replaces one.
+    pub fn put_open_failures(&self, observation_id: &str, open: &OpenFailures) -> Result<()> {
+        let bytes = serde_json::to_vec(open)?;
+        let db = self.open_database()?;
+        let write = db.begin_write().map_err(CoreError::storage)?;
+        {
+            let mut state = write.open_table(STATE).map_err(CoreError::storage)?;
+            state
+                .insert(open_failures_key(observation_id).as_str(), bytes.as_slice())
+                .map_err(CoreError::storage)?;
+        }
+        write.commit().map_err(CoreError::storage)
+    }
+
+    pub fn get_open_failures(&self, observation_id: &str) -> Result<Option<OpenFailures>> {
+        let db = self.open_read_only_database()?;
+        let read = db.begin_read().map_err(CoreError::storage)?;
+        let state = read.open_table(STATE).map_err(CoreError::storage)?;
+        let Some(value) = state
+            .get(open_failures_key(observation_id).as_str())
+            .map_err(CoreError::storage)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(value.value())?))
+    }
+
     pub fn get_observation(&self, observation_id: &str) -> Result<Option<ObservationRecord>> {
         let db = self.open_read_only_database()?;
         let read = db.begin_read().map_err(CoreError::storage)?;
@@ -471,7 +637,12 @@ impl Store {
     /// List retained records in newest-first, deterministic order. Callers may
     /// request at most 100 records to avoid turning metadata into a new large
     /// observation surface.
+    /// The newest observations. At most 100 are returned at once.
     pub fn list_observations(&self, limit: usize) -> Result<ObservationList> {
+        self.list_observations_page(0, limit)
+    }
+
+    pub fn list_observations_page(&self, offset: usize, limit: usize) -> Result<ObservationList> {
         let limit = limit.min(100);
         let db = self.open_read_only_database()?;
         let read = db.begin_read().map_err(CoreError::storage)?;
@@ -487,8 +658,12 @@ impl Store {
                 .cmp(&left.captured_at)
                 .then_with(|| right.observation_id.cmp(&left.observation_id))
         });
-        observations.truncate(limit);
-        Ok(ObservationList { observations })
+        let (observations, total, next_offset) = page_of(observations, offset, limit);
+        Ok(ObservationList {
+            observations,
+            total,
+            next_offset,
+        })
     }
 
     pub fn get_payload(&self, hash: &str) -> Result<Option<PersistedPayload>> {
@@ -531,8 +706,131 @@ impl Store {
         }
         write.commit().map_err(CoreError::storage)?;
         drop(db);
-        self.enforce_storage_budget(Utc::now())?;
-        Ok(self.read_entry(key)?.is_some())
+        let now = Utc::now();
+        self.enforce_storage_budget_after(now, Some(key))?;
+        let retained = self.read_entry(key)?.is_some();
+        // Housekeeping must not fail a capture that is already saved. A sweep
+        // that did not finish stays due.
+        if self.sweep_is_due(now).unwrap_or(false) {
+            let _ = self.sweep(now);
+        }
+        Ok(retained)
+    }
+
+    /// True once per interval. A new store starts its first interval here, so
+    /// no sweep is charged to the first capture.
+    fn sweep_is_due(&self, now: DateTime<Utc>) -> Result<bool> {
+        let due = {
+            let db = self.open_read_only_database()?;
+            let read = db.begin_read().map_err(CoreError::storage)?;
+            let state = read.open_table(STATE).map_err(CoreError::storage)?;
+            state
+                .get(NEXT_SWEEP_KEY)
+                .map_err(CoreError::storage)?
+                .map(|value| String::from_utf8_lossy(value.value()).into_owned())
+        };
+        match due {
+            Some(due) => Ok(is_expired(&due, now)),
+            None => {
+                // Stores from older versions can hold text they never erased.
+                self.update_state(|state| set_flag(state, UNERASED_KEY))?;
+                self.schedule_sweep(now)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn schedule_sweep(&self, now: DateTime<Utc>) -> Result<()> {
+        let next = format_time(expiry_time(now, SWEEP_INTERVAL_HOURS * 3600));
+        self.update_state(|state| {
+            state
+                .insert(NEXT_SWEEP_KEY, next.as_bytes())
+                .map_err(CoreError::storage)?;
+            Ok(())
+        })
+    }
+
+    fn update_state(
+        &self,
+        update: impl FnOnce(&mut redb::Table<'_, &str, &[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let db = self.open_database()?;
+        let write = db.begin_write().map_err(CoreError::storage)?;
+        {
+            let mut state = write.open_table(STATE).map_err(CoreError::storage)?;
+            update(&mut state)?;
+        }
+        write.commit().map_err(CoreError::storage)
+    }
+
+    fn has_unerased_pages(&self) -> Result<bool> {
+        let db = self.open_read_only_database()?;
+        let read = db.begin_read().map_err(CoreError::storage)?;
+        let state = read.open_table(STATE).map_err(CoreError::storage)?;
+        Ok(state
+            .get(UNERASED_KEY)
+            .map_err(CoreError::storage)?
+            .is_some())
+    }
+
+    /// Remove entries that expired more than the grace period ago, and erase
+    /// the text of everything evicted since the last sweep.
+    fn sweep(&self, now: DateTime<Utc>) -> Result<()> {
+        if let Some(cutoff) = now.checked_sub_signed(chrono::TimeDelta::days(EXPIRED_GRACE_DAYS)) {
+            self.remove_expired(cutoff)?;
+        }
+        let file_bytes = fs::metadata(self.dir.join("cache/data.redb"))?.len();
+        if file_bytes <= AUTOMATIC_ERASE_MAX_FILE_BYTES && self.has_unerased_pages()? {
+            self.erase_free_pages()?;
+        }
+        self.schedule_sweep(now)
+    }
+
+    /// Overwrite every free page of the database, then shrink the file.
+    ///
+    /// redb only unlinks removed values. Their bytes stay in free pages until
+    /// something reuses the page, compaction alone can leave such pages inside
+    /// the shrunken file, and a leaf shortened in place keeps the removed bytes
+    /// after its last row. Returns the number of bytes the file shrank.
+    fn erase_free_pages(&self) -> Result<u64> {
+        let path = self.dir.join("cache/data.redb");
+        let file_len = || fs::metadata(&path).map(|metadata| metadata.len());
+        let before = file_len()?;
+        let mut db = self.open_database()?;
+        let write = db.begin_write().map_err(CoreError::storage)?;
+        let page_size = write.stats().map_err(CoreError::storage)?.page_size();
+        for table in [PAYLOADS, ENTRIES, CURSORS] {
+            let mut table = write.open_table(table).map_err(CoreError::storage)?;
+            rewrite_shared_leaves(&mut table, page_size)?;
+        }
+        write.commit().map_err(CoreError::storage)?;
+        db.compact().map_err(CoreError::storage)?;
+
+        let write = db.begin_write().map_err(CoreError::storage)?;
+        let stats = write.stats().map_err(CoreError::storage)?;
+        let page_size = u64::try_from(page_size).unwrap_or(4096).max(512);
+        let free_pages = (file_len()? / page_size).saturating_sub(stats.allocated_pages());
+        // One value per page: two of these do not fit into one.
+        let filler = vec![0u8; usize::try_from(page_size - page_size / 8).unwrap_or(3584)];
+        {
+            let mut scrub = write.open_table(SCRUB).map_err(CoreError::storage)?;
+            for page in 0..=free_pages {
+                scrub
+                    .insert(page, filler.as_slice())
+                    .map_err(CoreError::storage)?;
+            }
+        }
+        write.commit().map_err(CoreError::storage)?;
+        let write = db.begin_write().map_err(CoreError::storage)?;
+        write.delete_table(SCRUB).map_err(CoreError::storage)?;
+        {
+            let mut state = write.open_table(STATE).map_err(CoreError::storage)?;
+            state.remove(UNERASED_KEY).map_err(CoreError::storage)?;
+        }
+        write.commit().map_err(CoreError::storage)?;
+        db.compact().map_err(CoreError::storage)?;
+        drop(db);
+        Ok(before.saturating_sub(file_len()?))
     }
 
     pub fn get_entry(&self, key: &str) -> Result<Option<CacheEntryMeta>> {
@@ -543,26 +841,39 @@ impl Store {
         let Some(meta) = self.read_entry(key)? else {
             return Ok(None);
         };
-        if parse_time(&meta.expires_at)? <= now {
+        if is_expired(&meta.expires_at, now) {
             self.mark_observations_expired(meta.observation_id.as_deref())?;
             return Ok(None);
         }
         Ok(Some(meta))
     }
 
+    /// The newest cache entries.
     pub fn list_entries(&self, limit: usize) -> Result<CacheList> {
+        self.list_entries_page(0, limit)
+    }
+
+    pub fn list_entries_page(&self, offset: usize, limit: usize) -> Result<CacheList> {
         let db = self.open_read_only_database()?;
         let read = db.begin_read().map_err(CoreError::storage)?;
         let table = read.open_table(ENTRIES).map_err(CoreError::storage)?;
-        let mut entries = Vec::new();
+        let mut entries: Vec<CacheEntryMeta> = Vec::new();
         for entry in table.iter().map_err(CoreError::storage)? {
             let (_, value) = entry.map_err(CoreError::storage)?;
             entries.push(serde_json::from_slice(value.value())?);
-            if entries.len() >= limit {
-                break;
-            }
         }
-        Ok(CacheList { entries })
+        entries.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.key.cmp(&left.key))
+        });
+        let (entries, total, next_offset) = page_of(entries, offset, limit);
+        Ok(CacheList {
+            entries,
+            total,
+            next_offset,
+        })
     }
 
     pub fn create_cursor(
@@ -609,7 +920,7 @@ impl Store {
             operation: operation.to_string(),
             root_path: root_path.to_string(),
             created_at: format_time(now),
-            expires_at: format_time(now + chrono::Duration::seconds(ttl_seconds)),
+            expires_at: format_time(expiry_time(now, ttl_seconds)),
             observation_id,
             extra,
         };
@@ -646,7 +957,7 @@ impl Store {
         drop(table);
         drop(read);
         drop(db);
-        if parse_time(&record.expires_at)? <= now {
+        if is_expired(&record.expires_at, now) {
             self.mark_observations_expired(record.observation_id.as_deref())?;
             return Err(CoreError::CursorExpired(
                 token.to_string(),
@@ -1027,9 +1338,11 @@ impl Store {
         if trail.events.len() > 1_000 {
             let remove = trail.events.len() - 1_000;
             trail.events.drain(..remove);
-            trail
-                .warnings
-                .push("oldest session events were dropped at the 1000-event cap".to_string());
+            // Said once: this branch runs for every event past the cap.
+            let warning = "oldest session events were dropped at the 1000-event cap";
+            if !trail.warnings.iter().any(|known| known == warning) {
+                trail.warnings.push(warning.to_string());
+            }
         }
         let bytes = serde_json::to_vec(&trail)?;
         let db = self.open_database()?;
@@ -1075,12 +1388,14 @@ impl Store {
                 purged_cursors: retain_none(&mut cursors)?,
                 purged_sessions: retain_none(&mut sessions)?,
                 purged_observations: retain_none(&mut observations)?,
+                reclaimed_bytes: 0,
             };
             retain_none(&mut observation_lineage)?;
             retain_none(&mut obligations)?;
             retain_none(&mut action_intents)?;
             retain_none(&mut readback_receipts)?;
             retain_none(&mut state)?;
+            set_flag(&mut state, UNERASED_KEY)?;
             state
                 .insert(STORE_SCHEMA_KEY, STORE_SCHEMA.as_bytes())
                 .map_err(CoreError::storage)?;
@@ -1091,10 +1406,26 @@ impl Store {
             }
         }
         write.commit().map_err(CoreError::storage)?;
-        Ok(summary)
+        drop(db);
+        self.purge_unsaved(None)?;
+        self.erased(summary)
+    }
+
+    /// Finish an explicit purge: erase what it removed from the file.
+    fn erased(&self, summary: PurgeSummary) -> Result<PurgeSummary> {
+        Ok(PurgeSummary {
+            reclaimed_bytes: self.erase_free_pages()?,
+            ..summary
+        })
     }
 
     pub fn purge_expired(&self, now: DateTime<Utc>) -> Result<PurgeSummary> {
+        self.purge_unsaved(now.checked_sub_signed(chrono::TimeDelta::days(1)))?;
+        let summary = self.remove_expired(now)?;
+        self.erased(summary)
+    }
+
+    fn remove_expired(&self, now: DateTime<Utc>) -> Result<PurgeSummary> {
         let expired = self.expired_entries(now)?;
         let keys = expired
             .iter()
@@ -1114,9 +1445,13 @@ impl Store {
         now: DateTime<Utc>,
         max_age_seconds: u64,
     ) -> Result<PurgeSummary> {
-        let max_age = chrono::Duration::from_std(Duration::from_secs(max_age_seconds))
-            .map_err(CoreError::storage)?;
-        let cutoff = now - max_age;
+        // A policy saved before ages were range-checked must not stop every
+        // later capture. No entry is older than the earliest date there is.
+        let cutoff = i64::try_from(max_age_seconds)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|age| now.checked_sub_signed(age))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         let expired = self.entries_created_at_or_before(cutoff)?;
         let keys = expired
             .iter()
@@ -1146,7 +1481,8 @@ impl Store {
         drop(table);
         drop(read);
         drop(db);
-        self.purge_entries_and_cursors(&keys, Some(source_id))
+        let summary = self.purge_entries_and_cursors(&keys, Some(source_id))?;
+        self.erased(summary)
     }
 
     /// Enforce a hard quota over durable, already-redacted payload blobs.
@@ -1157,6 +1493,21 @@ impl Store {
     /// behind with a missing expansion target. Immutable observations survive
     /// as metadata-only lineage records.
     pub fn enforce_payload_quota(&self, max_payload_bytes: u64) -> Result<StorageQuotaSummary> {
+        let summary = self.evict_to_payload_quota(max_payload_bytes, None)?;
+        if summary.evicted_payloads > 0 {
+            self.erase_free_pages()?;
+        }
+        Ok(summary)
+    }
+
+    /// Eviction without erasing, for the policy applied on every write. The
+    /// next sweep erases what it removed. Creation times have one-second
+    /// resolution, so `just_written` breaks ties: it counts as the newest.
+    fn evict_to_payload_quota(
+        &self,
+        max_payload_bytes: u64,
+        just_written: Option<&str>,
+    ) -> Result<StorageQuotaSummary> {
         let db = self.open_database()?;
         let write = db.begin_write().map_err(CoreError::storage)?;
         let summary;
@@ -1199,7 +1550,9 @@ impl Store {
                         .map(|(_, entry)| entry.created_at.as_str())
                         .max()
                         .unwrap_or("");
-                    (newest.to_string(), hash.clone(), *size, group)
+                    let current =
+                        just_written.is_some_and(|key| group.iter().any(|(other, _)| other == key));
+                    ((newest.to_string(), current), hash.clone(), *size, group)
                 })
                 .collect::<Vec<_>>();
             candidates
@@ -1228,6 +1581,11 @@ impl Store {
                 evicted_cursors += retain_cursors(&mut cursors, &key_set, None)?;
                 metadata_only_observations +=
                     mark_payloads_metadata_only(&mut observations, std::slice::from_ref(&hash))?;
+            }
+
+            if evicted_payloads > 0 {
+                let mut state = write.open_table(STATE).map_err(CoreError::storage)?;
+                set_flag(&mut state, UNERASED_KEY)?;
             }
 
             summary = StorageQuotaSummary {
@@ -1261,16 +1619,17 @@ impl Store {
         let current_revision = current
             .as_ref()
             .map_or(0, |profile: &SourceProfile| profile.revision);
+        // An already-saved TTL keeps working; only a new one is rejected.
+        let known_ttls = current.as_ref().map(profile_ttls).unwrap_or_default();
         let mut next = update(current);
         if next.revision <= current_revision {
             next.revision = current_revision.saturating_add(1);
         }
         validate_source_profile(&next)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
-        set_file_permissions(&tmp)?;
-        fs::rename(&tmp, &path)?;
-        set_file_permissions(&path)?;
+        if let Some(ttl_seconds) = new_out_of_range_ttl(&next, &known_ttls) {
+            validate_lifetime(&format!("profile '{id}'"), "ttl_seconds", ttl_seconds)?;
+        }
+        write_private_atomically(&path, &serde_json::to_vec_pretty(&next)?)?;
         Ok(next)
     }
 
@@ -1307,7 +1666,7 @@ impl Store {
         for entry in table.iter().map_err(CoreError::storage)? {
             let (key, value) = entry.map_err(CoreError::storage)?;
             let meta: CacheEntryMeta = serde_json::from_slice(value.value())?;
-            if parse_time(&meta.expires_at)? <= now {
+            if is_expired(&meta.expires_at, now) {
                 debug_assert_eq!(key.value(), meta.key);
                 entries.push(meta);
             }
@@ -1323,7 +1682,7 @@ impl Store {
         for entry in table.iter().map_err(CoreError::storage)? {
             let (_, value) = entry.map_err(CoreError::storage)?;
             let meta: CacheEntryMeta = serde_json::from_slice(value.value())?;
-            if parse_time(&meta.created_at)? <= cutoff {
+            if is_expired(&meta.created_at, cutoff) {
                 entries.push(meta);
             }
         }
@@ -1424,12 +1783,17 @@ impl Store {
             let purged_payloads = remove_keys(&mut payloads, &orphaned)?;
             let purged_cursors = retain_cursors(&mut cursors, &key_set, source_id)?;
             let _ = mark_payloads_metadata_only(&mut observations, &orphaned)?;
+            if purged_payloads > 0 {
+                let mut state = write.open_table(STATE).map_err(CoreError::storage)?;
+                set_flag(&mut state, UNERASED_KEY)?;
+            }
             summary = PurgeSummary {
                 purged_entries,
                 purged_payloads,
                 purged_cursors,
                 purged_sessions: 0,
                 purged_observations: 0,
+                reclaimed_bytes: 0,
             };
         }
         write.commit().map_err(CoreError::storage)?;
@@ -1452,7 +1816,7 @@ pub fn new_cache_entry(
         source_id,
         operation,
         created_at: format_time(now),
-        expires_at: format_time(now + chrono::Duration::seconds(ttl_seconds)),
+        expires_at: format_time(expiry_time(now, ttl_seconds)),
         payload_bytes,
         cacheable: true,
         sensitive: false,
@@ -1467,6 +1831,43 @@ pub fn new_cache_entry(
         }),
         extra: serde_json::Map::new(),
     }
+}
+
+/// Take every row that can share a leaf page out of the table and put it back,
+/// so that no leaf still holds the bytes of a row removed next to it. Both
+/// steps belong to the caller's transaction: a crash changes nothing.
+fn rewrite_shared_leaves(table: &mut redb::Table<'_, &str, &[u8]>, page_size: usize) -> Result<()> {
+    let mut rows = Vec::new();
+    for row in table.iter().map_err(CoreError::storage)? {
+        let (key, value) = row.map_err(CoreError::storage)?;
+        if value.value().len() < page_size {
+            rows.push((key.value().to_string(), value.value().to_vec()));
+        }
+    }
+    for (key, _) in &rows {
+        table.remove(key.as_str()).map_err(CoreError::storage)?;
+    }
+    for (key, value) in &rows {
+        table
+            .insert(key.as_str(), value.as_slice())
+            .map_err(CoreError::storage)?;
+    }
+    Ok(())
+}
+
+/// One page of `items`, the total, and the offset of the next page if any.
+fn page_of<T>(items: Vec<T>, offset: usize, limit: usize) -> (Vec<T>, usize, Option<usize>) {
+    let total = items.len();
+    let page: Vec<T> = items.into_iter().skip(offset).take(limit).collect();
+    let end = offset.saturating_add(page.len());
+    (page, total, (end < total).then_some(end))
+}
+
+fn set_flag(state: &mut redb::Table<'_, &str, &[u8]>, key: &str) -> Result<()> {
+    state
+        .insert(key, b"1".as_slice())
+        .map_err(CoreError::storage)?;
+    Ok(())
 }
 
 fn retain_none<K: redb::Key + 'static, V: redb::Value + 'static>(
@@ -1509,6 +1910,10 @@ fn validate_observation_input(input: &NewObservation) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn open_failures_key(observation_id: &str) -> String {
+    format!("open_failures\0{observation_id}")
 }
 
 fn observation_index_key(left: &str, right: &str) -> String {
@@ -1623,6 +2028,47 @@ fn hex_sha256(bytes: &[u8]) -> String {
     output
 }
 
+/// The time `ttl_seconds` from `now`, held inside the range that still parses
+/// after being written as RFC 3339.
+fn expiry_time(now: DateTime<Utc>, ttl_seconds: i64) -> DateTime<Utc> {
+    let latest = DateTime::from_timestamp(253_402_300_799, 0).unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let earliest = DateTime::<Utc>::UNIX_EPOCH;
+    chrono::TimeDelta::try_seconds(ttl_seconds)
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .unwrap_or(if ttl_seconds < 0 { earliest } else { latest })
+        .clamp(earliest, latest)
+}
+
+/// A time that cannot be read fails closed: the record counts as expired, so
+/// it is neither served nor able to block a purge.
+fn is_expired(expires_at: &str, now: DateTime<Utc>) -> bool {
+    parse_time(expires_at).map_or(true, |expires_at| expires_at <= now)
+}
+
+fn validate_lifetime(operation: &str, name: &str, seconds: u64) -> Result<()> {
+    if seconds <= MAX_LIFETIME_SECONDS {
+        return Ok(());
+    }
+    Err(CoreError::BadArgs {
+        operation: operation.to_string(),
+        reason: format!("{name} must be at most {MAX_LIFETIME_SECONDS} (100 years), got {seconds}"),
+    })
+}
+
+fn profile_ttls(profile: &SourceProfile) -> Vec<u64> {
+    std::iter::once(&profile.cache)
+        .chain(profile.operations.iter().map(|operation| &operation.cache))
+        .flat_map(|cache| [cache.ttl_seconds, cache.refresh_after_seconds])
+        .flatten()
+        .collect()
+}
+
+fn new_out_of_range_ttl(profile: &SourceProfile, known: &[u64]) -> Option<u64> {
+    profile_ttls(profile)
+        .into_iter()
+        .find(|ttl| *ttl > MAX_LIFETIME_SECONDS && !known.contains(ttl))
+}
+
 fn parse_time(value: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(value)
         .map_err(CoreError::storage)?
@@ -1648,6 +2094,16 @@ fn validate_profile_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Create `path` readable by its owner only. An existing directory is left as
+/// it is.
+fn create_private_dir(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(path)?;
+    set_dir_permissions(path)
+}
+
 fn set_dir_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1663,6 +2119,25 @@ fn set_file_permissions(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    Ok(())
+}
+
+/// Replace `path` with `bytes`, readable only by the owner from the start.
+fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    drop(file);
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -1721,35 +2196,82 @@ fn open_store_handle_with_policy<T>(
     unreachable!("the bounded store-open loop either returns a handle or an error")
 }
 
+impl DerefMut for StoreDatabaseGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard
+            .as_mut()
+            .expect("store database guard is initialized before construction")
+    }
+}
+
+/// Exclusive ownership of one profile while it is read, changed and written.
+/// The operating system releases the lock when its process ends, so a killed
+/// process blocks nobody.
 struct ProfileLock {
     path: PathBuf,
+    _file: fs::File,
 }
 
 impl ProfileLock {
+    const ATTEMPTS: usize = 100;
+
     fn acquire(path: &Path) -> Result<Self> {
-        for _ in 0..100 {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(_) => {
-                    return Ok(Self {
-                        path: path.to_path_buf(),
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
+        for _ in 0..Self::ATTEMPTS {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            if let Some(lock) = Self::claim(file, path)? {
+                return Ok(lock);
             }
         }
-        Err(CoreError::Storage(format!(
-            "timed out waiting for profile lock {}",
-            path.display()
-        )))
+        Err(CoreError::StorageBusy {
+            attempts: Self::ATTEMPTS,
+            message: format!("another process is updating {}", path.display()),
+        })
+    }
+
+    /// One attempt with an already opened lock file. `None` means try again.
+    fn claim(file: fs::File, path: &Path) -> Result<Option<Self>> {
+        match file.try_lock() {
+            // The previous owner removes the file. A lock on a removed file
+            // excludes nobody, so it does not count.
+            Ok(()) if is_same_file(&file, path) => Ok(Some(Self {
+                path: path.to_path_buf(),
+                _file: file,
+            })),
+            Ok(()) => Ok(None),
+            Err(fs::TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(10));
+                Ok(None)
+            }
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 }
 
 impl Drop for ProfileLock {
     fn drop(&mut self) {
+        // Removed while still locked: older versions of prog treat an existing
+        // lock file as held.
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_same_file(file: &fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(open), Ok(current)) = (file.metadata(), fs::metadata(path)) else {
+            return false;
+        };
+        open.dev() == current.dev() && open.ino() == current.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
     }
 }
 
@@ -1776,5 +2298,360 @@ mod tests {
                 .unwrap()
                 .contains("Retry")
         );
+    }
+
+    /// Reopening after `release` means an operation has already run. Its
+    /// output must survive, and the error must not suggest repeating it.
+    #[test]
+    fn a_busy_store_after_the_operation_ran_keeps_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.reopen_attempts = 3;
+        store.release().unwrap();
+        let holder = Store::open(dir.path()).unwrap();
+        let payload = crate::RawPayload::new(serde_json::json!({
+            "stdout": "effect-output", "password": "hunter2"
+        }))
+        .redact(&RedactionPolicy::default())
+        .payload;
+
+        let error = store.put_payload(&payload).unwrap_err();
+        assert_eq!(error.kind(), "capture_not_saved");
+        let body = error.envelope().error;
+        assert!(!body.retryable);
+        assert_eq!(body.attempts, Some(3));
+        let path = PathBuf::from(body.saved_to.expect("the output was kept"));
+        assert!(body.hint.contains(path.to_str().unwrap()), "{}", body.hint);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(&saved, payload.as_value());
+        assert!(!saved.to_string().contains("hunter2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+
+        // Metadata-only captures have nothing they may write to disk.
+        let error = store.latest_observation().unwrap_err();
+        assert_eq!(error.kind(), "capture_not_saved");
+        assert_eq!(error.envelope().error.saved_to, None);
+        assert!(!error.envelope().error.retryable);
+
+        drop(holder);
+        store.purge_all().unwrap();
+        assert!(!path.exists(), "purge --all removes kept output too");
+    }
+
+    /// True when the database file still holds `needle` anywhere, including
+    /// in freed pages.
+    fn on_disk(store: &Store, needle: &str) -> bool {
+        fs::read(store.dir.join("cache/data.redb"))
+            .unwrap()
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    /// Store a payload whose text names `marker` hundreds of times, with sizes
+    /// that need one page as well as many.
+    fn put_marked(store: &Store, key: &str, source: &str, marker: &str, copies: usize) {
+        let payload = crate::RawPayload::new(serde_json::json!({
+            "lines": (0..copies).map(|n| format!("{marker} line {n}")).collect::<Vec<_>>()
+        }))
+        .redact(&RedactionPolicy::default())
+        .payload;
+        let hash = store.put_payload(&payload).unwrap();
+        let entry = new_cache_entry(
+            key.to_string(),
+            hash,
+            source.to_string(),
+            "read".to_string(),
+            1,
+            60,
+        );
+        store.put_entry(key, &entry).unwrap();
+    }
+
+    fn put_marked_set(store: &Store) {
+        for (n, copies) in [3, 400, 20, 9000, 1, 150].into_iter().enumerate() {
+            put_marked(store, &format!("gone{n}"), "gone", "REMOVEDTEXT", copies);
+            put_marked(store, &format!("kept{n}"), "kept", "KEPTTEXT", copies);
+        }
+    }
+
+    #[test]
+    fn purging_removes_the_text_from_the_file_and_keeps_the_rest_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put_marked_set(&store);
+        assert!(on_disk(&store, "REMOVEDTEXT"));
+        let summary = store.purge_source("gone").unwrap();
+        assert_eq!(summary.purged_payloads, 6);
+        assert!(summary.reclaimed_bytes > 0);
+        assert!(!on_disk(&store, "REMOVEDTEXT"));
+        for (n, copies) in [3, 400, 20, 9000, 1, 150].into_iter().enumerate() {
+            let entry = store.get_entry(&format!("kept{n}")).unwrap().unwrap();
+            let payload = store.get_payload(&entry.payload_hash).unwrap().unwrap();
+            assert_eq!(
+                payload.as_value()["lines"].as_array().unwrap().len(),
+                copies
+            );
+        }
+
+        store
+            .purge_expired(Utc::now() + chrono::TimeDelta::seconds(61))
+            .unwrap();
+        assert!(!on_disk(&store, "KEPTTEXT"));
+
+        put_marked_set(&store);
+        store.purge_all().unwrap();
+        assert!(!on_disk(&store, "REMOVEDTEXT") && !on_disk(&store, "KEPTTEXT"));
+
+        put_marked_set(&store);
+        store.enforce_payload_quota(0).unwrap();
+        assert!(!on_disk(&store, "REMOVEDTEXT") && !on_disk(&store, "KEPTTEXT"));
+        // The store still works afterwards.
+        put_marked(&store, "new", "new", "NEWTEXT", 5);
+        assert!(store.get_entry("new").unwrap().is_some());
+    }
+
+    /// `old` and `new` are written within the same second, in both hash orders.
+    #[test]
+    fn a_capture_is_never_evicted_in_favor_of_one_from_the_same_second() {
+        for (old, new) in [("AAAA", "BBBB"), ("BBBB", "AAAA"), ("CCCC", "DDDD")] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            store
+                .set_storage_budget(&StorageBudget {
+                    max_payload_bytes: Some(3000),
+                    ..StorageBudget::default()
+                })
+                .unwrap();
+            put_marked(&store, "old", "s", old, 100);
+            put_marked(&store, "new", "s", new, 100);
+            assert!(store.read_entry("old").unwrap().is_none());
+            assert!(store.read_entry("new").unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn long_expired_entries_are_swept_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        put_marked(&store, "old", "s", "REMOVEDTEXT", 300);
+        let expired = Utc::now() + chrono::TimeDelta::seconds(61);
+        // Expired, but deltas and receipts may still need it as a baseline.
+        store.sweep(expired).unwrap();
+        assert!(on_disk(&store, "REMOVEDTEXT"));
+        let later = expired + chrono::TimeDelta::days(EXPIRED_GRACE_DAYS);
+        store.sweep(later).unwrap();
+        assert!(!on_disk(&store, "REMOVEDTEXT"));
+        assert!(store.read_entry("old").unwrap().is_none());
+    }
+
+    #[test]
+    fn text_evicted_by_the_retention_policy_is_erased_by_the_next_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .set_storage_budget(&StorageBudget {
+                max_payload_bytes: Some(3000),
+                ..StorageBudget::default()
+            })
+            .unwrap();
+        put_marked(&store, "old", "s", "REMOVEDTEXT", 100);
+        put_marked(&store, "new", "s", "NEWTEXT", 100);
+        assert!(store.read_entry("old").unwrap().is_none());
+        assert!(store.has_unerased_pages().unwrap());
+        store.sweep(Utc::now()).unwrap();
+        assert!(!on_disk(&store, "REMOVEDTEXT"));
+        assert!(on_disk(&store, "NEWTEXT"));
+        assert!(!store.has_unerased_pages().unwrap());
+        // Sweeps are due at most once an hour, and the first one is not
+        // charged to the first capture.
+        assert!(!store.sweep_is_due(Utc::now()).unwrap());
+        assert!(
+            store
+                .sweep_is_due(Utc::now() + chrono::TimeDelta::hours(1))
+                .unwrap()
+        );
+    }
+
+    /// Random sizes and removal orders: rows removed from a leaf they shared,
+    /// single pages, and values spanning many pages.
+    #[test]
+    fn purging_leaves_no_residue_for_random_layouts() {
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for round in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            for n in 0..24 {
+                let copies = [1, 5, 60, 200, 700][usize::try_from(next(5)).unwrap()]
+                    + usize::try_from(next(9)).unwrap();
+                let (source, marker) = if next(2) == 0 {
+                    ("gone", "REMOVEDTEXT")
+                } else {
+                    ("kept", "KEPTTEXT")
+                };
+                put_marked(&store, &format!("k{n}"), source, marker, copies);
+            }
+            store.purge_source("gone").unwrap();
+            assert!(!on_disk(&store, "REMOVEDTEXT"), "round {round}");
+            assert!(on_disk(&store, "KEPTTEXT"), "round {round}");
+        }
+    }
+
+    #[test]
+    fn the_session_cap_warning_is_stored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut trail = store.start_session(None).unwrap();
+        let event = store
+            .record_session_event(NewSessionEvent {
+                kind: "note".to_string(),
+                ..NewSessionEvent::default()
+            })
+            .unwrap();
+        trail.events = (1..=1_000)
+            .map(|sequence| SessionEvent {
+                sequence,
+                ..event.clone()
+            })
+            .collect();
+        {
+            let bytes = serde_json::to_vec(&trail).unwrap();
+            let db = store.open_database().unwrap();
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(SESSIONS)
+                .unwrap()
+                .insert(trail.session_id.as_str(), bytes.as_slice())
+                .unwrap();
+            write.commit().unwrap();
+        }
+        for _ in 0..3 {
+            store
+                .record_session_event(NewSessionEvent {
+                    kind: "note".to_string(),
+                    ..NewSessionEvent::default()
+                })
+                .unwrap();
+        }
+        let trail = store.get_session(None).unwrap().unwrap();
+        assert_eq!(trail.events.len(), 1_000);
+        assert_eq!(trail.events.last().unwrap().sequence, 1_003);
+        assert_eq!(trail.warnings.len(), 1, "{:?}", trail.warnings);
+    }
+
+    #[test]
+    fn a_schema_reset_keeps_the_retention_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = StorageBudget {
+            max_payload_bytes: Some(1_000_000),
+            max_age_seconds: Some(3_600),
+            ..StorageBudget::default()
+        };
+        for policy in [serde_json::to_vec(&budget).unwrap(), b"not json".to_vec()] {
+            {
+                let store = Store::open(dir.path()).unwrap();
+                put_marked(&store, "old", "s", "REMOVEDTEXT", 100);
+                store
+                    .update_state(|state| {
+                        for (key, value) in [
+                            (STORE_SCHEMA_KEY, b"prog.store.older".as_slice()),
+                            (STORAGE_BUDGET_KEY, policy.as_slice()),
+                        ] {
+                            state.insert(key, value).map_err(CoreError::storage)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let store = Store::open_silently(dir.path()).unwrap();
+            assert!(store.read_entry("old").unwrap().is_none());
+            let kept = store.storage_budget().unwrap();
+            if policy.starts_with(b"{") {
+                assert_eq!(kept.max_payload_bytes, Some(1_000_000));
+                assert_eq!(kept.max_age_seconds, Some(3_600));
+            } else {
+                assert_eq!(kept.max_payload_bytes, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_lock_left_by_a_killed_process_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.lock");
+        fs::write(&path, b"").unwrap();
+        let started = std::time::Instant::now();
+        drop(ProfileLock::acquire(&path).unwrap());
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // A live holder still excludes everyone else.
+        let held = ProfileLock::acquire(&path).unwrap();
+        assert_eq!(
+            ProfileLock::acquire(&path).err().unwrap().kind(),
+            "storage_busy"
+        );
+        drop(held);
+        ProfileLock::acquire(&path).unwrap();
+    }
+
+    /// A waiter can open the lock file just before its owner removes it. The
+    /// lock it then gets is on a removed file and must not count.
+    #[test]
+    fn a_lock_on_a_removed_file_is_not_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.lock");
+        let open = || {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let waiter = open();
+        fs::remove_file(&path).unwrap();
+        assert!(ProfileLock::claim(waiter, &path).unwrap().is_none());
+
+        let waiter = open();
+        fs::remove_file(&path).unwrap();
+        let _owner = ProfileLock::acquire(&path).unwrap();
+        assert!(ProfileLock::claim(waiter, &path).unwrap().is_none());
+        assert!(ProfileLock::claim(open(), &path).unwrap().is_none());
+    }
+
+    #[test]
+    fn profile_locks_exclude_each_other_while_the_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.lock");
+        let inside = std::sync::atomic::AtomicUsize::new(0);
+        let order = std::sync::atomic::Ordering::SeqCst;
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..400 {
+                        let Ok(lock) = ProfileLock::acquire(&path) else {
+                            continue;
+                        };
+                        assert_eq!(inside.fetch_add(1, order), 0);
+                        for _ in 0..20 {
+                            thread::yield_now();
+                        }
+                        inside.fetch_sub(1, order);
+                        drop(lock);
+                    }
+                });
+            }
+        });
     }
 }
