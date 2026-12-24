@@ -1213,18 +1213,22 @@ sys.stdout.write(data.decode() + "exit=%d\n" % status)
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// Counts the signals it gets and reports each one.
+/// Counts the signals it gets and reports each one. A signal may arrive while
+/// the line before is still being written, where Python refuses a second
+/// `print`.
 const SIGNAL_TOOL: &str = r#"#!/usr/bin/env python3
-import signal, sys, time
+import os, signal, sys, time
 seen = []
+def say(line):
+    os.write(1, (line + "\n").encode())
 def report(number, frame):
     seen.append(signal.Signals(number).name)
-    print("got " + " ".join(seen), flush=True)
+    say("got " + " ".join(seen))
     if number == signal.SIGTERM:
         sys.exit(9)
 for name in ("SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM", "SIGHUP", "SIGTERM"):
     signal.signal(getattr(signal, name), report)
-print("ready", flush=True)
+say("ready")
 while True:
     time.sleep(1)
 "#;
