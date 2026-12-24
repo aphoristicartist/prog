@@ -11,6 +11,8 @@ Upgrade notes:
   may not be comparable with earlier ones. Source results cached by an earlier
   version are fetched again. Existing cursors keep working.
 - `HEAD` and `OPTIONS` operations now need `--yes`; only `GET` is a proven read.
+- If you installed shims by hand, run `prog shim install` again to get the new
+  `node` shim. The Claude Code and Codex hooks do this themselves.
 
 Verdicts:
 
@@ -89,7 +91,8 @@ Sources:
   All of it is stored up to the byte limit and can be searched.
 - Fix: `prog call --pages` reported `no_more` when a page failed. It now reports
   `fetch_failed`, `page_error`, or `unresolved`. Relative `Link` targets are
-  followed, and `--page-url` continues a chain.
+  followed, and `--page-url` continues a chain. The suggested next action has
+  the kind `call` with a ready `argv`; it was `call_url` with only a URL.
 - Fix: `source add-http` and `add-cli` accept `{name}` placeholders, which
   become required arguments. Encoded query values are sent once-encoded.
 - New: OpenAPI import reads YAML and Swagger 2.0, follows `$ref`, and sends
@@ -98,7 +101,8 @@ Sources:
   `--base-url` or `--command-base`.
 - New: MCP servers can be reached by URL (Streamable HTTP, client only), with
   credentials from environment variables only. MCP prompts and resource
-  templates are callable.
+  templates are callable. Provenance shows `<configured argument>` for the
+  arguments of a server, and such a capture now counts as complete.
 - New: `refresh_after_seconds` in a cache policy is honored.
 
 Store and CLI:
@@ -110,11 +114,13 @@ Store and CLI:
 - Fix: a killed process no longer leaves a profile locked, `--dir .` keeps the
   directory's permissions, a file mode change counts as a workspace change, and
   `prog … | head` no longer panics.
+- Fix: `uninstall.sh` keeps a skill that another integration still uses.
 - New: `prog session obligation-add … -- cargo test --all` takes the expected
   command as written.
 
-Library: `call_url`, `import_mcp_schemas`, `refine_with_examples`, and
-`import_from_file` were unused and are removed. `rmcp` is 3.16, which clears
+Library: `import_mcp_schemas`, `refine_with_examples`, and `import_from_file`
+were unused and are removed, and some public signatures and struct fields
+changed. `rmcp` is 3.16, which clears
 the two ignored advisories, and `serde_json` and `url` are updated for
 RUSTSEC-2026-0649, -0650, -0659, and -0592.
 

@@ -7,7 +7,7 @@
 #
 # - `auth*`: rmcp's OAuth client. prog reads credentials only from environment
 #   variables named in the source profile.
-# - `*reqwest*`: rmcp's bundled HTTP client. prog sends MCP requests with its
+# - `*reqwest*`, `*unix-socket*`: rmcp's bundled HTTP clients. prog sends MCP requests with its
 #   own client, which applies its redirect, size, and time limits.
 # - `server*`: prog is never an MCP server.
 #
@@ -28,10 +28,10 @@ if [ -z "$version" ]; then
     exit 1
 fi
 
-forbidden="$(printf '%s\n' "$tree" | grep -oE 'rmcp feature "(auth[^"]*|[^"]*reqwest[^"]*|server[^"]*)"' | sort -u || true)"
+forbidden="$(printf '%s\n' "$tree" | grep -oE 'rmcp feature "(auth[^"]*|[^"]*reqwest[^"]*|[^"]*unix-socket[^"]*|server[^"]*)"' | sort -u || true)"
 if [ -n "$forbidden" ]; then
     printf 'check-rmcp-features: features prog must not use are enabled:\n%s\n' "$forbidden" >&2
     exit 1
 fi
 
-printf 'check-rmcp-features: rmcp %s without its OAuth, bundled HTTP client, or server features\n' "$version"
+printf 'check-rmcp-features: rmcp %s without its OAuth, bundled HTTP clients, or server features\n' "$version"
