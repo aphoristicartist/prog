@@ -496,3 +496,178 @@ fn a_report_recipe_with_wrong_totals_is_not_proof() {
         .recipe(&["deno-test"], &["test"], &fixed, ok, 0)
         .is("fixed", "adds");
 }
+
+/// A failure outside every test case, tags with a namespace prefix, and
+/// entities prog does not expand: none of them hides a failure.
+#[test]
+fn a_junit_file_with_unusual_markup_is_never_clean_by_mistake() {
+    let entities = r#"<!DOCTYPE t [<!ENTITY bad "<testcase name='t'><failure/></testcase>">]>"#;
+    let long = format!("<!DOCTYPE t [<!-- {} -->]>", "x".repeat(8_000));
+    let ok = r#"<testsuite name="a"><testcase name="u"/></testsuite>"#;
+    let failed = r#"<testsuite name="a"><testcase name="t"><failure/></testcase></testsuite>"#;
+    let with =
+        |inner: &str| format!(r#"<testsuite name="a"><testcase name="u"/>{inner}</testsuite>"#);
+    let prefixed = |report: &str| {
+        let report = report.replace("</", "</j:").replace('<', "<j:");
+        report
+            .replace("<j:/j:", "</j:")
+            .replacen(" name", " xmlns:j=\"x\" name", 1)
+    };
+    for (report, verdict, text) in [
+        (
+            with(r#"<error message="setup died">x</error>"#),
+            "not_proven",
+            "outside its test cases",
+        ),
+        (with("<failure/>"), "not_proven", "outside its test cases"),
+        (
+            format!("<testsuites><error/>{ok}</testsuites>"),
+            "not_proven",
+            "outside its test cases",
+        ),
+        (with("<system-err>error</system-err>"), "clean", "1 passed"),
+        (prefixed(failed), "failing", "0 passed, 1 failed"),
+        (prefixed(ok), "clean", "1 passed, 0 failed"),
+        (
+            format!("<?xml version=\"1.0\"?>{}", prefixed(failed)),
+            "failing",
+            "1 failed",
+        ),
+        (format!("{entities}{ok}"), "not_proven", "entities"),
+        (
+            format!("{entities}{}", with("&bad;")),
+            "not_proven",
+            "entities",
+        ),
+        (format!("{entities}{failed}"), "failing", "1 failed"),
+        (format!("{long}{failed}"), "failing", "1 failed"),
+        (format!("<!DOCTYPE testsuite>{ok}"), "clean", "1 passed"),
+    ] {
+        let observed = Runner::new("pytest");
+        let file = observed.project().join("report.xml");
+        fs::write(&file, &report).unwrap();
+        observed.prog(&["observe", "--file", file.to_str().unwrap()]);
+        let receipt = observed.receipt();
+        assert_eq!(receipt.verdict, verdict, "{report}: {}", receipt.text);
+        receipt.is(verdict, text);
+    }
+}
+
+/// Two tests may share every name a report gives them. Deleting the failing
+/// one leaves its twin, which proves nothing.
+#[test]
+fn a_same_named_case_never_stands_in_for_the_failing_one() {
+    let failing: Cases<'_> = &[("adds", "passed"), ("adds", "failed"), ("muls", "passed")];
+    let deno_ok = "ok | 3 passed | 0 failed (9ms)\n";
+    for (now, verdict, text) in [
+        (
+            &[("adds", "passed"), ("muls", "passed")][..],
+            "not_proven",
+            "the test population shrank",
+        ),
+        // Another new test hides the smaller count.
+        (
+            &[("adds", "passed"), ("muls", "passed"), ("subs", "passed")],
+            "not_proven",
+            "baseline-failing tests did not run again",
+        ),
+        (
+            &[("adds", "passed"), ("adds", "passed"), ("muls", "passed")],
+            "fixed",
+            "adds [2 tests with this title]",
+        ),
+        (
+            &[("adds", "passed"), ("adds", "skipped"), ("muls", "passed")],
+            "not_proven",
+            "NOT PROVEN",
+        ),
+    ] {
+        let bun = Runner::new("bun");
+        let source = "test('adds', f); test('adds', g); test('muls', f); test('subs', f);";
+        fs::write(bun.project().join("a.test.ts"), source).unwrap();
+        bun.recipe(&["bun-test"], &["test"], &bun_junit(failing), "", 1)
+            .is(
+                "failing",
+                "2 passed, 1 failed: a.test.ts > d > adds [2 tests with this title]",
+            );
+        bun.recipe(&["bun-test"], &["test"], &bun_junit(now), "", 0)
+            .is(verdict, text);
+
+        let deno = Runner::new("deno");
+        let report = |cases| junit("./a_test.ts", cases);
+        deno.recipe(&["deno-test"], &["test"], &report(failing), "", 1);
+        deno.recipe(&["deno-test"], &["test"], &report(now), deno_ok, 0)
+            .is(verdict, text);
+    }
+
+    // Both failed, and both pass now.
+    let bun = Runner::new("bun");
+    fs::write(bun.project().join("a.test.ts"), "test('adds', f);").unwrap();
+    for (status, code, verdict, text) in [
+        ("failed", 1, "failing", "0 passed, 2 failed"),
+        ("passed", 0, "fixed", "2 passed, 0 failed"),
+    ] {
+        let report = bun_junit(&[("adds", status), ("adds", status)]);
+        bun.recipe(&["bun-test"], &["test"], &report, "", code)
+            .is(verdict, text);
+    }
+}
+
+/// Playwright names the project only in the suite's `hostname`.
+#[test]
+fn a_playwright_project_never_stands_in_for_another() {
+    let report = |projects: &[(&str, &str)]| {
+        let mut out = String::from("<testsuites id=\"\" name=\"\">\n");
+        for (project, status) in projects {
+            let (failures, failure) = match *status {
+                "failed" => (
+                    1,
+                    "<failure message=\"boom\" type=\"FAILURE\">boom</failure>",
+                ),
+                _ => (0, ""),
+            };
+            out.push_str(&format!(
+                "<testsuite name=\"a.spec.ts\" hostname=\"{project}\" tests=\"1\" failures=\"{failures}\">\n<testcase name=\"buys\" classname=\"a.spec.ts\" time=\"0.2\">{failure}</testcase>\n</testsuite>\n"
+            ));
+        }
+        out + "</testsuites>\n"
+    };
+    for (now, verdict, text) in [
+        (
+            &[("firefox", "passed")][..],
+            "not_proven",
+            "the test population shrank",
+        ),
+        (
+            &[("firefox", "passed"), ("webkit", "passed")],
+            "not_proven",
+            "baseline-failing tests did not run again",
+        ),
+        (
+            &[("chromium", "passed"), ("firefox", "passed")],
+            "fixed",
+            "fixed: [chromium] a.spec.ts > buys",
+        ),
+    ] {
+        let playwright = Runner::new("playwright");
+        let before = report(&[("chromium", "failed"), ("firefox", "passed")]);
+        playwright
+            .recipe(
+                &["playwright"],
+                &["test"],
+                &before,
+                "  1 failed\n  1 passed (1.2s)\n",
+                1,
+            )
+            .is("failing", "1 passed, 1 failed: [chromium] a.spec.ts > buys");
+        playwright
+            .recipe(
+                &["playwright"],
+                &["test"],
+                &report(now),
+                "  2 passed (1.2s)\n",
+                0,
+            )
+            .is(verdict, text);
+    }
+}

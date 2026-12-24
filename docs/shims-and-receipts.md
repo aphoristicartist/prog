@@ -172,7 +172,18 @@ delta's absence proof, including the test-population rule in
 [delta.md](delta.md): a clean rerun after deleting, skipping, or ignoring the
 failing test is `not_proven`. A run in which a test binary started and never
 finished its report is `not_proven` too, even with exit 0 and no earlier
-failure. On a real Rust project the receipts above were
+failure. So is a package script whose results prog could not read to the end
+(output cut off, or more than 10,000 lines) when its command can hide a failing
+exit code (`jest || true`) or was not printed. A run whose exit code prog can
+trust stays `clean` at any length.
+
+`clean` means that the command exited 0 and that prog read no failure in its
+output. It does not mean that prog read any test results. A command prog does
+not recognize (`make test`, `sh -c "pytest || true"`) can print a failed test,
+exit 0, and still be `clean`. Only a receipt that counts tests (`2 passed, 0
+failed`) says that results were read.
+
+On a real Rust project the receipts above were
 208–287 bytes; the envelopes for the same runs were 8.6–13 KB.
 
 ### Failures stay open

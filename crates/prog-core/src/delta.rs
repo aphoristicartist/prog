@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde_json::Value;
 
@@ -86,6 +89,45 @@ fn inside_container(id: &str) -> Option<String> {
         .then(|| format!("{id} > "))
 }
 
+/// The name that test cases share when pytest or Go tells them apart only by a
+/// number: `test_p[cfg1]` and `test_p[cfg2]`, `TestP/x`, and `TestP/x#01`. The
+/// number is the case's position, so it says nothing about which case it is.
+fn numbered_name(id: &str) -> Option<String> {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|ch| ch.is_ascii_digit());
+    let (prefix, cases, separator) = if let Some((_, test)) = id.split_once(".py::") {
+        let start = id.len() - test.len() + test.find('[')? + 1;
+        (&id[..start], id[start..].strip_suffix(']')?, '-')
+    } else if id.contains(char::is_whitespace) {
+        return None;
+    } else {
+        let names = [".Test", ".Fuzz"];
+        let test = names.iter().filter_map(|name| id.find(name)).min()?;
+        let start = test + id[test..].find('/')? + 1;
+        (&id[..start], &id[start..], '/')
+    };
+    let mut name = prefix.to_string();
+    for (index, part) in cases.split(separator).enumerate() {
+        if index > 0 {
+            name.push(separator);
+        }
+        let stem = part.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        match part.rsplit_once('#') {
+            Some((stem, number)) if separator == '/' && is_number(number) => name.push_str(stem),
+            // A plain number is the parameter's own value. No id holds a NUL.
+            _ if separator == '-'
+                && !stem.is_empty()
+                && stem.len() < part.len()
+                && part.parse::<f64>().is_err() =>
+            {
+                name.push_str(stem);
+                name.push('\0');
+            }
+            _ => name.push_str(part),
+        }
+    }
+    Some(name)
+}
+
 /// A test id as people read it: without a build hash, and an unimportable
 /// unittest module by its own name.
 pub(crate) fn displayed_test_id(id: &str) -> String {
@@ -171,32 +213,64 @@ impl TestPopulation {
         })
     }
 
-    /// The status this run gives a test the `baseline` recorded as `id`.
+    /// This run as a rerun of `baseline`.
+    pub fn compared_with<'a>(&'a self, baseline: &'a Self) -> Rerun<'a> {
+        Rerun {
+            run: self,
+            baseline,
+            shorter: OnceCell::new(),
+        }
+    }
+
+    /// Whether passing tests are listed by name (verbose output), so a test
+    /// missing from this population was not run rather than merely unnamed.
+    pub(crate) fn names_passing_tests(&self) -> bool {
+        self.tests.values().any(|status| status == "passed")
+    }
+}
+
+/// A run compared with an earlier one of the same tests.
+pub struct Rerun<'a> {
+    run: &'a TestPopulation,
+    baseline: &'a TestPopulation,
+    shorter: OnceCell<BTreeSet<String>>,
+}
+
+impl<'a> Rerun<'a> {
+    /// The status this run gives a test the baseline recorded as `id`.
+    /// A pass under a number that may have moved to another case is no pass.
     /// A file or module that could not be imported is no test: it passed when
-    /// a test inside it did.
+    /// a test inside it did, as often as the file ran before.
     /// A title that several tests share now stands for the earlier ones when
     /// there are no fewer of them.
     /// When Cargo rebuilt `tests/it.rs` under another hash (a dependency
     /// changed), it is the same binary only if the baseline selected one
     /// package and exactly one binary here has that name.
-    pub fn status_of(&self, id: &str, baseline: &Self) -> Option<&str> {
-        if let Some(status) = self.tests.get(id) {
+    pub fn status_of(&self, id: &str) -> Option<&'a str> {
+        let (run, baseline) = (self.run, self.baseline);
+        if let Some(status) = run.tests.get(id) {
+            if status == "passed"
+                && numbered_name(id).is_some_and(|name| self.shorter().contains(&name))
+            {
+                return Some("renumbered");
+            }
             return Some(status);
         }
+        let (title, before) = split_repeated_title(id);
         if baseline
             .tests
             .get(id)
             .is_some_and(|status| status == "error")
-            && let Some(inside) = inside_container(id)
-            && self
-                .tests
-                .iter()
-                .any(|(test, status)| status == "passed" && test.starts_with(&inside))
+            && let Some(inside) = inside_container(title)
+            && run.tests.iter().any(|(test, status)| {
+                status == "passed"
+                    && test.starts_with(&inside)
+                    && split_repeated_title(test).1 >= before
+            })
         {
             return Some("passed");
         }
-        let (title, before) = split_repeated_title(id);
-        if let Some((_, status)) = self.tests.iter().find(|(other, _)| {
+        if let Some((_, status)) = run.tests.iter().find(|(other, _)| {
             let (other, now) = split_repeated_title(other);
             now > 1 && other == title && now >= before
         }) {
@@ -209,7 +283,7 @@ impl TestPopulation {
         let target = wanted.split_once(' ')?.0;
         let mut builds = BTreeSet::new();
         let mut status = None;
-        for (candidate, found) in &self.tests {
+        for (candidate, found) in &run.tests {
             let Some(name) = without_build_hash(candidate) else {
                 continue;
             };
@@ -223,10 +297,15 @@ impl TestPopulation {
         (builds.len() == 1).then_some(status).flatten()
     }
 
-    /// Whether passing tests are listed by name (verbose output), so a test
-    /// missing from this population was not run rather than merely unnamed.
-    pub(crate) fn names_passing_tests(&self) -> bool {
-        self.tests.values().any(|status| status == "passed")
+    /// The shared names of numbered cases that lost at least one case. Deleting
+    /// `cfg1` turns `cfg2` into `cfg1`, so a pass there may be another case's.
+    fn shorter(&self) -> &BTreeSet<String> {
+        self.shorter.get_or_init(|| {
+            let gone = self.baseline.tests.keys();
+            gone.filter(|id| !self.run.tests.contains_key(*id))
+                .filter_map(|id| numbered_name(id))
+                .collect()
+        })
     }
 }
 
@@ -270,6 +349,7 @@ pub fn test_population_reasons(
             "the baseline names {named_failing} of its {failing} failing tests, so the rest cannot be matched to a later pass; rerun verbosely"
         ));
     }
+    let rerun = subject.compared_with(baseline);
     let mut narrowed = Vec::new();
     let mut unnamed = Vec::new();
     for (test, status) in &baseline.tests {
@@ -277,7 +357,7 @@ pub fn test_population_reasons(
             continue;
         }
         let shown = displayed_test_id(test);
-        match subject.status_of(test, baseline) {
+        match rerun.status_of(test) {
             Some("passed" | "failed" | "error") => {}
             Some(other) => narrowed.push(format!("{shown} ({other})")),
             None if subject.names_passing_tests() => narrowed.push(format!("{shown} (missing)")),
@@ -1028,7 +1108,8 @@ mod tests {
             let before = population(&[(file, "error")]);
             let status = |id: &str, status: &str| {
                 population(&[(id, status)])
-                    .status_of(file, &before)
+                    .compared_with(&before)
+                    .status_of(file)
                     .map(ToOwned::to_owned)
             };
             assert_eq!(
@@ -1042,8 +1123,66 @@ mod tests {
             // A failing test is not a container.
             let failed = population(&[(file, "failed")]);
             assert_eq!(
-                population(&[(inside, "passed")]).status_of(file, &failed),
+                population(&[(inside, "passed")])
+                    .compared_with(&failed)
+                    .status_of(file),
                 None
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_that_moved_to_another_case_is_no_pass() {
+        let population = |tests: &[&str], status: &str| TestPopulation {
+            tests: tests
+                .iter()
+                .map(|id| ((*id).to_string(), status.to_string()))
+                .collect(),
+            ..TestPopulation::default()
+        };
+        for (id, gone, moved) in [
+            ("t.py::p[cfg1]", "t.py::p[cfg2]", true),
+            ("t.py::p[1_0]", "t.py::p[1_1]", true),
+            ("t.py::p[a-b-cfg1]", "t.py::p[a-b-cfg10]", true),
+            ("t.py::p[x0-cfg1]", "t.py::p[x1-cfg0]", true),
+            ("t.py::p[cfg1-a]", "t.py::p[cfg2-b]", false),
+            ("t.py::p[cfg1]", "t.py::p[key2]", false),
+            ("t.py::p[cfg1]", "t.py::q[cfg2]", false),
+            // Values, not positions.
+            ("t.py::p[1]", "t.py::p[2]", false),
+            ("t.py::p[1.5]", "t.py::p[1.7]", false),
+            ("t.py::p[ab]", "t.py::p[ac]", false),
+            ("t.py::p", "t.py::p2", false),
+            ("ex/a.TestP/x#01", "ex/a.TestP/x#02", true),
+            ("ex/a.TestP/x", "ex/a.TestP/x#01", true),
+            ("ex/a.TestP/x#01", "ex/a.TestP/x", true),
+            ("ex/a.TestP/x#01/sub", "ex/a.TestP/x#02/sub", true),
+            ("ex/a.FuzzP/seed#0", "ex/a.FuzzP/seed#1", true),
+            ("ex/a.TestP/x#01", "ex/a.TestP/x#01/sub", false),
+            ("ex/a.TestP/x#01", "ex/a.TestP/y#02", false),
+            ("ex/a.TestP/x#01", "ex/b.TestP/x#02", false),
+            ("ex/a.TestP", "ex/a.TestP/x#02", false),
+            ("a.test.js > adds #1", "a.test.js > adds #2", false),
+        ] {
+            let before = population(&[id, gone], "failed");
+            let rerun = population(&[id], "passed");
+            let expected = if moved { "renumbered" } else { "passed" };
+            assert_eq!(
+                rerun.compared_with(&before).status_of(id),
+                Some(expected),
+                "{id} {gone}"
+            );
+            let all = population(&[id, gone], "passed");
+            assert_eq!(
+                all.compared_with(&before).status_of(id),
+                Some("passed"),
+                "{id} {gone}"
+            );
+            let failing = population(&[id], "failed");
+            assert_eq!(
+                failing.compared_with(&before).status_of(id),
+                Some("failed"),
+                "{id}"
             );
         }
     }

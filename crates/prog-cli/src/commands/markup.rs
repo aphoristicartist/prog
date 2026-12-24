@@ -6,6 +6,8 @@
 //! and processing instructions, so text that merely looks like markup is
 //! never mistaken for it.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
 /// Failure text kept per case in the parsed view. The full text always stays
@@ -57,11 +59,17 @@ pub(crate) struct Span<'a> {
 pub(crate) struct Scanner<'a> {
     text: &'a str,
     offset: usize,
+    /// A declaration read so far defines entities of its own.
+    entities: bool,
 }
 
 impl<'a> Scanner<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
-        Self { text, offset: 0 }
+        Self {
+            text,
+            offset: 0,
+            entities: false,
+        }
     }
 
     fn span(&mut self, token: Token<'a>, end: usize) -> Option<Span<'a>> {
@@ -100,7 +108,9 @@ impl<'a> Iterator for Scanner<'a> {
             } else if rest.starts_with("<?") {
                 Some(rest.find("?>").map(|end| end + 2))
             } else if rest.starts_with("<!") {
-                Some(declaration_end(rest))
+                let end = declaration_end(rest);
+                self.entities |= rest[..end.unwrap_or(rest.len())].contains("<!ENTITY");
+                Some(end)
             } else {
                 None
             };
@@ -340,6 +350,8 @@ struct Case<'a> {
     flaky: bool,
     /// Open elements below the case; only its direct children decide.
     path: Vec<&'a str>,
+    /// How many of them have each name.
+    open: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Case<'a> {
@@ -352,7 +364,29 @@ impl<'a> Case<'a> {
             skipped: false,
             flaky: false,
             path: Vec::new(),
+            open: BTreeMap::new(),
         }
+    }
+
+    fn open(&mut self, name: &'a str) {
+        self.path.push(name);
+        *self.open.entry(name).or_default() += 1;
+    }
+
+    /// Close the innermost element of this name, and what is open inside it.
+    fn close(&mut self, name: &str) -> bool {
+        if self.open.get(name).is_none_or(|count| *count == 0) {
+            return false;
+        }
+        while let Some(inner) = self.path.pop() {
+            if let Some(count) = self.open.get_mut(inner) {
+                *count -= 1;
+            }
+            if inner == name {
+                break;
+            }
+        }
+        true
     }
 
     fn child(&mut self, name: &str, attributes: &str) {
@@ -428,6 +462,15 @@ impl<'a> Case<'a> {
     }
 }
 
+/// Whether the first element is a JUnit suite, with or without a namespace.
+pub(crate) fn has_junit_root(text: &str) -> bool {
+    let root = Scanner::new(text).find_map(|span| match span.token {
+        Token::Open { name, .. } => Some(local(name)),
+        _ => None,
+    });
+    matches!(root, Some("testsuites" | "testsuite"))
+}
+
 /// Parse the test cases of a JUnit report. A case the document ends inside is
 /// `incomplete`, never `passed`.
 pub(crate) fn parse_junit(text: &str) -> JunitReport {
@@ -435,10 +478,12 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
     let mut cases = Vec::new();
     let mut open: Option<Case<'_>> = None;
     let mut suites = 0usize;
+    let mut failure_outside = false;
     let mut cut_off = false;
     let mut declared: Option<(u64, u64)> = None;
     let mut root_declares = false;
-    for Span { token, start, end } in Scanner::new(text) {
+    let mut scanner = Scanner::new(text);
+    for Span { token, start, end } in scanner.by_ref() {
         match token {
             Token::Open {
                 name,
@@ -450,7 +495,7 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
                         case.child(name, attributes);
                     }
                     if !self_closing {
-                        case.path.push(name);
+                        case.open(name);
                     }
                     continue;
                 }
@@ -478,14 +523,14 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
                             suites += 1;
                         }
                     }
+                    "error" | "failure" => failure_outside = true,
                     _ => {}
                 }
             }
             Token::Close { name } => {
                 if let Some(case) = open.as_mut() {
-                    if let Some(position) = case.path.iter().rposition(|open| *open == name) {
-                        case.path.truncate(position);
-                    } else if local(name) == "testcase"
+                    if !case.close(name)
+                        && local(name) == "testcase"
                         && let Some(case) = open.take()
                     {
                         cases.push(case.finish(end, true, &lines));
@@ -521,6 +566,13 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
                 .to_string(),
         );
     }
+    if failure_outside {
+        warnings.push("the JUnit report has a failure outside its test cases".to_string());
+    }
+    if scanner.entities {
+        warnings
+            .push("the JUnit report defines XML entities, which prog does not expand".to_string());
+    }
     if let Some((tests, failing)) = declared {
         let parsed = cases.len() as u64;
         if tests != parsed {
@@ -546,6 +598,39 @@ pub(crate) fn parse_junit(text: &str) -> JunitReport {
         cases,
         counts,
         warnings,
+    }
+}
+
+/// Playwright writes the project of a test only as the `hostname` of its
+/// suite. Other tools write the machine's name there.
+pub(crate) fn name_playwright_projects(payload: &mut Value, text: &str) {
+    let mut suites = Vec::new();
+    let mut projects = Vec::new();
+    for Span { token, .. } in Scanner::new(text) {
+        match token {
+            Token::Open {
+                name,
+                attributes,
+                self_closing,
+            } => match local(name) {
+                "testsuites" | "testsuite" if !self_closing => {
+                    suites.push(attribute(attributes, "hostname").filter(|name| !name.is_empty()));
+                }
+                "testcase" => projects.push(suites.iter().rev().flatten().next().cloned()),
+                _ => {}
+            },
+            Token::Close { name } if matches!(local(name), "testsuites" | "testsuite") => {
+                suites.pop();
+            }
+            _ => {}
+        }
+    }
+    let cases = payload.get_mut("testcases").and_then(Value::as_array_mut);
+    let cases = cases.filter(|cases| cases.len() == projects.len());
+    for (case, project) in cases.into_iter().flatten().zip(projects) {
+        if let Some(project) = project {
+            case["project"] = json!(project);
+        }
     }
 }
 
@@ -807,6 +892,20 @@ fn hunk_counts(header: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmatched_elements_in_a_case_are_read_in_one_pass() {
+        let started = std::time::Instant::now();
+        let text = format!(
+            "<testsuite><testcase name=\"a\">{}{}<failure/></a></testcase></testsuite>",
+            "<a>".repeat(400_000),
+            "</b>".repeat(400_000),
+        );
+        // The unclosed elements hide the end of the case.
+        let report = parse_junit(&text);
+        assert_eq!(report.cases.len(), 1);
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn line_numbers_are_exact_at_line_starts() {

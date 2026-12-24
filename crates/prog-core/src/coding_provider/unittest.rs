@@ -333,6 +333,8 @@ enum Pending {
 #[derive(Default)]
 struct Parsed {
     records: BTreeMap<String, Record>,
+    /// Tests whose line was cut before their result.
+    started: Vec<String>,
     ran: Vec<u64>,
     outcomes: Vec<(Outcome, Summary)>,
     verbose_lines: bool,
@@ -433,6 +435,7 @@ fn parse(lines: &[InputLine<'_>]) -> Parsed {
                 && rest.is_empty()
             {
                 parsed.verbose_lines = true;
+                parsed.started.push(id.clone());
                 pending = Some(Pending::Subtests(id));
             }
             continue;
@@ -512,7 +515,12 @@ pub(super) fn normalize(
     let verbose = invocation.verbose || parsed.verbose_lines;
     let summary = (parsed.ran.len() == 1 && parsed.outcomes.len() == 1)
         .then(|| (parsed.ran[0], parsed.outcomes[0].0, parsed.outcomes[0].1));
-    let accounted = verbose && summary.is_some_and(|(ran, _, _)| parsed.tests() == ran);
+    let accounted = verbose
+        && summary.is_some_and(|(ran, _, _)| parsed.tests() == ran)
+        && parsed
+            .started
+            .iter()
+            .all(|id| parsed.records.contains_key(id));
     let failed_run = summary.is_some_and(|(_, outcome, _)| outcome == Outcome::Failed)
         || parsed
             .records

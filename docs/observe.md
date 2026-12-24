@@ -161,7 +161,9 @@ prog observe --file ./change.diff --mime text/x-diff --name patch
 `prog receipt` reports a JUnit report with failed cases, or a SARIF report with
 errors, as `failing`. A JUnit report that is cut off, or whose stated totals
 disagree with the cases it lists, is `not_proven`: the missing results may hold
-a failure. The reason is in the payload at `/report/incomplete`.
+a failure. So is one with a `<failure>` or `<error>` outside its cases, and one
+that defines XML entities, which prog never expands. The reason is in the
+payload at `/report/incomplete`.
 
 These formats are indexed into bounded structured previews while preserving
 cursor-backed source lines. Exact expansion is available through text line paths

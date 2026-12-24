@@ -294,15 +294,16 @@ fn package_line(text: &str) -> Option<(PackageResult, &str, &str)> {
     if text.starts_with(char::is_whitespace) {
         return None;
     }
-    let mut parts = text.split_whitespace();
-    let result = match parts.next()? {
+    // A test that prints `ok  done` prints no tab after it.
+    let (result, line) = text.split_once('\t')?;
+    let result = match result.trim_end_matches(' ') {
         "ok" => PackageResult::Ok,
         "FAIL" => PackageResult::Failed,
         "?" => PackageResult::NoTestFiles,
         _ => return None,
     };
-    let package = parts.next()?;
-    let rest = text.split_once(package).map_or("", |(_, rest)| rest).trim();
+    let package = line.split_whitespace().next()?;
+    let rest = line.split_once(package).map_or("", |(_, rest)| rest).trim();
     if package.starts_with('[') || rest.is_empty() && result != PackageResult::Failed {
         return None;
     }

@@ -71,8 +71,9 @@ impl OpenFailure {
     /// A merged record also holds tests and files of another run than the one
     /// the proof is about, so each is checked by name.
     fn is_settled(&self, baseline: &TestPopulation, run: &FinishedRun<'_>) -> bool {
+        let rerun = run.tests.map(|tests| tests.compared_with(baseline));
         self.tests.iter().all(|test| {
-            let status = run.tests.and_then(|tests| tests.status_of(test, baseline));
+            let status = rerun.as_ref().and_then(|rerun| rerun.status_of(test));
             fails(status) || status == Some("passed")
         }) && !self.lost_a_source(run)
     }
@@ -87,7 +88,8 @@ impl OpenFailure {
     /// is no longer open. `baseline` is the failing run's own population.
     fn after(mut self, baseline: &TestPopulation, run: &FinishedRun<'_>) -> Option<Self> {
         self.runs = self.runs.saturating_add(1);
-        let after = |test: &String| run.tests?.status_of(test, baseline);
+        let rerun = run.tests.map(|tests| tests.compared_with(baseline));
+        let after = |test: &String| rerun.as_ref()?.status_of(test);
         // The newest run that still fails these tests keeps them open.
         if run.failed
             && !self.tests.is_empty()

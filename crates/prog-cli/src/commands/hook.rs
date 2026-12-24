@@ -11,7 +11,7 @@
 //! Every unexpected condition fails open: no output, exit 0.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     io::{Read, Write},
 };
@@ -711,9 +711,9 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
     // named: otherwise a narrower rerun would clear them (#303).
     let open_failures = judged_test
         .map(|judged| {
-            // Each open failure with the run it is from: a rebuilt test binary
-            // or an importable file does not repeat its id.
-            let mut failing = BTreeMap::<String, std::rc::Rc<TestPopulation>>::new();
+            // The open failures of each run: a rebuilt test binary or an
+            // importable file does not repeat its id.
+            let mut failing = Vec::<(TestPopulation, BTreeSet<String>)>::new();
             for (_, payload, kind) in runs[judged..].iter().rev() {
                 if *kind != RunKind::Test {
                     continue;
@@ -721,15 +721,23 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
                 let Some(population) = TestPopulation::from_payload(payload.as_value()) else {
                     continue;
                 };
-                let population = std::rc::Rc::new(population);
-                failing.retain(|id, origin| population.status_of(id, origin) != Some("passed"));
-                for (id, status) in &population.tests {
-                    if matches!(status.as_str(), "failed" | "error") {
-                        failing.insert(id.clone(), std::rc::Rc::clone(&population));
-                    }
+                let failed = |id: &String| {
+                    let status = population.tests.get(id).map(String::as_str);
+                    matches!(status, Some("failed" | "error"))
+                };
+                for (origin, open) in &mut failing {
+                    let rerun = population.compared_with(origin);
+                    open.retain(|id| rerun.status_of(id) != Some("passed") && !failed(id));
                 }
+                failing.retain(|(_, open)| !open.is_empty());
+                let new = population.tests.keys().filter(|id| failed(id));
+                let new = new.cloned().collect::<BTreeSet<_>>();
+                failing.push((population, new));
             }
-            failing.into_keys().collect::<Vec<_>>()
+            let open = failing.into_iter().flat_map(|(_, open)| open);
+            open.collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let failing_tests = judged_test

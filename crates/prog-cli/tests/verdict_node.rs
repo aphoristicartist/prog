@@ -169,6 +169,62 @@ fn printed_node_result_lines_never_prove_a_fix() {
     }
 }
 
+/// A passing test may print a line that reads like a failed result. When Node
+/// counts no failure and exits 0, the run is not failing, but proves nothing.
+#[test]
+fn a_printed_failure_that_node_does_not_count_is_not_a_failure() {
+    let green: Results<'_> = &[("adds", "pass"), ("subtracts", "pass")];
+    let printed = format!("✖ inner (1.2ms)\n{}", spec(green));
+    let banner = |command: &str| format!("\n> t@1.0.0 test\n> {command}\n\n");
+    for (program, args, out) in [
+        ("node", &["--test"][..], printed.clone()),
+        ("npm", &["test"], banner("node --test") + &printed),
+    ] {
+        let runner = Runner::new(program);
+        runner
+            .run(args, &out, "", 0)
+            .is("not_proven", "2 passed, 0 failed")
+            .is("not_proven", "Node counts no failure");
+        // It leaves no failure behind.
+        let quiet = out.replace("✖ inner (1.2ms)\n", "");
+        runner.run(args, &quiet, "", 0).is("clean", "2 passed");
+    }
+
+    // The same line, but something did fail or prog cannot tell.
+    let failed = spec(&[("adds", "fail"), ("subtracts", "pass")]);
+    let cancelled = printed.replace("cancelled 0", "cancelled 1");
+    let cut = "✖ inner (1.2ms)\n✔ adds (0.25ms)\n".to_string();
+    for (program, args, out, code) in [
+        ("node", &["--test"][..], printed.clone(), 1),
+        ("node", &["--test"], format!("✖ inner (1.2ms)\n{failed}"), 0),
+        ("node", &["--test"], cancelled, 0),
+        ("node", &["--test"], cut, 0),
+        ("node", &["--test"], format!("{failed}{printed}"), 0),
+        (
+            "npm",
+            &["test"],
+            banner("node --test || true") + &printed,
+            0,
+        ),
+    ] {
+        let receipt = Runner::new(program).run(args, &out, "", code);
+        assert_eq!(receipt.verdict, "failing", "{out}: {}", receipt.text);
+    }
+
+    // The test that failed before is gone, and its name is only printed.
+    let node = Runner::new("node");
+    node.run(&["--test"], &failed, "", 1)
+        .is("failing", "1 passed, 1 failed: adds");
+    let deleted = format!(
+        "✖ adds (0.25ms)\n{}",
+        spec(&[("new", "pass"), ("subtracts", "pass")])
+    );
+    node.run(&["--test"], &deleted, "", 0)
+        .is("not_proven", "NOT PROVEN");
+    node.run(&["--test"], &spec(green), "", 0)
+        .is("fixed", "fixed: adds");
+}
+
 /// A file that cannot be loaded has no tests to name, so no later run can
 /// show them passing. When the file is gone the failure also stays open.
 #[test]
@@ -242,6 +298,116 @@ fn a_failure_behind_a_script_that_hides_its_exit_code_is_seen() {
     runner
         .run(&["test"], &(banner + &spec(&passing)), "", 0)
         .is("not_proven", "can hide an exit code");
+}
+
+/// npm workspaces, or `node --test a && node --test b`, print two summaries.
+/// prog cannot tell whose results are whose, and says so.
+#[test]
+fn a_script_that_runs_node_test_twice_proves_nothing_and_says_why() {
+    let command = "node --test a.test.js && node --test b.test.js";
+    let banner = |command: &str| format!("\n> t@1.0.0 test\n> {command}\n\n");
+    let a: Results<'_> = &[("a1", "pass")];
+    let failing: Results<'_> = &[("b1", "fail"), ("b2", "pass")];
+    let fixed: Results<'_> = &[("b1", "pass"), ("b2", "pass")];
+    for report in [spec, tap] {
+        for (first, second) in [
+            (banner(command), String::new()),
+            (banner("node --test"), banner("node --test")),
+        ] {
+            let out = |b| first.clone() + &report(a) + &second + &report(b);
+            let npm = Runner::new("npm");
+            let receipt = npm.run(&["test"], &out(failing), "", 1);
+            assert_eq!(receipt.verdict, "failing", "{}", receipt.text);
+            npm.run(&["test"], &out(fixed), "", 0).is(
+                "not_proven",
+                "`node --test` ran more than once here, so capture each run by itself",
+            );
+            // Its exit code says that it passed.
+            let npm = Runner::new("npm");
+            npm.run(&["test"], &out(fixed), "", 0).is("clean", "exit 0");
+        }
+    }
+}
+
+/// Past prog's limits a failure is not read. Only an exit code that the script
+/// cannot hide says that such a run passed.
+#[test]
+fn an_unread_failure_behind_a_script_that_hides_its_exit_code_is_not_clean() {
+    let banner = |command: &str| format!("\n> t@1.0.0 test\n> {command}\n\n");
+    let names = (0..11_000).map(|n| format!("t{n}")).collect::<Vec<_>>();
+    let results = |last: &'static str| {
+        let mut results = names.iter().map(|name| (name.as_str(), "pass"));
+        let mut results = results.by_ref().collect::<Vec<_>>();
+        results.last_mut().unwrap().1 = last;
+        spec(&results)
+    };
+    let (failed, passed) = (results("fail"), results("pass"));
+    let jest = "PASS ./a.test.js\n".repeat(11_000)
+        + "FAIL ./z.test.js\n  ● adds\n\n    boom\n\nTests:       1 failed, 11000 passed, 11001 total\n";
+    for (manager, args, banner, report, verdict) in [
+        (
+            "npm",
+            &["test"][..],
+            banner("node --test || true"),
+            &failed,
+            "not_proven",
+        ),
+        (
+            "npm",
+            &["test"],
+            banner("jest || true"),
+            &jest,
+            "not_proven",
+        ),
+        (
+            "npm",
+            &["run", "e2e"],
+            banner("node --test; echo"),
+            &failed,
+            "not_proven",
+        ),
+        // A script that runs another one.
+        (
+            "npm",
+            &["test"],
+            banner("npm run unit") + &banner("node --test | cat"),
+            &failed,
+            "not_proven",
+        ),
+        (
+            "npm",
+            &["test"],
+            banner("tsc && node --test"),
+            &passed,
+            "clean",
+        ),
+        ("npm", &["test"], banner("jest"), &passed, "clean"),
+        (
+            "npm",
+            &["run", "build"],
+            banner("tsc || true"),
+            &passed,
+            "clean",
+        ),
+        ("node", &["--test"], String::new(), &passed, "clean"),
+    ] {
+        let runner = Runner::new(manager);
+        let receipt = runner.run(args, &(banner.clone() + report), "", 0);
+        assert_eq!(receipt.verdict, verdict, "{banner}: {}", receipt.text);
+        if verdict == "not_proven" {
+            receipt.is(verdict, "incomplete: prog could not read every result");
+        }
+    }
+
+    let runner = Runner::new("npm");
+    let out = banner("node --test || true") + &spec(&[("adds", "pass"), ("subs", "fail")]);
+    runner.run(&["test"], &out, "", 0).is("failing", "subs");
+    let runner = Runner::new("npm");
+    runner.run(&["test"], &out, "", 0);
+    let program = runner.program().to_string();
+    runner.prog(&["run", "--max-stdout-bytes", "70", "--", &program, "test"]);
+    let cut = runner.receipt();
+    cut.is("not_proven", "output cut off");
 }
 
 /// A filter inside the script leaves tests out like one on the command line.

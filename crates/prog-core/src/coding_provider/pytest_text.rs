@@ -73,7 +73,7 @@ pub(super) fn parse(lines: &[InputLine<'_>]) -> PytestText {
         .filter_map(|line| collection_error(line.text))
         .collect::<BTreeSet<_>>();
     let mut parsed = PytestText::default();
-    let mut named = BTreeSet::new();
+    let mut named = Names::default();
     let mut retried = BTreeSet::new();
     let mut failures = 0u64;
     let mut failed = BTreeSet::new();
@@ -174,13 +174,38 @@ fn uncollected_file<'a>(
 /// `path/test_a.py::test_p[any text]`: only a parameter may hold spaces after
 /// the file.
 fn is_node_id(id: &str) -> bool {
-    id.split_once(".py::").is_some_and(|(_, name)| {
-        !name.is_empty()
-            && match name.split_once('[') {
-                Some((test, _)) => !test.contains(char::is_whitespace) && name.ends_with(']'),
-                None => !name.contains(char::is_whitespace),
+    NodeIds::new(id).is_some_and(|ids| ids.end_at(id.len()))
+}
+
+/// Which beginnings of a line are node ids, without reading it again for each.
+struct NodeIds<'a> {
+    line: &'a str,
+    /// Where the test's name starts, and its first `[` and whitespace.
+    name: usize,
+    bracket: usize,
+    space: usize,
+}
+
+impl<'a> NodeIds<'a> {
+    fn new(line: &'a str) -> Option<Self> {
+        let name = line.find(".py::")? + ".py::".len();
+        let find = |at: Option<usize>| at.map_or(line.len(), |at| name + at);
+        Some(Self {
+            line,
+            name,
+            bracket: find(line[name..].find('[')),
+            space: find(line[name..].find(char::is_whitespace)),
+        })
+    }
+
+    fn end_at(&self, end: usize) -> bool {
+        end > self.name
+            && if self.bracket < end {
+                self.bracket <= self.space && self.line[..end].ends_with(']')
+            } else {
+                self.space >= end
             }
-    })
+    }
 }
 
 /// `id STATUS [ 50%]` or `id SKIPPED (reason) [ 50%]`.
@@ -193,13 +218,15 @@ fn verbose_result(line: &str) -> Option<(&str, &'static str)> {
             return Some((id.trim_end(), status));
         }
     }
+    let ids = NodeIds::new(line);
     if line.ends_with(')') {
         for (word, status) in REASONED {
             let marker = format!(" {word} (");
-            if let Some(id) = line
-                .match_indices(&marker)
-                .map(|(at, _)| line[..at].trim_end())
-                .find(|id| is_node_id(id))
+            if let Some(ids) = &ids
+                && let Some(id) = line
+                    .match_indices(&marker)
+                    .map(|(at, _)| line[..at].trim_end())
+                    .find(|id| ids.end_at(id.len()))
             {
                 return Some((id, status));
             }
@@ -208,7 +235,10 @@ fn verbose_result(line: &str) -> Option<(&str, &'static str)> {
     // `id SUBFAILED[message] (i=1)`: a failed subtest fails its test.
     line.match_indices(" SUBFAILED")
         .map(|(at, word)| (line[..at].trim_end(), &line[at + word.len()..]))
-        .find(|(id, rest)| is_node_id(id) && (rest.is_empty() || rest.starts_with(['[', '(', ' '])))
+        .find(|(id, rest)| {
+            ids.as_ref().is_some_and(|ids| ids.end_at(id.len()))
+                && (rest.is_empty() || rest.starts_with(['[', '(', ' ']))
+        })
         .map(|(id, _)| (id, "failed"))
 }
 
@@ -251,12 +281,31 @@ fn without_progress(line: &str) -> &str {
     line
 }
 
+/// The ids of the result lines.
+#[derive(Default)]
+struct Names<'a> {
+    ids: BTreeSet<&'a str>,
+    /// Comparing names is not for free when one line has many readings.
+    lengths: BTreeSet<usize>,
+}
+
+impl<'a> Names<'a> {
+    fn insert(&mut self, id: &'a str) {
+        self.ids.insert(id);
+        self.lengths.insert(id.len());
+    }
+
+    fn contain(&self, id: &str) -> bool {
+        self.lengths.contains(&id.len()) && self.ids.contains(id)
+    }
+}
+
 /// A line of the short summary: `FAILED id - message`. When the message or a
 /// parameter holds ` - `, a name from the result lines decides; otherwise the
 /// longest reading does, which then matches no other test.
 fn summary_result<'a>(
     line: &'a str,
-    named: &BTreeSet<&'a str>,
+    named: &Names<'a>,
 ) -> Option<(&'a str, &'static str, Option<&'a str>)> {
     let (rest, status) = PLAIN
         .iter()
@@ -271,16 +320,17 @@ fn summary_result<'a>(
             let start = rest[..file].rfind(' ')? + 1;
             Some((&rest[start..], "failed"))
         })?;
+    let ids = NodeIds::new(rest)?;
     let readings = rest
         .match_indices(" - ")
         .map(|(at, _)| at)
         .chain([rest.len()])
-        .filter(|at| is_node_id(&rest[..*at]))
+        .filter(|at| ids.end_at(*at))
         .collect::<Vec<_>>();
     let end = readings
         .iter()
         .rev()
-        .find(|at| named.contains(&rest[..**at]))
+        .find(|at| named.contain(&rest[..**at]))
         .or_else(|| readings.last())
         .copied()?;
     let message = rest[end..].strip_prefix(" - ");

@@ -15,13 +15,17 @@ pub(crate) async fn observe_artifact(
     let mut normalized = normalize_observation(&input.bytes, &input.mime)?;
     let selection = match &args.generated_by {
         Some(generated) => {
+            let text = String::from_utf8_lossy(&input.bytes);
+            if generated.tool == prog_core::ReportTool::Playwright {
+                markup::name_playwright_projects(&mut normalized.payload, &text);
+            }
             let proven = prog_core::attach_report_command(
                 &mut normalized.payload,
                 prog_core::GeneratedReport {
                     tool: generated.tool,
                     command: generated.command.clone(),
                     stdout: &generated.stdout,
-                    text: &String::from_utf8_lossy(&input.bytes),
+                    text: &text,
                     read_source: &|path| super::run::read_test_source(&generated.cwd.join(path)),
                 },
             );
@@ -483,7 +487,8 @@ fn detect_junit_xml_observation(bytes: &[u8], mime: &str) -> Option<ParserMatch>
     let prefix = text_prefix(bytes).to_ascii_lowercase();
     (normalized_mime.contains("junit")
         || (normalized_mime.contains("xml")
-            && (prefix.contains("<testsuite") || prefix.contains("<testsuites"))))
+            && (prefix.contains("<testsuite")
+                || markup::has_junit_root(&String::from_utf8_lossy(bytes)))))
     .then_some(ParserMatch {
         confidence: 0.90,
         reason: "mime or XML root indicates JUnit",
@@ -841,7 +846,10 @@ pub(crate) fn sniff_mime_from_bytes(bytes: &[u8]) -> &'static str {
     match body.first() {
         Some(b'{' | b'[') if starts_with_two_json_lines(body) => "application/x-ndjson",
         Some(b'{' | b'[') => "application/json",
-        Some(b'<') if body.starts_with(b"<?xml") || body.starts_with(b"<testsuite") => {
+        Some(b'<')
+            if body.starts_with(b"<?xml")
+                || markup::has_junit_root(&String::from_utf8_lossy(body)) =>
+        {
             "application/xml"
         }
         _ => "text/plain",

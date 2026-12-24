@@ -53,8 +53,11 @@ stdout; prog pairs them in order and refuses the run when they do not pair up.
 Before Cargo 1.100 the announcement does not say which package an integration
 test belongs to, so prog keeps the binary's build hash
 (`tests/it.rs#c95c9318`). When a new dependency changes that hash, the failure
-stays unproven unless the run selected one package. Doctest names already
-carry their source path.
+stays unproven unless the run selected one package. Two packages whose
+libraries or programs have one name get the hash too. Doctest names already
+carry their source path. They carry the line number as well
+(`src/lib.rs - add (line 3)`), so a failing doctest that moves to another line
+stays unproven; fix the code first and edit the lines above it later.
 
 A binary that opened its report and never closed it (a test called
 `process::exit(0)`) makes the run `not_proven` even when Cargo exits 0, and
@@ -69,6 +72,19 @@ after or before the id, never from a skip reason or a parameter. Result lines
 count only before the first report section (`= FAILURES =`, `= PASSES =`), so
 captured output shown later is not a result. A failed subtest fails its test.
 
+pytest and Go number test cases that have no name of their own by position:
+`test_p[cfg1]`, `TestP/x#01`. Deleting `cfg1` turns `cfg2` into `cfg1`. When a
+failing test has such a number and the rerun has fewer cases of that name, prog
+calls it `renumbered` and proves nothing. prog cannot see that the failing case
+was replaced by another one in the same list, or that cases are gone when the
+failing run was quiet and named only its failures. It does not know the numbers
+other tools add (`case_1` in rstest). Give the cases names (`ids=` in pytest)
+to compare them safely.
+
+Only tests in `.py` files have a node id prog reads. A doctest in a text file
+(`README.rst::README.rst`, from `--doctest-glob`) is counted but never named, so
+its fix stays unproven.
+
 A pass that needed a rerun (pytest-rerunfailures, pytest-retry, `flaky`) does
 not prove a fix. The text report shows reruns; a JSON report keeps only the
 last attempt, so prog refuses one when the argv asks for `--reruns` or the
@@ -80,9 +96,15 @@ A test that is expected to fail (`test.failing`, `test.fails`) reports
 report marks such tests. Vitest's (5.1) does not, so prog looks for the marker
 in the test file the report names: `test.fails('title', …)` marks that test,
 and a marker without a plain title (`.each`, `{ fails: true }`) leaves every
-pass of that file `unverified`. A marker behind an alias or a helper from
+pass of that file `unverified`. So does a test file prog cannot read: one that
+is missing, or larger than 1 MiB. A marker behind an alias or a helper from
 another file is not found. Both reports show retries: Jest counts
 `invocations`, and Vitest keeps the failed attempt's error.
+
+Two Jest or Vitest tests may have one name: `test.each` without a placeholder,
+or a file that runs in two projects. Their id says so
+(`a.test.js > adds [2 tests with this title]`), so the failure stays unproven
+when one of them is deleted.
 
 A test can print a line that looks like a result. prog reads result lines only
 where the runner prints them, and refuses a run whose named results do not add
@@ -99,7 +121,9 @@ title below its suites (`calc > adds`), and a title that several tests share
 says so: `adds [2 tests with this title]`. When one of them is deleted, the id
 changes and the failure stays unproven. Node prints a test's own output between
 the results, so the results must be exactly the ones Node's summary counts;
-otherwise the run proves nothing. A test that regularly prints lines like
+otherwise the run proves nothing. A line that reads like a failed test
+(`✖ inner (1.2ms)`) makes the run `not_proven` instead of `failing` when Node
+counts no failure and exits 0. A test that regularly prints lines like
 `✔ done (3ms)`, or a title with a line break, needs `--test-reporter=tap`. A
 file Node could not load is listed like a test, by its path. prog counts it as
 an error and names no test for it, so no later run can prove that failure
@@ -109,7 +133,10 @@ the file is missing.
 A package script (`npm test`, `pnpm test`, `bun run unit`) counts as
 `node --test` when the package manager prints that command and prog can read
 all of it: `node --test`, also after variables (`NODE_ENV=test`) and next to
-other steps joined with `&&`. Filters in the script count like filters on the
+steps of other programs joined with `&&` (`tsc && node --test`). A command that
+runs `node --test` more than once (`npm test --workspaces`, `node --test a &&
+node --test b`) prints several summaries and never proves a fix; capture each
+run by itself. Filters in the script count like filters on the
 command line. A script with other shell syntax (`|| true`, `;`, pipes, `$NAME`)
 reports its failures but never proves a fix. With `--silent` the command is not
 printed, so the run is stored but names no test.
@@ -157,7 +184,9 @@ permits absence claims:
 - `provider.complete` — whether the captured input was fully normalized
   within provider bounds. It is `false` when the capture itself was
   truncated, a provider bound (items, lines, bytes, spans, string length)
-  was hit, or Cargo/rustc structured output was malformed. Incomplete
+  was hit, or Cargo/rustc structured output was malformed. A line that starts
+  with `{` counts as malformed only when the command asked for JSON or the
+  output holds a Cargo message; otherwise a test printed it. Incomplete
   provider output changes the observation's capture stop reason to
   `derivation_windowed`; it cannot prove a finding resolved.
 - `selection.exhaustive` — whether the executed command plausibly covered

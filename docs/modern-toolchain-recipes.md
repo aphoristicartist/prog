@@ -92,9 +92,9 @@ each tool needs one more fact:
 
 | Recipe | Can prove a fix | Because |
 |---|---|---|
-| `bun-test` | yes | Each attempt is a case of its own. The test files the report names are searched for `test.failing`. |
+| `bun-test` | yes | Each attempt is a case of its own, and a pass after a failure in a successful run is a retry. The test files the report names are searched for `test.failing`. |
 | `deno-test` | yes | The printed summary counts `flaky` tests. Without a summary nothing is proven. |
-| `playwright` | yes | The printed summary counts `flaky` tests, and `test.fail()` leaves a `fail` property in the report. |
+| `playwright` | yes | The printed summary counts `flaky` tests, and `test.fail()` leaves a `fail` property in the report. The project is part of a test's name: `[chromium] a.spec.ts > buys`. |
 | `vitest` | no | Neither the report nor the output shows a retry. `prog run -- vitest run --reporter=json` can prove a fix. |
 | `ruff`, `biome`, `semgrep` | yes | The files with errors are looked for again: an error is not fixed when its file is gone. Every error must name an existing file. |
 
@@ -103,6 +103,11 @@ failures although the command succeeded, or that lists none although it failed
 proves nothing. A `test.failing` behind
 an alias or a helper is not found. A lint error that is suppressed (`# noqa`),
 or whose file or rule is excluded by configuration, counts as fixed.
+
+Cases with one name are taken as different tests, and the name says so:
+`a.test.ts > adds [2 tests with this title]`. When one of them is deleted, the
+failure stays unproven. A Bun test that failed all its retries looks the same,
+so its fix stays unproven when it now passes at once.
 
 If the command fails before it writes a report (a type error in Deno, for
 example), the receipt describes the command's own output. The next report has

@@ -49,6 +49,10 @@ pub(crate) const ONE_PACKAGE: &str = "one_package";
 /// proves nothing about a test it names as passing.
 pub const UNRELIABLE_RESULTS: &str = "unreliable_results";
 
+/// `/provider/normalized` key: why a run that shows no failure is still not
+/// `clean`.
+pub(crate) const UNPROVEN_RUN: &str = "unproven_run";
+
 /// `/provider/normalized` counts of `failures` and `results` in the runner's
 /// summary beyond one per test (failed subtests, failed teardowns).
 pub(crate) const REPEATED: &str = "repeated";
@@ -348,6 +352,62 @@ fn script_runner(
             exit_code,
         ))
     })
+}
+
+/// Whether a package script that exited 0 may still hold a failure prog did
+/// not read: its output was cut off or passed prog's limits, and its command is
+/// not one whose exit code prog can trust (`jest || true`, or a command the
+/// package manager did not print). `provider_complete` is the recognized
+/// provider's own answer.
+pub(crate) fn script_may_hide_a_failure(
+    argv: &[String],
+    stdout: &str,
+    stderr: &str,
+    truncated: bool,
+    provider_complete: Option<bool>,
+) -> bool {
+    let is_script = matches!(
+        provider_kind(argv),
+        Some(
+            ProviderKind::PackageScript { .. }
+                | ProviderKind::JsTest {
+                    launch: js_test::Launch::Script(..)
+                }
+        )
+    );
+    if !is_script || provider_complete.unwrap_or(!truncated && !bounded_lines(stdout, stderr).2) {
+        return false;
+    }
+    let commands = printed_commands(stdout)
+        .chain(printed_commands(stderr))
+        .collect::<Vec<_>>();
+    let unreadable = |command: &&str| node_test::script_steps(command).is_none();
+    match provider_complete {
+        Some(_) => commands.is_empty() || commands.iter().any(unreadable),
+        // The summary that shows which runner it was may be what is missing.
+        None => commands
+            .iter()
+            .filter(|command| unreadable(command))
+            .any(|command| names_test_runner(command)),
+    }
+}
+
+/// The commands package managers print before they run them: `$ jest`, or
+/// `> jest` below a line that names the script.
+fn printed_commands(text: &str) -> impl Iterator<Item = &str> {
+    let mut script_named = false;
+    text.lines().filter_map(move |line| {
+        let below_name = std::mem::replace(&mut script_named, line.starts_with("> "));
+        line.strip_prefix("$ ")
+            .or_else(|| line.strip_prefix("> ").filter(|_| below_name))
+            .map(str::trim_end)
+    })
+}
+
+fn names_test_runner(command: &str) -> bool {
+    node_test::names_node_test(command)
+        || node_test::command_words(command)
+            .any(|word| matches!(word, "jest" | "vitest" | "playwright" | "bun"))
 }
 
 enum ProviderKind<'a> {
@@ -1109,6 +1169,26 @@ fn pytest_targets(args: &[String]) -> Vec<String> {
     targets
 }
 
+/// Whether the argv asks for JSON: `--message-format=json`, rustc's
+/// `--error-format json`, or `--format json` after `--`.
+fn requests_json(args: &[String]) -> bool {
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        let Some((option, value)) = arg.split_once('=').or_else(|| {
+            let value = args.peek()?;
+            Some((arg.as_str(), value.as_str()))
+        }) else {
+            continue;
+        };
+        if matches!(option, "--message-format" | "--error-format" | "--format")
+            && value.contains("json")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_cargo_rust(
     program: &str,
     args: &[String],
@@ -1121,6 +1201,7 @@ fn normalize_cargo_rust(
     let mut tests = Vec::new();
     let mut malformed_structured = false;
     let mut structured_seen = false;
+    let mut unknown_json = false;
     let mut test_summary_seen = false;
     let mut test_failure_seen = false;
     let mut test_counts = SummaryCounts::default();
@@ -1207,8 +1288,9 @@ fn normalize_cargo_rust(
                             });
                     structured_seen |= known_reason;
                     let diagnostic = rust_json_diagnostic(&value, line);
-                    malformed_structured |= (!known_reason && diagnostic.is_none())
-                        || value["reason"] == "compiler-message" && diagnostic.is_none()
+                    unknown_json |= !known_reason && diagnostic.is_none();
+                    malformed_structured |= value["reason"] == "compiler-message"
+                        && diagnostic.is_none()
                         || value["reason"] == "build-finished" && !value["success"].is_boolean();
                     if let Some(diagnostic) = diagnostic {
                         if diagnostics.len() < MAX_PROVIDER_ITEMS {
@@ -1218,7 +1300,7 @@ fn normalize_cargo_rust(
                         }
                     }
                 }
-                Err(_) => malformed_structured = true,
+                Err(_) => unknown_json = true,
             }
         }
         if let Some(test) = libtest_line(trimmed, line)
@@ -1269,6 +1351,8 @@ fn normalize_cargo_rust(
             && left.harness == right.harness
     });
 
+    // In a run without Cargo messages, a test printed that JSON.
+    malformed_structured |= unknown_json && (structured_seen || requests_json(args));
     let exact_harness = test_invocation && cargo_exact_test_harness(args);
     let no_fail_fast = test_invocation && cargo_no_fail_fast(args);
     let parser_recognized = program == "rustc"
@@ -1735,7 +1819,7 @@ fn test_identity(record: &Value) -> Option<String> {
 
 /// The id of a title that several tests of one run share, when the runner says
 /// nothing else about them. Deleting one of them changes the id.
-fn repeated_title(title: &str, count: usize) -> String {
+pub(crate) fn repeated_title(title: &str, count: usize) -> String {
     format!("{title} [{count}{REPEATED_TITLE}")
 }
 
@@ -1855,6 +1939,7 @@ fn bound_normalized_output(mut normalized: Value) -> (Value, usize, bool, usize)
 /// Whether [`bounded_text`] cut this id. Two long ids that share their first
 /// characters became the same test, so the result cannot be complete.
 fn is_cut(id: &str) -> bool {
+    let (id, _) = split_repeated_title(id);
     id.ends_with('…') && id.chars().count() == MAX_MESSAGE_CHARS
 }
 
@@ -1893,11 +1978,84 @@ mod tests {
                     "running 1 test\ntest {long}a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
                 ),
             ),
+            (
+                ["jest", "--json"],
+                json!({
+                    "success": true,
+                    "numTotalTests": 2,
+                    "numPassedTests": 2,
+                    "testResults": [{"name": "a.test.js", "status": "passed", "assertionResults": [
+                        {"title": format!("{long}a"), "status": "passed", "failing": false},
+                        {"title": format!("{long}b"), "status": "passed", "failing": false},
+                    ]}],
+                })
+                .to_string(),
+            ),
         ] {
             let result = normalize_coding_output(&strings(&argv), &out, "", true, Some(0)).unwrap();
             assert!(!result.complete, "{argv:?}");
             assert!(!result.selection.exhaustive, "{argv:?}");
         }
+    }
+
+    /// One line may hold a megabyte of text that looks like the start of a
+    /// result again and again. Work that grows with its square takes minutes.
+    #[test]
+    fn a_long_line_is_read_in_one_pass() {
+        let started = std::time::Instant::now();
+        let fill = |unit: &str| unit.repeat(900_000 / unit.len());
+        let node =
+            "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n";
+        let pytest = "t.py::a PASSED\n=== short test summary info ===\n";
+        for (argv, out) in [
+            (["node", "--test"], format!("✔ {}\n{node}", fill(" ("))),
+            (["node", "--test"], format!("✔ {}\n{node}", fill(" (1ms) "))),
+            (["node", "--test"], format!("x{}\n{node}", fill("✔ a"))),
+            (["node", "--test"], format!("x{}\n{node}", fill("✔ (1"))),
+            (
+                ["pytest", "-v"],
+                format!("{pytest}FAILED t.py::a[{}\n", fill(" - ")),
+            ),
+            (
+                ["pytest", "-v"],
+                format!("{pytest}FAILED t.py::a[{}\n", fill("] - ")),
+            ),
+            (
+                ["pytest", "-v"],
+                format!("t.py::a[{})\n1 passed in 1s\n", fill(" SKIPPED (")),
+            ),
+            (
+                ["pytest", "-v"],
+                format!("t.py::a[{}\n1 passed in 1s\n", fill(" SUBFAILED")),
+            ),
+        ] {
+            normalize_coding_output(&strings(&argv), &out, "", true, Some(0)).unwrap();
+        }
+        // Every reading of the long line is as long as a named test.
+        let id = format!("t.py::a[{}]", "] - ".repeat(100_000));
+        let named = format!("{id} FAILED\n{pytest}FAILED {id} - x] - y\n1 failed in 1s\n");
+        let result =
+            normalize_coding_output(&strings(&["pytest", "-v"]), &named, "", true, Some(1))
+                .unwrap();
+        assert!(!result.complete);
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    /// A suite's title is part of each id below it, however long it is.
+    #[test]
+    fn a_long_suite_title_does_not_multiply() {
+        let title = "s".repeat(400_000);
+        let mut out = format!("▶ {title}\n");
+        for test in 0..5_000 {
+            out.push_str(&format!("  ✔ t{test} (0.1ms)\n"));
+        }
+        out.push_str(&format!("✔ {title} (1ms)\nℹ tests 5000\nℹ suites 1\nℹ pass 5000\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n"));
+        let result =
+            normalize_coding_output(&strings(&["node", "--test"]), &out, "", true, Some(0))
+                .unwrap();
+        // The ids are cut, so they name no test for sure.
+        assert!(!result.complete);
+        assert_eq!(result.normalized["counts"]["passed"], 5_000);
     }
 
     /// #312: `uv run` is judged by the command it runs; an option whose
@@ -2302,7 +2460,7 @@ mod tests {
     #[test]
     fn malformed_structured_output_falls_back_without_claiming_completeness() {
         let result = normalize_coding_output(
-            &strings(&["cargo", "test", "--lib"]),
+            &strings(&["cargo", "test", "--lib", "--message-format=json"]),
             "{malformed}\ntest module::case ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n",
             "",
             true,

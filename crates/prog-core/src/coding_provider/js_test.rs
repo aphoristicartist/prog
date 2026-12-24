@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use super::js_source::{Inverted, ReadSource, inverted_tests};
 use super::verification::Completion;
 use super::{
-    CodingProviderResult, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, bounded_text,
-    provider_result,
+    CodingProviderResult, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, REPEATED, bounded_text,
+    provider_result, repeated_title,
 };
 use crate::SelectionCoverage;
 
@@ -270,31 +270,69 @@ struct Record {
 
 #[derive(Default)]
 struct Parsed {
-    records: BTreeMap<String, Record>,
+    /// Every result by the id of its test. Tests may share an id.
+    records: Vec<(String, Record)>,
     bound_hit: bool,
     malformed: bool,
 }
 
 impl Parsed {
     fn record(&mut self, id: String, record: Record) {
-        if let Some(existing) = self.records.get_mut(&id) {
-            if record.status.rank() > existing.status.rank() {
-                *existing = record;
-            }
-            return;
-        }
         if self.records.len() >= MAX_PROVIDER_TESTS {
             self.bound_hit = true;
             return;
         }
-        self.records.insert(id, record);
+        self.records.push((id, record));
     }
 
     fn count(&self, status: Status) -> u64 {
         self.records
-            .values()
-            .filter(|record| record.status == status)
+            .iter()
+            .filter(|(_, record)| record.status == status)
             .count() as u64
+    }
+
+    /// Jest prints its failures again in a closing summary, so in text one id
+    /// is one test.
+    fn merge_repeats(&mut self) {
+        let mut merged = BTreeMap::<String, Record>::new();
+        for (id, record) in std::mem::take(&mut self.records) {
+            match merged.get(&id) {
+                Some(known) if known.status.rank() >= record.status.rank() => {}
+                _ => {
+                    merged.insert(id, record);
+                }
+            }
+        }
+        self.records = merged.into_iter().collect();
+    }
+
+    /// A report lists each result once, so tests with one id are different
+    /// tests: `test.each` without a placeholder, or a file that runs in two
+    /// projects. `runs` counts how often each file ran.
+    fn number_repeats(&mut self, runs: &BTreeMap<String, usize>) {
+        let mut shared = BTreeMap::<String, usize>::new();
+        for (id, _) in &self.records {
+            *shared.entry(id.clone()).or_default() += 1;
+        }
+        for (id, _) in &mut self.records {
+            let count = runs.get(id).or_else(|| shared.get(id)).copied();
+            if let Some(count @ 2..) = count {
+                *id = repeated_title(id, count);
+            }
+        }
+        self.records
+            .sort_by(|(left, _), (right, _)| left.cmp(right));
+    }
+
+    /// Failures beyond the first of each id.
+    fn repeated_failures(&self) -> u64 {
+        let failing = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.status.rank() >= Status::Failed.rank())
+            .map(|(id, _)| id);
+        failing.clone().count() as u64 - failing.collect::<BTreeSet<_>>().len() as u64
     }
 }
 
@@ -415,6 +453,7 @@ fn parse_report(
     read_source: ReadSource<'_>,
 ) -> (Parsed, ReportFacts) {
     let mut parsed = Parsed::default();
+    let mut runs = BTreeMap::<String, usize>::new();
     let mut assertion_statuses = BTreeMap::new();
     let files = report["testResults"].as_array().expect("validated report");
     if files.len() > MAX_PROVIDER_TESTS {
@@ -430,14 +469,12 @@ fn parse_report(
         let mut inverted = || {
             source
                 .get_or_insert_with(|| {
-                    read_source(path).map_or_else(
-                        || Inverted::Titles(BTreeSet::new()),
-                        |text| inverted_tests(&text),
-                    )
+                    read_source(path).map_or(Inverted::Unknown, |text| inverted_tests(&text))
                 })
                 .clone()
         };
         let name = bounded_text(relative(name, cwd));
+        *runs.entry(name.clone()).or_default() += 1;
         let assertions = file
             .get("assertionResults")
             .and_then(Value::as_array)
@@ -518,6 +555,7 @@ fn parse_report(
             );
         }
     }
+    parsed.number_repeats(&runs);
     let total = |key: &str| report.get(key).and_then(Value::as_u64);
     let facts = ReportFacts {
         success: report.get("success").and_then(Value::as_bool),
@@ -627,6 +665,7 @@ fn parse_text(lines: &[InputLine<'_>]) -> (Parsed, TextFacts) {
             }
         }
     }
+    parsed.merge_repeats();
     (parsed, facts)
 }
 
@@ -728,8 +767,8 @@ pub(super) fn normalize(
     let complete = capture_complete && !bound_hit && !parsed.malformed;
     let failing = parsed
         .records
-        .values()
-        .any(|record| record.status.rank() >= Status::Failed.rank());
+        .iter()
+        .any(|(_, record)| record.status.rank() >= Status::Failed.rank());
     let selection = SelectionCoverage {
         scopes: invocation.scopes.clone(),
         exhaustive: complete
@@ -784,6 +823,26 @@ pub(super) fn normalize(
         })
         .collect::<Vec<_>>();
     let item_count = tests.len();
+    let mut normalized = json!({
+        "tests": tests,
+        "summary_seen": summary_seen,
+        "counts": counts,
+        "runner": runner.map(|runner| match runner {
+            Runner::Jest => "jest",
+            Runner::Vitest => "vitest",
+        }),
+        "filters": invocation.filters,
+        "bail": invocation.bail,
+        "targets": invocation.targets,
+        // #308: only a consistent JSON report lists every test that ran;
+        // text output names failures only.
+        "names_every_test_that_ran": input_format == "js_test_json_report"
+            && complete
+            && matches!(completion, Completion::Consistent | Completion::Skipped(_))
+    });
+    if let repeated @ 1.. = parsed.repeated_failures() {
+        normalized[REPEATED] = json!({"failures": repeated, "results": 0});
+    }
     let result = provider_result(
         "js_test.v1",
         input_format,
@@ -798,23 +857,7 @@ pub(super) fn normalize(
         lines.len(),
         item_count,
         bound_hit,
-        json!({
-            "tests": tests,
-            "summary_seen": summary_seen,
-            "counts": counts,
-            "runner": runner.map(|runner| match runner {
-                Runner::Jest => "jest",
-                Runner::Vitest => "vitest",
-            }),
-            "filters": invocation.filters,
-            "bail": invocation.bail,
-            "targets": invocation.targets,
-            // #308: only a consistent JSON report lists every test that ran;
-            // text output names failures only.
-            "names_every_test_that_ran": input_format == "js_test_json_report"
-                && complete
-                && matches!(completion, Completion::Consistent | Completion::Skipped(_))
-        }),
+        normalized,
         warnings,
     );
     Some((result, completion))
@@ -971,7 +1014,7 @@ mod tests {
 
     #[test]
     fn jest_json_report_names_every_test_by_file_and_describe_path() {
-        let report = jest_report(
+        let mut report = jest_report(
             &[
                 (&["calc", "adds"], "failed"),
                 (&["calc", "zero"], "passed"),
@@ -980,6 +1023,9 @@ mod tests {
             ],
             false,
         );
+        // Jest writes this field; without it the test file has the answer.
+        let zero = "/testResults/0/assertionResults/1";
+        report.pointer_mut(zero).unwrap()["failing"] = json!(false);
         let stdout = format!("\n> app@1.0.0 test\n> jest --json\n\n{report}\n");
         let result = normalize_coding_output(
             &argv(&["npm", "test", "--", "--json"]),
@@ -1172,7 +1218,7 @@ mod tests {
             "",
             true,
             Some(0),
-            &|_| None,
+            &|_| Some(String::new()),
         )
         .unwrap();
         assert!(result.selection.exhaustive, "{:?}", result.warnings);

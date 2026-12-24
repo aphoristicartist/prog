@@ -10,13 +10,16 @@ use serde_json::Value;
 use crate::{
     DeltaFindingStatus, Extra, ObservationDelta, ObservationRecord, Receipt, ReceiptVerdict,
     TestPopulation,
+    coding_provider::{UNPROVEN_RUN, script_may_hide_a_failure},
     open_failures::failing_tests,
-    report::{failing_report_item, incomplete_report, sarif_errors},
+    report::{case_counts, failing_report_item, incomplete_report, sarif_errors},
 };
 
 const MAX_ARGV_CHARS: usize = 48;
 const MAX_NAMED_TESTS: usize = 2;
 const MAX_DETAIL_CHARS: usize = 96;
+const UNREAD_SCRIPT: &str =
+    "prog could not read every result, and this script can hide a failing exit code";
 /// Hard ceiling; typical receipts are well under 300 bytes.
 pub const MAX_RECEIPT_BYTES: usize = 480;
 
@@ -61,6 +64,12 @@ pub fn build_receipt(
     let tests = TestPopulation::from_payload(payload);
     let failing_tests = failing_tests(tests.as_ref());
     let failing_now = reports_failure(payload, tests.as_ref());
+    let incomplete = incomplete_report(payload)
+        .or_else(|| {
+            let reason = payload.pointer("/provider/normalized")?.get(UNPROVEN_RUN)?;
+            reason.as_str()
+        })
+        .or_else(|| (!failing_now && hides_a_failure(payload)).then_some(UNREAD_SCRIPT));
 
     let mut lines = vec![headline(
         &subject.observation.operation,
@@ -78,7 +87,7 @@ pub fn build_receipt(
 
     let mut verdict = if failing_now {
         ReceiptVerdict::Failing
-    } else if !unfinished_harnesses(payload).is_empty() || incomplete_report(payload).is_some() {
+    } else if !unfinished_harnesses(payload).is_empty() || incomplete.is_some() {
         ReceiptVerdict::NotProven
     } else {
         ReceiptVerdict::Clean
@@ -113,7 +122,7 @@ pub fn build_receipt(
     }
 
     // The missing results may hold a failure, whatever the listed ones say.
-    if let Some(reason) = incomplete_report(payload)
+    if let Some(reason) = incomplete
         && !lines.iter().any(|line| line.contains(reason))
     {
         lines.push(format!("incomplete: {reason}"));
@@ -135,6 +144,27 @@ pub fn build_receipt(
         text: bounded(lines.join("\n"), MAX_RECEIPT_BYTES),
         extra: Extra::new(),
     }
+}
+
+fn hides_a_failure(payload: &Value) -> bool {
+    let text = |stream: &str| {
+        let text = payload.pointer(&format!("/{stream}/text"));
+        text.and_then(Value::as_str).unwrap_or_default()
+    };
+    let truncated = ["/stdout/truncated", "/stderr/truncated"]
+        .iter()
+        .any(|flag| payload.pointer(flag) == Some(&Value::Bool(true)));
+    argv_of(payload).is_some_and(|argv| {
+        script_may_hide_a_failure(
+            &argv,
+            text("stdout"),
+            text("stderr"),
+            truncated,
+            payload
+                .pointer("/provider/complete")
+                .and_then(Value::as_bool),
+        )
+    })
 }
 
 /// What a verification run checks (#313). A failing build or lint run is
@@ -240,15 +270,14 @@ fn script_kind(script: &str) -> Option<RunKind> {
     }
 }
 
+fn argv_of(payload: &Value) -> Option<Vec<String>> {
+    let argv = payload.pointer("/command/argv")?.as_array()?;
+    let argv = argv.iter().filter_map(Value::as_str);
+    Some(argv.map(str::to_string).collect())
+}
+
 fn run_kind_of(payload: &Value) -> Option<RunKind> {
-    let argv = payload
-        .pointer("/command/argv")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    run_kind(&argv)
+    run_kind(&argv_of(payload)?)
 }
 
 fn run_failed(payload: &Value) -> bool {
@@ -338,7 +367,7 @@ fn headline(
     } else if payload.get("testcases").is_some()
         && let Some(tests) = tests
     {
-        parts.push(report_tally(tests, failing_tests));
+        parts.push(report_tally(payload, tests, failing_tests));
     } else if !failing_tests.is_empty() {
         parts.push(format!("failed: {}", named(failing_tests)));
     } else if !unfinished.is_empty() {
@@ -364,13 +393,9 @@ fn headline(
 }
 
 /// `3 passed, 1 failed, 2 skipped: a.test.ts > adds` for a JUnit report.
-fn report_tally(tests: &TestPopulation, failing_tests: &[String]) -> String {
-    let passed = tests
-        .tests
-        .values()
-        .filter(|status| matches!(status.as_str(), "passed" | "flaky"))
-        .count();
-    let failed = tests.failing.unwrap_or(0);
+fn report_tally(payload: &Value, tests: &TestPopulation, failing_tests: &[String]) -> String {
+    let (passed, failed) = case_counts(payload).unwrap_or_default();
+    let failed = failed.max(tests.failing.unwrap_or(0));
     let mut tally = if failed > 0 && failing_tests.is_empty() {
         format!("{passed} passed, failure not attributed to a test")
     } else {
@@ -731,13 +756,14 @@ fn comparison(
         return Some(format!("vs previous run: NOT PROVEN ({reason})"));
     }
     if let (Some(before), Some(after)) = (before, after) {
+        let (rerun, reverse) = (after.compared_with(before), before.compared_with(after));
         let mut fixed = Vec::new();
         let mut still = Vec::new();
         for (test, status) in &before.tests {
             if !matches!(status.as_str(), "failed" | "error") {
                 continue;
             }
-            match after.status_of(test, before) {
+            match rerun.status_of(test) {
                 Some("failed" | "error") => still.push(test.clone()),
                 // A provable comparison with an unchanged population means
                 // an unnamed (quiet) baseline failure ran again and passed.
@@ -749,7 +775,7 @@ fn comparison(
             .iter()
             .filter(|(test, status)| {
                 matches!(status.as_str(), "failed" | "error")
-                    && !matches!(before.status_of(test, after), Some("failed" | "error"))
+                    && !matches!(reverse.status_of(test), Some("failed" | "error"))
             })
             .map(|(test, _)| test.clone())
             .collect();

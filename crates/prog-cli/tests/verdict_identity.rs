@@ -80,6 +80,127 @@ fn a_same_named_integration_test_of_another_package_never_proves_a_fix() {
         .is("fixed", "fixed: tests/it.rs n");
 }
 
+/// Cargo prints the captured output of a failed test. A line of JSON in it is
+/// not a broken Cargo message, unless the command asked for those.
+#[test]
+fn a_test_that_logs_json_can_be_proven_fixed() {
+    let start = starts("calc", "unittests src/lib.rs", "008ecedd796cc80d");
+    let failed = |line: &str| {
+        let report = libtest(&[("tests::adds", "FAILED"), ("tests::other", "ok")]);
+        report.replace("stdout ----\n", &format!("stdout ----\n{line}\n"))
+    };
+    let passed = libtest(&[("tests::adds", "ok"), ("tests::other", "ok")]);
+    let deleted = libtest(&[("tests::new", "ok"), ("tests::other", "ok")]);
+    let text = &["test", "--no-fail-fast"][..];
+    let json = &["test", "--no-fail-fast", "--message-format=json"][..];
+    let split = &["test", "--no-fail-fast", "--message-format", "json"][..];
+    for (args, line, verdict) in [
+        (text, "{\"level\":\"info\"}", "fixed"),
+        (text, "{not json", "fixed"),
+        (json, "{\"level\":\"info\"}", "not_proven"),
+        (split, "{not json", "not_proven"),
+        // Cargo messages were asked for in a way prog does not know.
+        (
+            text,
+            "{\"reason\":\"build-finished\",\"success\":true}\n{not json",
+            "not_proven",
+        ),
+    ] {
+        let cargo = Runner::new("cargo");
+        cargo
+            .run(args, &failed(line), &start, 101)
+            .is("failing", "1 passed, 1 failed: calc tests::adds");
+        cargo
+            .run(args, &deleted, &start, 0)
+            .is("not_proven", "NOT PROVEN");
+        let receipt = cargo.run(args, &passed, &start, 0);
+        assert_eq!(
+            receipt.verdict, verdict,
+            "{args:?} {line}: {}",
+            receipt.text
+        );
+        cargo
+            .run(args, &failed(line), &start, 101)
+            .is("failing", "calc tests::adds");
+    }
+}
+
+/// Cargo before 1.100 names a unit-test binary after its crate, and two
+/// packages may give their libraries or programs one name.
+#[test]
+fn a_same_named_crate_of_another_package_never_proves_a_fix() {
+    for target in ["src/lib.rs", "src/main.rs"] {
+        let start = |hash: &str| {
+            format!("     Running unittests {target} (target/debug/deps/core-{hash})\n")
+        };
+        let (x, y) = (start("c95c9318fb9349a4"), start("a5adb72c83a7c28e"));
+        let failed = libtest(&[("n", "FAILED")]);
+        let passed = libtest(&[("n", "ok")]);
+        let hint = "error: 1 target failed:\n    `-p x --lib`\n";
+        let args = ["test", "--no-fail-fast"];
+        for (out, err, verdict) in [
+            (passed.clone(), y.clone(), "not_proven"),
+            (
+                format!("{}{passed}", libtest(&[("other", "ok")])),
+                format!("{x}{y}"),
+                "not_proven",
+            ),
+            (format!("{passed}{passed}"), format!("{x}{y}"), "fixed"),
+        ] {
+            let cargo = Runner::new("cargo");
+            cargo
+                .run(
+                    &args,
+                    &format!("{failed}{passed}"),
+                    &format!("{x}{y}{hint}"),
+                    101,
+                )
+                .is("failing", "core");
+            let receipt = cargo.run(&args, &out, &err, 0);
+            assert_eq!(receipt.verdict, verdict, "{target}: {}", receipt.text);
+        }
+    }
+}
+
+/// Go puts a tab after `ok`, `FAIL`, and `?`. What a test prints without one is
+/// no package result.
+#[test]
+fn a_go_test_that_prints_ok_or_fail_can_be_proven_fixed() {
+    let args = &["test", "-v", "./..."][..];
+    let run = |test: &str, status: &str, printed: &str| {
+        let (result, package) = match status {
+            "PASS" => ("PASS", "ok  \tex\t0.1s"),
+            _ => ("FAIL", "FAIL\tex\t0.1s\nFAIL"),
+        };
+        format!(
+            "=== RUN   {test}\n{printed}--- {status}: {test} (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\n{result}\n{package}\n"
+        )
+    };
+    for printed in [
+        "ok   thing done\n",
+        "FAIL  retry 1\n",
+        "FAIL retry\n",
+        "?   what now\n",
+    ] {
+        let go = Runner::new("go");
+        go.run(args, &run("TestA", "FAIL", printed), "", 1)
+            .is("failing", "1 passed, 1 failed: ex.TestA");
+        // Gone, not fixed.
+        go.run(args, &run("TestNew", "PASS", printed), "", 0)
+            .is("not_proven", "ex.TestA (missing)");
+        go.run(args, &run("TestA", "PASS", printed), "", 0)
+            .is("fixed", "fixed: ex.TestA");
+        go.run(args, &run("TestA", "FAIL", printed), "", 1)
+            .is("failing", "ex.TestA");
+    }
+    // A package that failed without a failed test, beside the printed line.
+    let go = Runner::new("go");
+    let died = "=== RUN   TestA\nok   thing done\n--- PASS: TestA (0.00s)\nFAIL\tex\t0.1s\nFAIL\n";
+    go.run(args, died, "", 1).is("failing", "exit 1");
+    let quiet = "ok   thing done\nPASS\nok  \tex\t0.1s\n";
+    go.run(args, quiet, "", 0).is("not_proven", "NOT PROVEN");
+}
+
 /// Defect 2: `process::exit(0)` inside a test ends the binary with exit 0
 /// and no `test result:`; Cargo then reports success.
 #[test]
@@ -574,6 +695,237 @@ fn inverted_and_retried_vitest_passes_never_prove_a_fix() {
         let passing = js_report(&runner, &[js_test("adds", "passed", extra), other]);
         let receipt = runner.run(&args, &passing, "", 0);
         assert_eq!(receipt.verdict, verdict, "{source}: {}", receipt.text);
+    }
+
+    // The file that would show the marker is missing, or too large to read.
+    let marked = "test.fails('adds', () => {});";
+    let large = format!("{marked}\n//{}", "x".repeat(1024 * 1024));
+    for source in [None, Some(large)] {
+        let runner = Runner::new("vitest");
+        if let Some(source) = source {
+            fs::write(runner.project().join("a.test.js"), source).unwrap();
+        }
+        let report = |status| {
+            let test = js_test("adds", status, serde_json::json!({}));
+            js_report(&runner, &[test])
+        };
+        runner
+            .run(&args, &report("failed"), "", 1)
+            .is("failing", "a.test.js > adds");
+        runner
+            .run(&args, &report("passed"), "", 0)
+            .is("not_proven", "adds (unverified)");
+    }
+}
+
+/// A unittest test that writes its own line break is started and never named
+/// again. It cannot lend its place in the count to a printed result.
+#[test]
+fn a_printed_unittest_result_does_not_replace_a_test_without_one() {
+    let args = ["-m", "unittest", "-v"];
+    let end = |ran: u64, outcome: &str| {
+        format!(
+            "\n{}\nRan {ran} tests in 0.001s\n\n{outcome}\n",
+            "-".repeat(70)
+        )
+    };
+    let failing = format!(
+        "test_a (t.C.test_a) ... FAIL\ntest_b (t.C.test_b) ... ok\n\n{}\nFAIL: test_a (t.C.test_a)\n{}\nAssertionError: 1 != 2\n{}",
+        "=".repeat(70),
+        "-".repeat(70),
+        end(2, "FAILED (failures=1)")
+    );
+    for (rerun, verdict) in [
+        (
+            "test_b (t.C.test_b) ... \ntest_a (t.C.test_a) ... ok\nok\ntest_c (t.C.test_c) ... ok\n",
+            "not_proven",
+        ),
+        (
+            "test_a (t.C.test_a) ... ok\ntest_b (t.C.test_b) ... ok\n",
+            "fixed",
+        ),
+        // Subtests that were skipped come between a test and its result.
+        (
+            "test_a (t.C.test_a) ... \n  test_a (t.C.test_a) (i=1) ... skipped 'x'\ntest_a (t.C.test_a) ... ok\ntest_b (t.C.test_b) ... ok\n",
+            "fixed",
+        ),
+    ] {
+        let python = Runner::new("python3");
+        python
+            .run(&args, "", &failing, 1)
+            .is("failing", "t.C.test_a");
+        let receipt = python.run(&args, "", &(rerun.to_string() + &end(2, "OK")), 0);
+        assert_eq!(receipt.verdict, verdict, "{rerun}: {}", receipt.text);
+    }
+}
+
+/// pytest and Go number cases that have no name by their position. Deleting the
+/// failing one gives its number to the next one, and a new test hides the
+/// smaller count.
+#[test]
+fn a_numbered_case_that_moved_never_proves_a_fix() {
+    let pytest = |cases: &[&str]| {
+        let failed = cases.iter().any(|line| line.ends_with("FAILED"));
+        pytest_v(
+            cases,
+            if failed {
+                "1 failed, 2 passed"
+            } else {
+                "3 passed"
+            },
+        )
+    };
+    let go = |cases: &[(&str, &str)]| {
+        let failed = cases.iter().any(|(_, status)| *status == "FAIL");
+        let mut out = String::from("=== RUN   TestP\n");
+        for (name, _) in cases {
+            out.push_str(&format!("=== RUN   TestP/{name}\n"));
+        }
+        let parent = if failed { "FAIL" } else { "PASS" };
+        out.push_str(&format!("--- {parent}: TestP (0.00s)\n"));
+        for (name, status) in cases {
+            out.push_str(&format!("    --- {status}: TestP/{name} (0.00s)\n"));
+        }
+        out + "=== RUN   TestNew\n--- PASS: TestNew (0.00s)\n"
+            + if failed {
+                "FAIL\nFAIL\tex\t0.1s\nFAIL\n"
+            } else {
+                "PASS\nok  \tex\t0.1s\n"
+            }
+    };
+    let before = [
+        "t.py::test_p[cfg0] PASSED",
+        "t.py::test_p[cfg1] FAILED",
+        "t.py::test_p[cfg2] PASSED",
+    ];
+    let moved = [
+        "t.py::test_p[cfg0] PASSED",
+        "t.py::test_p[cfg1] PASSED",
+        "t.py::test_new PASSED",
+    ];
+    let fixed = before.map(|line| line.replace("FAILED", "PASSED"));
+    let fixed = fixed.each_ref().map(String::as_str);
+    for (program, args, before, moved, fixed) in [
+        (
+            "pytest",
+            &["-v"][..],
+            pytest(&before),
+            pytest(&moved),
+            pytest(&fixed),
+        ),
+        (
+            "go",
+            &["test", "-v", "./..."],
+            go(&[("x", "PASS"), ("x#01", "FAIL"), ("x#02", "PASS")]),
+            go(&[("x", "PASS"), ("x#01", "PASS"), ("y", "PASS")]),
+            go(&[("x", "PASS"), ("x#01", "PASS"), ("x#02", "PASS")]),
+        ),
+    ] {
+        let runner = Runner::new(program);
+        runner.run(args, &before, "", 1).is("failing", "1");
+        runner
+            .run(args, &moved, "", 0)
+            .is("not_proven", "renumbered");
+        runner.run(args, &fixed, "", 0).is("fixed", "fixed: ");
+    }
+}
+
+/// Two tests of one file may share a title (`test.each` without a
+/// placeholder), and a file may run in two projects. Deleting the failing one
+/// leaves its twin, which proves nothing.
+#[test]
+fn a_same_titled_jest_or_vitest_test_never_proves_a_fix() {
+    let vitest = &["run", "--reporter=json", "--outputFile=/dev/stdout"][..];
+    for (program, args) in [("jest", &["--json"][..]), ("vitest", vitest)] {
+        let test = |title: &str, status: &str| js_test(title, status, serde_json::json!({}));
+        let start = |tests: &[Value]| {
+            let runner = Runner::new(program);
+            fs::write(runner.project().join("a.test.js"), "test('adds', f);").unwrap();
+            let report = js_report(&runner, tests);
+            runner.run(args, &report, "", 1).is(
+                "failing",
+                "2 passed, 1 failed: a.test.js > adds [2 tests with this title]",
+            );
+            runner
+        };
+        let one = [
+            test("adds", "passed"),
+            test("adds", "failed"),
+            test("muls", "passed"),
+        ];
+        for (now, verdict, text) in [
+            (
+                vec![test("adds", "passed"), test("muls", "passed")],
+                "not_proven",
+                "the test population shrank",
+            ),
+            (
+                vec![
+                    test("adds", "passed"),
+                    test("muls", "passed"),
+                    test("subs", "passed"),
+                ],
+                "not_proven",
+                "baseline-failing tests did not run again",
+            ),
+            (
+                vec![
+                    test("adds", "passed"),
+                    test("adds", "passed"),
+                    test("muls", "passed"),
+                ],
+                "fixed",
+                "fixed: a.test.js > adds [2 tests with this title]",
+            ),
+        ] {
+            let runner = start(&one);
+            let report = js_report(&runner, &now);
+            runner.run(args, &report, "", 0).is(verdict, text);
+        }
+        // Both failed, and both pass now.
+        let runner = Runner::new(program);
+        fs::write(runner.project().join("a.test.js"), "test('adds', f);").unwrap();
+        for (status, code, verdict) in [("failed", 1, "failing"), ("passed", 0, "fixed")] {
+            let report = js_report(&runner, &[test("adds", status), test("adds", status)]);
+            runner.run(args, &report, "", code).is(verdict, "adds");
+        }
+    }
+}
+
+/// A file that failed to load in one project is not fixed because the same
+/// file still passes in the other.
+#[test]
+fn a_file_that_failed_in_one_jest_project_is_not_fixed_by_dropping_it() {
+    let runs = |runner: &Runner, projects: &[bool]| {
+        let one = js_report(runner, &[js_test("adds", "passed", serde_json::json!({}))]);
+        let mut report: Value = serde_json::from_str(&one).unwrap();
+        let ran = report["testResults"][0].clone();
+        let files = projects.iter().map(|loads| {
+            let mut file = ran.clone();
+            if !loads {
+                file["status"] = "failed".into();
+                file["message"] = "Cannot find module './calc'".into();
+                file["assertionResults"] = serde_json::json!([]);
+            }
+            file
+        });
+        report["testResults"] = files.collect();
+        let passed = projects.iter().filter(|loads| **loads).count();
+        report["numTotalTests"] = passed.into();
+        report["numPassedTests"] = passed.into();
+        report["success"] = (passed == projects.len()).into();
+        report.to_string()
+    };
+    for (now, verdict) in [(&[true][..], "not_proven"), (&[true, true], "fixed")] {
+        let runner = Runner::new("jest");
+        fs::write(runner.project().join("a.test.js"), "test('adds', f);").unwrap();
+        let before = runs(&runner, &[true, false]);
+        runner
+            .run(&["--json"], &before, "", 1)
+            .is("failing", "a.test.js");
+        let after = runs(&runner, now);
+        let receipt = runner.run(&["--json"], &after, "", 0);
+        assert_eq!(receipt.verdict, verdict, "{}", receipt.text);
     }
 }
 

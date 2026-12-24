@@ -14,14 +14,16 @@ use serde_json::{Value, json};
 use super::verification::Completion;
 use super::{
     CodingProviderResult, FAILED_SOURCES, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, REPEATED,
-    UNRELIABLE_RESULTS, bounded_text, provider_result, repeated_title,
+    UNPROVEN_RUN, UNRELIABLE_RESULTS, bounded_text, provider_result, repeated_title,
 };
 use crate::SelectionCoverage;
 
 pub(super) const SKIPPED: &str = "node --test skipped some tests or marked them todo, so this run alone does not prove the suite passed; to prove a fix, rerun skipping the same tests";
 const MISMATCH: &str = "the results do not match Node's own summary, so a test may have printed lines that read like results; `--test-reporter=tap` keeps them apart";
+const PRINTED_FAILURE: &str = "a line reads like a failed test, but Node counts no failure";
 const RERUN_FAILURES: &str = "with --test-rerun-failures Node reports earlier passes without running those tests; rerun without it to prove a fix";
 
+const SEVERAL_RUNS: &str = "`node --test` ran more than once here, so capture each run by itself";
 const UNREADABLE_SCRIPT: &str =
     "the package script's shell syntax can hide an exit code or a filter, so its runs prove no fix";
 
@@ -140,16 +142,22 @@ pub(super) fn script_run(lines: &[InputLine<'_>]) -> Option<(Launch<'static>, us
     Some((launch, start))
 }
 
+/// The words of a command prog cannot read, each program without its path.
+pub(super) fn command_words(command: &str) -> impl Iterator<Item = &str> {
+    command
+        .split(|ch: char| ch.is_whitespace() || "&|;<>()'\"`".contains(ch))
+        .filter_map(|word| word.rsplit('/').next())
+}
+
 /// Whether a command prog cannot read has `node` and later `--test` in it.
-fn names_node_test(command: &str) -> bool {
-    let mut words = command.split(|ch: char| ch.is_whitespace() || "&|;<>()'\"`".contains(ch));
-    words.any(|word| matches!(word.rsplit('/').next(), Some("node" | "nodejs")))
-        && words.any(|word| word == "--test")
+pub(super) fn names_node_test(command: &str) -> bool {
+    let mut words = command_words(command);
+    words.any(|word| matches!(word, "node" | "nodejs")) && words.any(|word| word == "--test")
 }
 
 /// The words of each step of `tsc && node --test "test/*.js"`. `None` for any
 /// other shell syntax: it could hide an exit code or a filter.
-fn script_steps(command: &str) -> Option<Vec<Vec<String>>> {
+pub(super) fn script_steps(command: &str) -> Option<Vec<Vec<String>>> {
     let mut steps = vec![Vec::<String>::new()];
     let mut word = None::<String>;
     let mut quote = None;
@@ -308,8 +316,10 @@ impl Parsed {
         entry.first = children
             .first()
             .map_or(index, |child| self.entries[*child].first);
+        // A cut title stays cut, and the run then proves nothing.
+        let title = bounded_text(&entry.title);
         for below in &mut self.entries[entry.first..] {
-            below.title = format!("{} > {}", entry.title, below.title);
+            below.title = bounded_text(&format!("{title} > {}", below.title));
         }
         self.entries.push(entry);
         self.open[depth].push(index);
@@ -343,6 +353,13 @@ impl Parsed {
             skipped: get("skipped")?,
             todo: get("todo")?,
         })
+    }
+
+    /// Whether the output holds the summary of more than one run.
+    fn has_several_summaries(&self) -> bool {
+        ["tests", "pass", "fail"]
+            .iter()
+            .all(|name| self.totals.get(name).is_some_and(|counts| counts.len() > 1))
     }
 
     fn fails_inside(&self, index: usize) -> bool {
@@ -395,24 +412,37 @@ fn spec_result(text: &str) -> Option<(char, &str, &str, Option<&str>)> {
     let mut chars = text.chars();
     let symbol = chars.next().filter(|ch| "✔✖﹣⚠".contains(*ch))?;
     let rest = chars.as_str().strip_prefix(' ')?;
-    let mut plain = None;
-    for (at, _) in rest.match_indices(" (") {
-        let Some((duration, after)) = rest[at + 2..].split_once("ms)") else {
-            continue;
-        };
-        if duration.is_empty() || !duration.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
-            continue;
-        }
-        // A title can hold ` (5ms) # x` too; reading it as a directive only
-        // gives the result less credit.
-        if let Some(directive) = after.strip_prefix(" # ") {
-            return Some((symbol, &rest[..at], duration, Some(directive)));
-        }
-        if after.is_empty() {
-            plain = Some((symbol, &rest[..at], duration, None));
-        }
-    }
-    plain
+    // A title can hold ` (5ms) # x` too; reading it as a directive only gives
+    // the result less credit.
+    let (title, duration, directive) = durations(rest).next()?;
+    Some((symbol, title, duration, directive))
+}
+
+/// Every place a line can end as a result: the text before ` (0.5ms)`, the
+/// duration, and the directive after it.
+fn durations(text: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+    text.match_indices(" (").filter_map(|(at, open)| {
+        let rest = &text[at + open.len()..];
+        let digits = rest
+            .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+            .filter(|digits| *digits > 0)?;
+        let after = rest[digits..].strip_prefix("ms)")?;
+        let directive = after.strip_prefix(" # ");
+        (after.is_empty() || directive.is_some()).then_some((
+            &text[..at],
+            &rest[..digits],
+            directive,
+        ))
+    })
+}
+
+/// Whether a result starts inside the line, after output without a line break.
+fn holds_a_result(line: &str) -> bool {
+    durations(line).last().is_some_and(|(before, ..)| {
+        ["✔ ", "✖ ", "﹣ ", "⚠ "]
+            .iter()
+            .any(|symbol| before.contains(symbol))
+    })
 }
 
 fn parse_spec(lines: &[InputLine<'_>]) -> Parsed {
@@ -456,10 +486,8 @@ fn parse_spec(lines: &[InputLine<'_>]) -> Parsed {
         let indent = text.len() - trimmed.len();
         let Some((symbol, title, duration, directive)) = spec_result(trimmed) else {
             // Output without a line break moves the next result into its line.
-            parsed.malformed |= !trimmed.starts_with(['✔', '✖', '﹣', '⚠', '▶', 'ℹ'])
-                && trimmed
-                    .match_indices(['✔', '✖', '﹣', '⚠'])
-                    .any(|(at, _)| spec_result(&trimmed[at..]).is_some());
+            parsed.malformed |=
+                !trimmed.starts_with(['✔', '✖', '﹣', '⚠', '▶', 'ℹ']) && holds_a_result(trimmed);
             continue;
         };
         if !parsed.totals.is_empty() || !indent.is_multiple_of(2) {
@@ -683,6 +711,15 @@ pub(super) fn normalize(
     parsed.malformed |= parsed.open.iter().skip(1).any(|open| !open.is_empty());
     let summary = parsed.summary();
 
+    // Node knows its own failures, and its exit code agrees.
+    let failures_are_printed = readable
+        && exit_code == Some(0)
+        && summary.as_ref().is_some_and(|summary| summary.failed == 0)
+        && parsed
+            .entries
+            .iter()
+            .any(|entry| entry.outcome == Outcome::Failed);
+
     let mut titles = BTreeMap::<String, usize>::new();
     for entry in &parsed.entries {
         *titles.entry(entry.title.clone()).or_default() += 1;
@@ -692,6 +729,9 @@ pub(super) fn normalize(
     let mut failed_files = 0u64;
     let mut inverted = 0u64;
     for entry in &parsed.entries {
+        if failures_are_printed && entry.outcome == Outcome::Failed {
+            continue;
+        }
         if entry.outcome == Outcome::Failed
             && let Some(location) = &entry.location
         {
@@ -750,10 +790,13 @@ pub(super) fn normalize(
         ..SelectionCoverage::default()
     };
     let mut warnings = Vec::new();
-    if parsed.malformed {
+    let several_runs = parsed.has_several_summaries();
+    if several_runs {
+        warnings.push(SEVERAL_RUNS.to_string());
+    } else if parsed.malformed {
         warnings.push(MISMATCH.to_string());
     }
-    if summary.is_none() {
+    if summary.is_none() && !several_runs {
         warnings.push(
             "node --test printed no single summary; the spec and tap reporters print one"
                 .to_string(),
@@ -803,6 +846,12 @@ pub(super) fn normalize(
     if !readable {
         normalized[UNRELIABLE_RESULTS] = Value::from(UNREADABLE_SCRIPT);
     }
+    if failures_are_printed {
+        normalized[UNPROVEN_RUN] = Value::from(PRINTED_FAILURE);
+    }
+    if several_runs {
+        normalized[UNRELIABLE_RESULTS] = Value::from(SEVERAL_RUNS);
+    }
     let result = provider_result(
         "node_test.v1",
         if tap {
@@ -830,6 +879,9 @@ fn completion(
     exit_code: Option<i32>,
 ) -> Completion {
     let Some(summary) = summary else {
+        if parsed.has_several_summaries() {
+            return Completion::Unproven(SEVERAL_RUNS);
+        }
         return Completion::Unproven("node --test requires one unambiguous completion summary");
     };
     let Some(exit_code) = exit_code else {
@@ -842,12 +894,12 @@ fn completion(
             .entries
             .iter()
             .any(|entry| entry.outcome == Outcome::Failed);
-    if failed && exit_code == 0 {
+    if failed && exit_code == 0 && summary.failed > 0 {
         return Completion::Conflicting(
             "node --test lists failures but the process exited successfully",
         );
     }
-    if !parsed.accounts_for(summary) {
+    if !parsed.accounts_for(summary) || failed && exit_code == 0 {
         return Completion::Conflicting(MISMATCH);
     }
     if !failed && exit_code != 0 {

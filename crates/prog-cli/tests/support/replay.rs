@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{prog_in_dir, stdout};
 
 /// Prints what the test asked for, whatever its arguments are, and writes the
-/// report to the file an option names.
+/// report to the file an option or Playwright's variable names.
 const REPLAY: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 for arg; do
@@ -17,6 +17,9 @@ for arg; do
       cat "$here/report" > "${arg#*=}" ;;
   esac
 done
+if [ -n "$PLAYWRIGHT_JUNIT_OUTPUT_FILE" ]; then
+  cat "$here/report" > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"
+fi
 cat "$here/stdout"
 cat "$here/stderr" >&2
 exit "$(cat "$here/code")"

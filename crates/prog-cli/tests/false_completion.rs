@@ -590,7 +590,7 @@ from pathlib import Path
 state = Path(__file__).with_name("state").read_text().strip()
 FILE = "/repo/src/calc.test.js"
 def report(tests, success, code, extra_files=(), prefix=""):
-    results = [{"ancestorTitles": ["calc"], "title": t, "fullName": "calc " + t, "status": s,
+    results = [{"ancestorTitles": ["calc"], "title": t, "fullName": "calc " + t, "status": s, "failing": False,
                 "failureMessages": ["Error: expect(received).toBe(expected)"] if s == "failed" else []} for t, s in tests]
     count = lambda wanted: sum(1 for _, s in tests if s == wanted)
     files = [{"name": FILE, "status": "failed" if count("failed") else "passed", "message": "", "assertionResults": results}]

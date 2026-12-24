@@ -16,6 +16,8 @@ pub(super) struct Harness {
     /// What qualifies its test ids: `calc`, `calc tests/it.rs`. `None` for
     /// doctests, whose names carry their source path (`calc/src/lib.rs - add`).
     pub label: Option<String>,
+    /// Start of the binary's build hash.
+    hash: String,
 }
 
 /// Parse a `Running …` or `Doc-tests …` progress line.
@@ -31,6 +33,7 @@ pub(super) fn harness_start(line: &str) -> Option<Harness> {
         return (!krate.is_empty() && !krate.contains(char::is_whitespace)).then(|| Harness {
             name: format!("Doc-tests {krate}"),
             label: None,
+            hash: String::new(),
         });
     }
     let rest = line.strip_prefix("Running ")?;
@@ -53,17 +56,19 @@ pub(super) fn harness_start(line: &str) -> Option<Harness> {
     };
     let unit = name.strip_prefix("unittests ");
     let target = unit.unwrap_or(name);
+    let hash = &hash[..hash.len().min(8)];
     let label = match (package, unit) {
         (Some(owner), Some("src/lib.rs")) => owner.to_string(),
         (Some(package), _) => format!("{package} {target}"),
         (None, Some("src/lib.rs")) if !stem.is_empty() => stem.to_string(),
         (None, Some(_)) => format!("{stem} {target}"),
         (None, None) if hash.is_empty() => target.to_string(),
-        (None, None) => format!("{target}#{}", &hash[..hash.len().min(8)]),
+        (None, None) => format!("{target}#{hash}"),
     };
     Some(Harness {
         name: name.to_string(),
         label: Some(label),
+        hash: hash.to_string(),
     })
 }
 
@@ -265,9 +270,23 @@ impl Reports {
         {
             return None;
         }
+        // Before Cargo 1.100, crates of one name in two packages differ only by
+        // their hash.
+        let shared = |label: &str| {
+            let starts = self.starts[..binaries].iter();
+            starts
+                .filter(|start| start.label.as_deref() == Some(label))
+                .count()
+                > 1
+        };
         let mut labels = self.starts[..binaries]
             .iter()
-            .map(|start| start.label.clone())
+            .map(|start| match &start.label {
+                Some(label) if !label.contains('#') && shared(label) => {
+                    Some(format!("{label}#{}", start.hash))
+                }
+                label => label.clone(),
+            })
             .collect::<Vec<_>>();
         labels.resize(self.reports.len(), None);
         Some(labels)

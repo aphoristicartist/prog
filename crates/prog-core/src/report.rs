@@ -10,6 +10,7 @@ use crate::{
     coding_provider::{
         js_source::{Inverted, inverted_tests},
         js_test::strip_ansi,
+        repeated_title,
     },
 };
 
@@ -169,15 +170,23 @@ fn mark_inverted_cases(payload: &mut Value, read_source: ReadSource<'_>) -> Opti
     None
 }
 
-/// The cases of a JUnit payload, named `file > suite > test` like the ids the
-/// Jest, Vitest, and Bun providers use.
-pub(crate) fn junit_population(payload: &Value) -> Option<TestPopulation> {
-    if !is_junit(payload) {
-        return None;
-    }
-    let command_succeeded = payload.pointer("/command/success").and_then(Value::as_bool);
-    let mut attempts = BTreeMap::<String, Vec<&str>>::new();
-    let mut unnamed_failures = 0u64;
+/// The results in a JUnit payload.
+#[derive(Default)]
+struct CaseResults {
+    /// The status of each test, named `file > suite > test` like the ids the
+    /// Jest, Vitest, and Bun providers use.
+    tests: BTreeMap<String, String>,
+    skipped_tests: Vec<String>,
+    passed: u64,
+    failed: u64,
+    executed: u64,
+    unnamed_failures: u64,
+}
+
+fn case_results(payload: &Value) -> Option<CaseResults> {
+    let command_succeeded = payload.pointer("/command/success") == Some(&Value::Bool(true));
+    let mut results = CaseResults::default();
+    let mut cases = BTreeMap::<String, Vec<&str>>::new();
     for case in payload.get("testcases")?.as_array()? {
         let status = case.get("status").and_then(Value::as_str)?;
         let status = match status {
@@ -186,41 +195,67 @@ pub(crate) fn junit_population(payload: &Value) -> Option<TestPopulation> {
             _ => status,
         };
         match case_id(case) {
-            Some(id) => attempts.entry(id).or_default().push(status),
-            None if matches!(status, "failed" | "error") => unnamed_failures += 1,
+            Some(id) => cases.entry(id).or_default().push(status),
+            None if matches!(status, "failed" | "error") => results.unnamed_failures += 1,
             None => {}
         }
     }
-    let tests = attempts
-        .into_iter()
-        .map(|(id, statuses)| {
-            (
-                id,
-                outcome(&statuses, command_succeeded == Some(true)).to_string(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+    for (id, statuses) in cases {
+        if command_succeeded && is_retried_pass(&statuses) {
+            results.passed += 1;
+            results.executed += 1;
+            results.tests.insert(id, "flaky".to_string());
+            continue;
+        }
+        let id = match statuses.len() {
+            1 => id,
+            count => repeated_title(&id, count),
+        };
+        for status in &statuses {
+            match *status {
+                "skipped" => results.skipped_tests.push(id.clone()),
+                "incomplete" => {}
+                status => {
+                    results.executed += 1;
+                    results.passed += u64::from(matches!(status, "passed" | "flaky"));
+                    results.failed += u64::from(matches!(status, "failed" | "error"));
+                }
+            }
+        }
+        results.tests.insert(id, worst(&statuses).to_string());
+    }
+    Some(results)
+}
+
+/// How many cases of a JUnit payload passed and failed.
+pub(crate) fn case_counts(payload: &Value) -> Option<(u64, u64)> {
+    let results = case_results(payload)?;
+    Some((results.passed, results.failed + results.unnamed_failures))
+}
+
+pub(crate) fn junit_population(payload: &Value) -> Option<TestPopulation> {
+    if !is_junit(payload) {
+        return None;
+    }
+    let results = case_results(payload)?;
     let count = |wanted: &[&str]| {
-        tests
-            .values()
+        let statuses = results.tests.values();
+        statuses
             .filter(|status| wanted.contains(&status.as_str()))
             .count() as u64
     };
-    let mut failing = count(&["failed", "error"]) + unnamed_failures;
-    if failing == 0 && command_succeeded == Some(false) {
+    let mut failing = count(&["failed", "error"]) + results.unnamed_failures;
+    if failing == 0 && payload.pointer("/command/success") == Some(&Value::Bool(false)) {
         // Something failed that the report does not name.
         failing = 1;
     }
-    let skipped = count(&["skipped"]);
+    let names_every_test_that_ran =
+        count(&["incomplete"]) == 0 && incomplete_report(payload).is_none();
     Some(TestPopulation {
-        executed: Some(tests.len() as u64 - skipped - count(&["incomplete"])),
+        executed: Some(results.executed),
         failing: Some(failing),
-        skipped: Some(skipped),
-        skipped_tests: tests
-            .iter()
-            .filter(|(_, status)| *status == "skipped")
-            .map(|(id, _)| id.clone())
-            .collect(),
+        skipped: Some(results.skipped_tests.len() as u64),
+        skipped_tests: results.skipped_tests,
         warnings: payload
             .pointer(UNPROVEN)
             .and_then(Value::as_str)
@@ -229,10 +264,9 @@ pub(crate) fn junit_population(payload: &Value) -> Option<TestPopulation> {
             .into_iter()
             .collect(),
         // Every case is listed, unless the report was cut off.
-        names_every_test_that_ran: count(&["incomplete"]) == 0
-            && incomplete_report(payload).is_none(),
+        names_every_test_that_ran,
         one_package: false,
-        tests,
+        tests: results.tests,
     })
 }
 
@@ -249,11 +283,15 @@ fn is_junit(payload: &Value) -> bool {
     payload.get("format").and_then(Value::as_str) == Some("junit_xml")
 }
 
-/// One test may have several cases: Bun writes one per attempt. A pass after
-/// a failure is a retry when the command succeeded, and never outweighs a
-/// failure otherwise.
-fn outcome<'a>(statuses: &[&'a str], command_succeeded: bool) -> &'a str {
-    let worst = |status: &str| match status {
+/// Bun writes one case per attempt. When the command succeeded, a pass after a
+/// failure is a retry. Any other cases with one name are taken as different
+/// tests, because nothing in the report says that they are attempts.
+fn is_retried_pass(statuses: &[&str]) -> bool {
+    matches!(worst(statuses), "failed" | "error") && statuses.last() == Some(&"passed")
+}
+
+fn worst<'a>(statuses: &[&'a str]) -> &'a str {
+    let severity = |status: &str| match status {
         "error" => 5,
         "failed" => 4,
         "incomplete" => 3,
@@ -261,18 +299,11 @@ fn outcome<'a>(statuses: &[&'a str], command_succeeded: bool) -> &'a str {
         "passed" => 0,
         _ => 1,
     };
-    let status = statuses
+    statuses
         .iter()
         .copied()
-        .max_by_key(|status| worst(status))
-        .unwrap_or("incomplete");
-    if matches!(status, "failed" | "error")
-        && command_succeeded
-        && statuses.last() == Some(&"passed")
-    {
-        return "flaky";
-    }
-    status
+        .max_by_key(|status| severity(status))
+        .unwrap_or("incomplete")
 }
 
 fn case_id(case: &Value) -> Option<String> {
@@ -290,7 +321,11 @@ fn case_id(case: &Value) -> Option<String> {
         }
     }
     parts.push(name);
-    Some(parts.join(" > "))
+    let id = parts.join(" > ");
+    Some(match text("project") {
+        Some(project) => format!("[{project}] {id}"),
+        None => id,
+    })
 }
 
 /// The path of the first failed case or SARIF error of a report.
@@ -439,9 +474,12 @@ mod tests {
         );
         assert_eq!((passed.executed, passed.failing), (Some(2), Some(1)));
         assert_eq!(passed.skipped_tests, ["x.test.ts > b"]);
-        // Without a successful command the pass does not hide the failure.
+        // Without a successful command nothing says that the cases are attempts
+        // of one test, and the pass does not hide the failure.
         let failed = population(false, cases);
-        assert_eq!(failed.tests["x.test.ts > d > a"], "failed");
+        let shared = "x.test.ts > d > a [2 tests with this title]";
+        assert_eq!(failed.tests[shared], "failed");
+        assert_eq!(failed.executed, Some(3));
     }
 
     #[test]
