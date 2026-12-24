@@ -214,36 +214,44 @@ fn truncated_or_inconsistent_reports_never_read_as_passing() {
     assert!(warnings.contains("declares 1 failing"), "{warnings}");
 }
 
-/// Large reports parse in linear time (was quadratic: 6.4 s for this input
-/// in a release build).
+/// Large reports parse in linear time (was quadratic: 6.4 s for 20,000 cases
+/// in a release build). Compares two sizes, because a time limit would only
+/// measure the machine.
 #[test]
 fn large_reports_parse_in_linear_time() {
-    let mut xml = String::from("<testsuite name=\"s\" tests=\"20000\" failures=\"1\">\n");
-    for index in 0..20_000 {
-        if index == 19_999 {
-            xml.push_str(&format!(
-                "<testcase name=\"t{index}\" classname=\"m\"><failure/></testcase>\n"
-            ));
-        } else {
+    let observe_cases = |count: usize| {
+        let mut xml = format!("<testsuite name=\"s\" tests=\"{count}\" failures=\"1\">\n");
+        for index in 1..count {
             xml.push_str(&format!("<testcase name=\"t{index}\" classname=\"m\"/>\n"));
         }
+        xml.push_str("<testcase name=\"t0\" classname=\"m\"><failure/></testcase>\n");
+        xml.push_str("</testsuite>\n");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.xml");
+        fs::write(&file, xml).unwrap();
+        let started = Instant::now();
+        let output = prog(&[
+            "--dir",
+            dir.path().join("store").to_str().unwrap(),
+            "observe",
+            "--file",
+            file.to_str().unwrap(),
+        ]);
+        let elapsed = started.elapsed();
+        assert!(output.status.success(), "{}", stdout(&output));
+        elapsed
+    };
+    // Four times the cases: 4 times the time when linear, and over 10 times
+    // for the quadratic parser. Other work on the machine can slow one run.
+    let mut measured = Vec::new();
+    for _ in 0..3 {
+        let (small, large) = (observe_cases(4_000), observe_cases(16_000));
+        if large < small * 8 {
+            return;
+        }
+        measured.push((small, large));
     }
-    xml.push_str("</testsuite>\n");
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("big.xml");
-    fs::write(&file, xml).unwrap();
-    let started = Instant::now();
-    let output = prog(&[
-        "--dir",
-        dir.path().join("store").to_str().unwrap(),
-        "observe",
-        "--file",
-        file.to_str().unwrap(),
-    ]);
-    let elapsed = started.elapsed();
-    assert!(output.status.success(), "{}", stdout(&output));
-    // Generous for a loaded debug build; the quadratic version took minutes.
-    assert!(elapsed.as_secs() < 30, "took {elapsed:?}");
+    panic!("{measured:?}");
 }
 
 #[test]
