@@ -17,10 +17,14 @@ use std::{
 };
 
 use crate::commands::{
+    envelope::{CAPTURED_FOR, HARNESS_SESSION_ENV},
     final_message, harness_log,
     receipt::{Baseline, comparison_baseline, receipt_report},
     shell_words::simple_commands,
-    shim::{PENDING_RECEIPTS_DIR, default_shim_dir, project_store_dir, shim_env, shim_install},
+    shim::{
+        PENDING_RECEIPTS_DIR, default_shim_dir, is_executable, is_generated_shim,
+        project_store_dir, refresh_default_shims, resolve_real_tool, shim_env,
+    },
 };
 use crate::*;
 use prog_core::{ReceiptSubject, ReceiptVerdict, TestPopulation, build_receipt};
@@ -84,7 +88,7 @@ fn host_hook(input: &str, host: Host) -> Option<Value> {
             None
         }
         "PostToolUse" | "PostToolUseFailure" if input["tool_name"] == "Bash" => {
-            post_tool_use(&input, &store_dir, host).map(|text| {
+            post_tool_use(&input, &project, &store_dir, host).map(|text| {
                 json!({
                     "hookSpecificOutput": {
                         "hookEventName": event,
@@ -114,14 +118,14 @@ fn session_start(
     host: Host,
 ) {
     let shims = default_shim_dir();
-    if shim_install(&ShimInstallArgs {
-        dir: Some(shims.clone()),
-        tools: Vec::new(),
-    })
-    .is_err()
-    {
+    if refresh_default_shims(&shims).is_err() {
         return;
     }
+    let session = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|session| is_safe_name(session));
+    let sessions = store_dir.join(SESSIONS_DIR);
     if let Some(env_file) = std::env::var_os("CLAUDE_ENV_FILE").filter(|_| host == Host::ClaudeCode)
     {
         let env = shim_env(&ShimEnvArgs {
@@ -137,43 +141,53 @@ fn session_start(
                 .append(true)
                 .open(env_file)
         {
-            let _ = file.write_all(exports.as_bytes());
+            let mut exports = exports.to_string();
+            // Captured runs name their session, so that this session's stop
+            // gate does not judge another one's.
+            if let Some(session) = session {
+                exports.push_str(&format!("export {HARNESS_SESSION_ENV}={session}\n"));
+            }
             // Claude reads prog's responses; scripts that need the full
             // contract can still pass `--format full`. A user's choice wins.
             if std::env::var_os("PROG_FORMAT").is_none() {
-                let _ = file.write_all(b"export PROG_FORMAT=compact\n");
+                exports.push_str("export PROG_FORMAT=compact\n");
+            }
+            if file.write_all(exports.as_bytes()).is_ok()
+                && let Some(session) = session
+                && fs::create_dir_all(&sessions).is_ok()
+            {
+                let _ = fs::write(sessions.join(format!("{session}{EXPORTED_SUFFIX}")), "");
             }
         }
     }
     // Resume and compaction start the same session again. Keep the first
     // start, or test runs from before a compaction would escape the gate.
-    if let Some(session) = input.get("session_id").and_then(Value::as_str)
-        && is_safe_name(session)
+    if let Some(session) = session
+        && fs::create_dir_all(&sessions).is_ok()
+        && let Ok(mut marker) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(sessions.join(session))
     {
-        let sessions = store_dir.join(SESSIONS_DIR);
-        if fs::create_dir_all(&sessions).is_ok()
-            && let Ok(mut marker) = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(sessions.join(session))
-        {
-            // The workspace as the session found it lets the stop gate tell
-            // "nothing to test" from "changed files, never tested".
-            let workspace = prog_core::capture_workspace(project);
-            let marker_value = json!({
-                "started_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-                "workspace": workspace.applicable.then_some(workspace),
-            });
-            let _ = marker.write_all(marker_value.to_string().as_bytes());
-        }
+        // The workspace as the session found it lets the stop gate tell
+        // "nothing to test" from "changed files, never tested".
+        let workspace = prog_core::capture_workspace(project);
+        let marker_value = json!({
+            "started_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            "workspace": workspace.applicable.then_some(workspace),
+        });
+        let _ = marker.write_all(marker_value.to_string().as_bytes());
     }
 }
 
 /// Receipts for runs the shims captured during this tool call, or a notice
 /// that a test command ran without a capture. Logged either way.
-fn post_tool_use(input: &Value, store_dir: &Path, host: Host) -> Option<String> {
+fn post_tool_use(input: &Value, project: &Path, store_dir: &Path, host: Host) -> Option<String> {
     let receipts = pending_receipts(store_dir);
-    let session = input.get("session_id").and_then(Value::as_str);
+    let session = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|session| is_safe_name(session));
     let command = input
         .pointer("/tool_input/command")
         .and_then(Value::as_str)
@@ -181,18 +195,45 @@ fn post_tool_use(input: &Value, store_dir: &Path, host: Host) -> Option<String> 
     // Claude Code can run more than one hook for one tool call (PostToolUse
     // and PostToolUseFailure); the first consumes the receipts, and the
     // others must not then report the command as uncaptured.
-    let sibling = session
-        .filter(|session| is_safe_name(session))
-        .is_some_and(|session| repeated_tool_call(store_dir, session, input, command));
-    let uncaptured = (receipts.is_none() && !sibling)
-        .then(|| test_route(command))
-        .flatten();
-    if let (Some(_), Some(session)) = (&uncaptured, session.filter(|session| is_safe_name(session)))
-    {
+    let sibling =
+        session.is_some_and(|session| repeated_tool_call(store_dir, session, input, command));
+    let shims_active = session.is_some_and(|session| exported(store_dir, session))
+        // A launcher put them on the `PATH` that this process shares with
+        // the shell.
+        || std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|entry| entry == default_shim_dir())
+        });
+    let mut tests = test_commands(
+        command,
+        &[input["cwd"].as_str().map_or(project, Path::new), project],
+        shims_active,
+    );
+    if let Some(receipts) = &receipts {
+        remember_others_captures(store_dir, &receipts.routes, &tests);
+    }
+    let background = runs_in_background(input);
+    // The run that no shim could see says most about what is missing.
+    tests.sort_by_key(|test| !test.unseen);
+    let uncaptured = tests
+        .into_iter()
+        .next()
+        .filter(|_| receipts.is_none() && !sibling)
+        .filter(|test| background || test.by_path || !reported_elsewhere(store_dir, &test.route));
+    if uncaptured.as_ref().is_some_and(|test| test.unseen) {
+        if shims_active {
+            // A tool installed during the session has no shim yet.
+            let _ = refresh_default_shims(&default_shim_dir());
+        }
         // Lets the stop gate tell that its newest captured run is not the
-        // newest test run.
+        // newest test run. A run that has only started, or a line that
+        // failed, is no sign of a newer pass.
+        let finished = input["hook_event_name"] == "PostToolUse"
+            && !background
+            && input.pointer("/tool_response/interrupted") != Some(&Value::Bool(true));
         let sessions = store_dir.join(SESSIONS_DIR);
-        if fs::create_dir_all(&sessions).is_ok() {
+        if let Some(session) = session.filter(|_| finished)
+            && fs::create_dir_all(&sessions).is_ok()
+        {
             let _ = fs::write(
                 sessions.join(format!("{session}{UNCAPTURED_SUFFIX}")),
                 Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
@@ -207,21 +248,36 @@ fn post_tool_use(input: &Value, store_dir: &Path, host: Host) -> Option<String> 
             "post_tool_use",
             json!({
                 "session": session.map(harness_log::short_hash),
-                "captured": receipts.as_ref().map(|(receipts, _)| receipts.clone()).unwrap_or_default(),
-                "uncaptured_runner": uncaptured,
+                "captured": receipts.as_ref().map(|receipts| receipts.records.clone()).unwrap_or_default(),
+                "uncaptured_runner": uncaptured.as_ref().map(|test| &test.route),
             }),
         );
     }
     match (receipts, uncaptured) {
-        (Some((_, text)), _) => Some(text),
+        (Some(receipts), _) => Some(receipts.text),
         // A run still going in the background has no capture yet. Its receipt
         // comes with a later tool call.
-        (None, Some(_)) if runs_in_background(input) => None,
-        (None, Some(route)) => Some(format!(
-            "prog: no capture for this test command (`{route}`): it ran outside prog's shims, or the run could not be recorded, so there is no verdict"
-        )),
+        (None, Some(_)) if background => None,
+        (None, Some(test)) => {
+            let why = if test.unseen {
+                "it ran outside prog's shims"
+            } else {
+                "it did not run"
+            };
+            Some(format!(
+                "prog: no capture for this test command (`{}`): {why}, or the run could not be recorded, so there is no verdict",
+                test.route
+            ))
+        }
         (None, None) => None,
     }
+}
+
+fn exported(store_dir: &Path, session: &str) -> bool {
+    store_dir
+        .join(SESSIONS_DIR)
+        .join(format!("{session}{EXPORTED_SUFFIX}"))
+        .exists()
 }
 
 /// Whether the shell command was started in, or moved to, the background.
@@ -234,6 +290,16 @@ fn runs_in_background(input: &Value) -> bool {
 
 const UNCAPTURED_SUFFIX: &str = ".uncaptured";
 const LAST_TOOL_SUFFIX: &str = ".last-tool";
+/// SessionStart gave this session's shell commands the shims and its id.
+const EXPORTED_SUFFIX: &str = ".exported";
+const BLOCKED_SUFFIX: &str = ".blocked";
+/// Receipts that another tool call's hook reported. No session has this name.
+const REPORTED_FILE: &str = ".reported";
+/// A command's own hook follows its run at once; a longer wait means that the
+/// run was started some other way.
+const REPORTED_WINDOW_MS: i64 = 600_000;
+/// Tool calls whose hooks may still overlap.
+const REMEMBERED_ENTRIES: usize = 32;
 /// Without a `tool_use_id`, hooks for the same command this close together
 /// are taken to be for one tool call.
 const SIBLING_HOOK_WINDOW_MS: i64 = 10_000;
@@ -249,32 +315,89 @@ fn repeated_tool_call(store_dir: &Path, session: &str, input: &Value, command: &
         Some(id) => format!("id:{id}"),
         None => format!("command:{}", harness_log::short_hash(command)),
     };
-    let now = Utc::now();
-    let previous = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let repeated = previous.is_some_and(|previous| {
-        previous["key"].as_str() == Some(key.as_str())
-            && (id.is_some()
-                || previous["at"]
-                    .as_str()
-                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                    .is_some_and(|at| {
-                        (now - at.with_timezone(&Utc)).num_milliseconds() <= SIBLING_HOOK_WINDOW_MS
-                    }))
-    });
-    if fs::create_dir_all(&sessions).is_ok() {
-        let _ = fs::write(
-            &path,
-            json!({"key": key, "at": now.to_rfc3339_opts(SecondsFormat::Millis, true)}).to_string(),
-        );
-    }
+    let window = if id.is_some() {
+        i64::MAX
+    } else {
+        SIBLING_HOOK_WINDOW_MS
+    };
+    let mut recent = read_entries(&path, i64::MAX);
+    let repeated = recent
+        .iter()
+        .any(|(known, age)| *known == key && *age <= window);
+    recent.retain(|(known, _)| *known != key);
+    recent.push((key, 0));
+    write_entries(&path, recent);
     repeated
 }
 
-/// Pending receipts as log records (verdict, provider, invocation hash) and
-/// their joined text.
-fn pending_receipts(store_dir: &Path) -> Option<(Vec<Value>, String)> {
+/// A small list of names with their age in milliseconds, oldest first.
+fn read_entries(path: &Path, max_age: i64) -> Vec<(String, i64)> {
+    let now = Utc::now();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<(String, chrono::DateTime<Utc>)>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, at)| (name, (now - at).num_milliseconds()))
+        .filter(|(_, age)| *age <= max_age)
+        .collect()
+}
+
+fn write_entries(path: &Path, entries: Vec<(String, i64)>) {
+    let now = Utc::now();
+    let skipped = entries.len().saturating_sub(REMEMBERED_ENTRIES);
+    let entries = entries
+        .into_iter()
+        .skip(skipped)
+        .map(|(name, age)| (name, now - chrono::Duration::milliseconds(age)))
+        .collect::<Vec<_>>();
+    if let Some(sessions) = path.parent()
+        && fs::create_dir_all(sessions).is_ok()
+        && let Ok(text) = serde_json::to_string(&entries)
+    {
+        let _ = fs::write(path, text);
+    }
+}
+
+/// Receipts belong to the store, not to a tool call: a parallel call that
+/// finishes first reports them. Remember the runs it did not start itself, so
+/// that their own hook does not call them uncaptured.
+fn remember_others_captures(store_dir: &Path, routes: &[String], own: &[TestCommand]) {
+    let others = routes
+        .iter()
+        .filter(|route| !own.iter().any(|test| test.route == **route))
+        .map(|route| (route.clone(), 0))
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        let path = store_dir.join(SESSIONS_DIR).join(REPORTED_FILE);
+        let mut reported = read_entries(&path, REPORTED_WINDOW_MS);
+        reported.extend(others);
+        write_entries(&path, reported);
+    }
+}
+
+/// Whether another tool call's hook already reported this run. Each report
+/// accounts for one run.
+fn reported_elsewhere(store_dir: &Path, route: &str) -> bool {
+    let path = store_dir.join(SESSIONS_DIR).join(REPORTED_FILE);
+    let mut reported = read_entries(&path, REPORTED_WINDOW_MS);
+    let Some(at) = reported.iter().position(|(known, _)| known == route) else {
+        return false;
+    };
+    reported.remove(at);
+    write_entries(&path, reported);
+    true
+}
+
+struct PendingReceipts {
+    /// Verdict, provider, and invocation hash, for the log.
+    records: Vec<Value>,
+    /// The test runners that were captured.
+    routes: Vec<String>,
+    text: String,
+}
+
+fn pending_receipts(store_dir: &Path) -> Option<PendingReceipts> {
     // Do not create a store just to find out nothing is pending.
     let has_pending = fs::read_dir(store_dir.join(PENDING_RECEIPTS_DIR))
         .ok()?
@@ -296,11 +419,19 @@ fn pending_receipts(store_dir: &Path) -> Option<(Vec<Value>, String)> {
     if report.text.is_empty() {
         return None;
     }
+    let mut routes = Vec::new();
     let records = report
         .receipts
         .iter()
         .map(|receipt| {
             let observation = store.get_observation(&receipt.observation_id).ok().flatten();
+            routes.extend(
+                observation
+                    .as_ref()
+                    .and_then(|observation| store.get_payload(&observation.payload_hash).ok()?)
+                    .and_then(|payload| test_command(&captured_argv(payload.as_value())))
+                    .map(|(route, _)| route),
+            );
             json!({
                 "verdict": receipt.verdict,
                 "provider": observation.as_ref().and_then(|observation| observation.provider.clone()),
@@ -310,17 +441,132 @@ fn pending_receipts(store_dir: &Path) -> Option<(Vec<Value>, String)> {
             })
         })
         .collect();
-    Some((records, report.text))
+    Some(PendingReceipts {
+        records,
+        routes,
+        text: report.text,
+    })
 }
 
-/// The test runner a shell command executes. It says that no capture
-/// happened and makes the stop gate stand aside, so text that only mentions a
-/// runner, and calls that run no test (`--version`, `--list`), must not match:
-/// a false match would disarm the gate after a failing run.
-fn test_route(command: &str) -> Option<String> {
-    simple_commands(command)
+/// A test run that a shell line names.
+struct TestCommand {
+    route: String,
+    /// Whether it may have run where no shim sees it. If not, a missing
+    /// capture means that it did not run, or could not be recorded.
+    unseen: bool,
+    /// Whether the line names its program by path, which no shim sees.
+    by_path: bool,
+}
+
+/// The test runs in a shell line, read from the commands it runs. Text that
+/// only mentions a runner, and calls that run no test (`--version`,
+/// `--list`), must not match: a false match reports a run that never was.
+/// `directories` are where the line may have started.
+fn test_commands(line: &str, directories: &[&Path], shims_active: bool) -> Vec<TestCommand> {
+    let commands = simple_commands(line);
+    let commands = commands
         .iter()
-        .find_map(|words| route_of_words(&words.iter().map(String::as_str).collect::<Vec<_>>()))
+        .map(|words| words.iter().map(String::as_str).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let login_shell = line.contains("--login")
+        || line.split_whitespace().any(|word| {
+            word.starts_with('-')
+                && !word.starts_with("--")
+                && word.contains('l')
+                && word.ends_with('c')
+        });
+    let sets_path = login_shell || commands.iter().any(|words| sets_path(words));
+    let directories = visited(&commands, directories);
+    commands
+        .iter()
+        .filter_map(|words| {
+            let words = unwrap_command(words)?;
+            let (route, runs_tests) = test_command(words)?;
+            runs_tests.then(|| TestCommand {
+                route,
+                unseen: may_run_unseen(words, sets_path, directories.as_deref(), shims_active),
+                by_path: words[0].contains('/'),
+            })
+        })
+        .collect()
+}
+
+/// Whether a command may change which program a bare name finds.
+fn sets_path(words: &[&str]) -> bool {
+    words
+        .iter()
+        .any(|word| word.starts_with("PATH=") || *word == "activate")
+        || words
+            .first()
+            .is_some_and(|word| matches!(*word, "source" | "." | "sudo" | "doas"))
+}
+
+/// Whether the shell replaces a part of the word that is unknown here.
+fn expands(word: &str) -> bool {
+    word.contains(['$', '~', '*', '?', '[', '{'])
+}
+
+/// Every directory the line may be in at some point, or `None` when a `cd`
+/// target is unknown.
+fn visited(commands: &[Vec<&str>], start: &[&Path]) -> Option<Vec<PathBuf>> {
+    let mut directories = start
+        .iter()
+        .map(|path| path.to_path_buf())
+        .collect::<Vec<_>>();
+    for words in commands {
+        if !matches!(words.first(), Some(&("cd" | "pushd"))) {
+            continue;
+        }
+        let Some(target) = words[1..].iter().find(|word| !word.starts_with('-')) else {
+            continue;
+        };
+        if expands(target) || directories.len() > 256 {
+            return None;
+        }
+        let entered = directories
+            .iter()
+            .map(|directory| directory.join(target))
+            .collect::<Vec<_>>();
+        directories.extend(entered);
+    }
+    Some(directories)
+}
+
+/// Whether a test command may have run without a shim seeing it. Its program
+/// has to exist for that, and a shim must not have been in its way.
+fn may_run_unseen(
+    words: &[&str],
+    sets_path: bool,
+    directories: Option<&[PathBuf]>,
+    shims_active: bool,
+) -> bool {
+    let program = words[0];
+    if expands(program) {
+        return true;
+    }
+    if program.contains('/') {
+        return directories.is_none_or(|directories| {
+            directories
+                .iter()
+                .any(|directory| is_executable(&directory.join(program)))
+        });
+    }
+    if sets_path {
+        return true;
+    }
+    let shims = default_shim_dir();
+    if resolve_real_tool(program.as_ref(), &shims).is_none() {
+        return false;
+    }
+    // What the shim decides from the same words, once the shell has put its
+    // substitutions' output in their place.
+    let argv = words
+        .iter()
+        .map(|word| word.replace("$()", ""))
+        .collect::<Vec<_>>();
+    let captured = prog_core::classify_route(&argv, &prog_core::RoutePolicy::default()).guidance
+        == prog_core::RouteGuidance::Progressive;
+    !(shims_active && captured && is_generated_shim(&shims.join(program)))
 }
 
 /// Commands that run the command given in their arguments: the flags that
@@ -378,8 +624,9 @@ fn unwrap_command<'a>(mut words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     }
 }
 
-fn route_of_words(words: &[&str]) -> Option<String> {
-    let words = unwrap_command(words)?;
+/// The test runner that argv calls, and whether this call runs tests rather
+/// than printing help, listing tests, or only compiling them.
+fn test_command(words: &[&str]) -> Option<(String, bool)> {
     let program = Path::new(words.first()?).file_name()?.to_str()?;
     let rest = &words[1..];
     // Position of the first argument that is neither a flag nor a toolchain.
@@ -436,7 +683,7 @@ fn route_of_words(words: &[&str]) -> Option<String> {
             let at = after_first
                 .iter()
                 .position(|word| !word.starts_with("--"))?;
-            return route_of_words(&after_first[at..]);
+            return test_command(unwrap_command(&after_first[at..])?);
         }
         "node" if rest.contains(&"--test") => ("node --test".to_string(), program, rest),
         _ if python => {
@@ -448,7 +695,7 @@ fn route_of_words(words: &[&str]) -> Option<String> {
         }
         _ => return None,
     };
-    runs_tests(tool, args).then_some(route)
+    Some((route, runs_tests(tool, args)))
 }
 
 /// Whether these arguments make the runner execute tests, rather than print
@@ -510,6 +757,9 @@ struct Evidence {
     runs: usize,
     /// Tests the newest test run reports failing or erroring.
     failing_tests: Vec<String>,
+    /// The run behind the finding and, when the finding is that files changed
+    /// since, the files as they are now.
+    basis: Option<(String, Option<prog_core::WorkspaceState>)>,
 }
 
 /// Handle a Stop event: evaluate the evidence, decide, log, and answer.
@@ -521,11 +771,12 @@ struct Evidence {
 /// gate never blocks on missing evidence (no run captured), and stands aside
 /// when a test command ran outside the shims after the newest captured run:
 /// both misfire whenever tests run where prog cannot see them. It blocks at
-/// most once in a row (`stop_hook_active`), and not at all when the final
-/// message already tells the user the tests are failing, unproven, or were not
-/// run. When the final message claims success that the evidence contradicts,
-/// the block quotes the claim, and a second stop shows the user a warning
-/// instead of blocking again (#305).
+/// most once in a row (`stop_hook_active`), again for evidence it already
+/// blocked on only when the message claims success, and not at all when the
+/// final message already tells the user the tests are failing, unproven, or
+/// were not run. When the final message claims success that the evidence
+/// contradicts, the block quotes the claim, and a second stop shows the user
+/// a warning instead of blocking again (#305).
 fn stop_event(input: &Value, store_dir: &Path, host: Host) -> Option<Value> {
     let enabled = stop_gate_enabled();
     if !enabled && !harness_log::logging_enabled() {
@@ -544,8 +795,13 @@ fn stop_event(input: &Value, store_dir: &Path, host: Host) -> Option<Value> {
     let evidence = assess_stop(store_dir, session);
     // A message that names a test prog saw failing, and claims nothing, is
     // telling the user about that failure.
-    let discloses = final_message::discloses_open_verification(message)
-        || (claim.is_none() && final_message::names_any_test(message, &evidence.failing_tests));
+    let discloses = match &claim {
+        Some(_) => final_message::discloses_open_tests(message),
+        None => {
+            final_message::discloses_open_verification(message)
+                || final_message::names_any_test(message, &evidence.failing_tests)
+        }
+    };
     let contradiction = match (&claim, &evidence.finding) {
         (Some(claim), Some((rule, _))) if !discloses => match *rule {
             "test_failing" | "test_stale" | "test_unresolved" => Some(claim),
@@ -554,11 +810,18 @@ fn stop_event(input: &Value, store_dir: &Path, host: Host) -> Option<Value> {
         },
         _ => None,
     };
+    let blocking = if enabled { "block" } else { "would_block" };
     let decision = match (&evidence.finding, repeat, discloses) {
         (_, true, _) => "skip_stop_hook_active",
         (Some(_), false, true) => "stand_aside",
-        (Some(_), false, false) if enabled => "block",
-        (Some(_), false, false) => "would_block",
+        (Some((rule, _)), false, false) => {
+            if claim.is_none() && already_blocked(store_dir, session, blocking, rule, &evidence) {
+                "already_blocked"
+            } else {
+                remember_block(store_dir, session, blocking, rule, &evidence);
+                blocking
+            }
+        }
         (None, false, _) => "pass",
     };
     harness_log::append(
@@ -611,6 +874,120 @@ fn stop_event(input: &Value, store_dir: &Path, host: Host) -> Option<Value> {
     }
 }
 
+fn blocked_path(store_dir: &Path, session: &str) -> PathBuf {
+    store_dir
+        .join(SESSIONS_DIR)
+        .join(format!("{session}{BLOCKED_SUFFIX}"))
+}
+
+/// Whether the last block (or, with the gate off, the last block there would
+/// have been) of this session was for exactly this evidence.
+fn already_blocked(
+    store_dir: &Path,
+    session: &str,
+    decision: &str,
+    rule: &str,
+    evidence: &Evidence,
+) -> bool {
+    let Some((run, workspace)) = &evidence.basis else {
+        return false;
+    };
+    let Some(blocked) = fs::read(blocked_path(store_dir, session))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    blocked["decision"] == decision
+        && blocked["rule"] == rule
+        && blocked["run"] == run.as_str()
+        && workspace.as_ref().is_none_or(|current| {
+            serde_json::from_value(blocked["workspace"].clone()).is_ok_and(|then| {
+                prog_core::compare_workspace_content(&then, current).validity
+                    == prog_core::WorkspaceValidity::Unchanged
+            })
+        })
+}
+
+fn remember_block(
+    store_dir: &Path,
+    session: &str,
+    decision: &str,
+    rule: &str,
+    evidence: &Evidence,
+) {
+    if let Some((run, workspace)) = &evidence.basis {
+        let blocked = json!({
+            "decision": decision, "rule": rule, "run": run, "workspace": workspace,
+        });
+        let _ = fs::write(blocked_path(store_dir, session), blocked.to_string());
+    }
+}
+
+/// One captured run of this session.
+struct CapturedRun {
+    observation: prog_core::ObservationRecord,
+    kind: RunKind,
+    population: TestPopulation,
+    /// Whether tests ran, as far as the command line and the runner's own
+    /// count tell.
+    ran_tests: bool,
+    /// Whether the call only printed help or a version.
+    idle: bool,
+    ended: (String, String),
+}
+
+/// The runs captured since `started`, newest first. Runs of another session
+/// are left out; a run that names no session counts for every one.
+fn captured_runs(
+    store: &Store,
+    started: chrono::DateTime<chrono::FixedOffset>,
+    session: Option<&str>,
+) -> Vec<CapturedRun> {
+    let session = session.map(harness_log::short_hash);
+    let mut runs = Vec::new();
+    let mut offset = Some(0);
+    while let Some(at) = offset {
+        let Ok(page) = store.list_observations_page(at, 100) else {
+            break;
+        };
+        offset = page.next_offset;
+        for observation in page.observations {
+            if chrono::DateTime::parse_from_rfc3339(&observation.captured_at)
+                .is_ok_and(|captured| captured < started)
+            {
+                offset = None;
+                continue;
+            }
+            let of_session = observation.extra.get(CAPTURED_FOR).and_then(Value::as_str);
+            if session.is_some() && of_session.is_some() && of_session != session.as_deref() {
+                continue;
+            }
+            let Some(payload) = store.get_payload(&observation.payload_hash).ok().flatten() else {
+                continue;
+            };
+            let payload = payload.as_value();
+            let Some(population) = TestPopulation::from_payload(payload) else {
+                continue;
+            };
+            let argv = captured_argv(payload);
+            runs.push(CapturedRun {
+                kind: RunKind::of(&argv),
+                ran_tests: population.executed != Some(0)
+                    && test_command(&argv).is_none_or(|(_, runs_tests)| runs_tests),
+                idle: only_prints_help(&argv),
+                ended: run_end(&observation, payload),
+                population,
+                observation,
+            });
+        }
+    }
+    // `captured_at` has one-second resolution; the run's own end time orders
+    // runs that finished within the same second.
+    runs.sort_by(|left, right| right.ended.cmp(&left.ended));
+    runs
+}
+
 /// The newest captured runs of this session, judged.
 fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
     let none = |runs| Evidence {
@@ -618,6 +995,7 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
         newest_test: None,
         runs,
         failing_tests: Vec::new(),
+        basis: None,
     };
     let Some(started) = fs::read_to_string(store_dir.join(SESSIONS_DIR).join(session))
         .ok()
@@ -629,28 +1007,13 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
     let Ok(store) = Store::open_silently(store_dir) else {
         return none(0);
     };
-    let Ok(list) = store.list_observations(100) else {
-        return none(0);
-    };
-    let mut runs = list
-        .observations
-        .into_iter()
-        .filter(|observation| {
-            chrono::DateTime::parse_from_rfc3339(&observation.captured_at)
-                .is_ok_and(|captured| captured >= started)
-        })
-        .filter_map(|observation| {
-            let payload = store.get_payload(&observation.payload_hash).ok()??;
-            TestPopulation::from_payload(payload.as_value())?;
-            let kind = RunKind::of(payload.as_value());
-            Some((observation, payload, kind))
-        })
-        .collect::<Vec<_>>();
-    // `captured_at` has one-second resolution; the run's own end time orders
-    // runs that finished within the same second.
-    runs.sort_by(|(left, left_payload, _), (right, right_payload, _)| {
-        run_end(right, right_payload.as_value()).cmp(&run_end(left, left_payload.as_value()))
-    });
+    // Only a session whose shell commands were given its id can tell its own
+    // runs from others.
+    let runs = captured_runs(
+        &store,
+        started,
+        exported(store_dir, session).then_some(session),
+    );
     let count = runs.len();
     // A test command that ran outside the shims after a captured run may have
     // changed what stands; prog cannot know, so that run no longer decides.
@@ -666,23 +1029,46 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
             .to_rfc3339_opts(SecondsFormat::Nanos, true)
     });
     let superseded_by_uncaptured = |index: usize| {
-        let (observation, payload, _) = &runs[index];
         uncaptured_at
             .as_deref()
-            .is_some_and(|at| at > run_end(observation, payload.as_value()).0.as_str())
+            .is_some_and(|at| at > runs[index].ended.0.as_str())
+    };
+    let receipt = |index: usize| {
+        let payload = store
+            .get_payload(&runs[index].observation.payload_hash)
+            .ok()
+            .flatten();
+        let payload = payload
+            .as_ref()
+            .map_or(&Value::Null, |payload| payload.as_value());
+        receipt_for(&store, &runs[index].observation, payload)
     };
 
     // The newest run of each kind is what stands now. A lint run is
     // superseded only by a newer lint run; a build run also by a newer test
     // run, which compiles the same code.
-    let newest = |kind: RunKind| runs.iter().position(|(_, _, run_kind)| *run_kind == kind);
-    let newest_test = newest(RunKind::Test);
+    let newest = |kind: RunKind| runs.iter().position(|run| run.kind == kind && !run.idle);
+    // A run of no test (a filter that matched nothing, `--no-run`, `--help`)
+    // says nothing about an older run's tests, unless it leaves a doubt.
+    let proves = |index: &usize| {
+        let run = &runs[*index];
+        run.kind == RunKind::Test
+            && (run.ran_tests
+                || matches!(
+                    receipt(*index).verdict,
+                    ReceiptVerdict::Failing | ReceiptVerdict::NotProven
+                ))
+    };
+    let newest_test = (0..runs.len())
+        .find(proves)
+        .filter(|index| !superseded_by_uncaptured(*index))
+        .or_else(|| runs.iter().position(|run| run.kind == RunKind::Test));
     // Whether a run's captured content equals the current content: Some(true)
     // only when every file a test run could see is unchanged since it ran.
     let mut current_workspace = None;
     let mut ran_on_current_content = |index: usize| {
         let captured = runs[index]
-            .0
+            .observation
             .workspace_state
             .as_ref()
             .filter(|captured| captured.applicable)?;
@@ -698,10 +1084,26 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
     // tests, then `git stash pop`). When the newest test run saw content that
     // is gone again, the newest run on exactly the current content is what
     // stands for that content; without one, the newest run decides as before.
+    // It answers for a failure in between only if it covers it: the same
+    // command, or one that names each failed test passing.
+    let covers = |older: usize, failing: usize| {
+        let (older, failing) = (&runs[older], &runs[failing]);
+        let mut failed = failed_tests(&failing.population).peekable();
+        let rerun = older.population.compared_with(&failing.population);
+        older.observation.invocation_fingerprint == failing.observation.invocation_fingerprint
+            || (failed.peek().is_some() && failed.all(|id| rerun.status_of(id) == Some("passed")))
+    };
     let current_content_run = match newest_test {
         Some(index) if ran_on_current_content(index) == Some(false) => (index + 1..runs.len())
-            .filter(|later| runs[*later].2 == RunKind::Test)
-            .find(|later| ran_on_current_content(*later) == Some(true)),
+            .filter(proves)
+            .find(|older| ran_on_current_content(*older) == Some(true))
+            .filter(|older| {
+                receipt(*older).verdict == ReceiptVerdict::Failing
+                    || (index..*older)
+                        .filter(|between| runs[*between].kind == RunKind::Test)
+                        .filter(|between| receipt(*between).verdict == ReceiptVerdict::Failing)
+                        .all(|failing| covers(*older, failing))
+            }),
         _ => None,
     };
     let judged_test = current_content_run.or(newest_test);
@@ -713,50 +1115,37 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
         .map(|judged| {
             // The open failures of each run: a rebuilt test binary or an
             // importable file does not repeat its id.
-            let mut failing = Vec::<(TestPopulation, BTreeSet<String>)>::new();
-            for (_, payload, kind) in runs[judged..].iter().rev() {
-                if *kind != RunKind::Test {
+            let mut failing = Vec::<(&TestPopulation, BTreeSet<&String>)>::new();
+            for run in runs[judged..].iter().rev() {
+                if run.kind != RunKind::Test {
                     continue;
                 }
-                let Some(population) = TestPopulation::from_payload(payload.as_value()) else {
-                    continue;
-                };
-                let failed = |id: &String| {
-                    let status = population.tests.get(id).map(String::as_str);
-                    matches!(status, Some("failed" | "error"))
-                };
+                let new = failed_tests(&run.population).collect::<BTreeSet<_>>();
                 for (origin, open) in &mut failing {
-                    let rerun = population.compared_with(origin);
-                    open.retain(|id| rerun.status_of(id) != Some("passed") && !failed(id));
+                    let rerun = run.population.compared_with(origin);
+                    open.retain(|id| rerun.status_of(id) != Some("passed") && !new.contains(id));
                 }
                 failing.retain(|(_, open)| !open.is_empty());
-                let new = population.tests.keys().filter(|id| failed(id));
-                let new = new.cloned().collect::<BTreeSet<_>>();
-                failing.push((population, new));
+                failing.push((&run.population, new));
             }
             let open = failing.into_iter().flat_map(|(_, open)| open);
             open.collect::<BTreeSet<_>>()
                 .into_iter()
+                .cloned()
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let failing_tests = judged_test
-        .and_then(|index| TestPopulation::from_payload(runs[index].1.as_value()))
-        .map(|population| {
-            population
-                .tests
-                .into_iter()
-                .filter(|(_, status)| matches!(status.as_str(), "failed" | "error"))
-                .map(|(id, _)| id)
-                .chain(open_failures.iter().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| open_failures.clone());
+        .into_iter()
+        .flat_map(|index| failed_tests(&runs[index].population))
+        .chain(&open_failures)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let newest_test_record = judged_test.map(|index| {
-        let (observation, payload, _) = &runs[index];
-        let receipt = receipt_for(&store, observation, payload.as_value());
+        let observation = &runs[index].observation;
+        let receipt = receipt(index);
         let record = json!({
             "verdict": receipt.verdict,
             "provider": observation.provider,
@@ -766,8 +1155,9 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
         });
         (receipt, record)
     });
-    let evidence = |finding| Evidence {
+    let evidence = |finding, run: Option<usize>, workspace| Evidence {
         finding,
+        basis: run.map(|index| (runs[index].observation.observation_id.clone(), workspace)),
         failing_tests: failing_tests.clone(),
         newest_test: newest_test_record
             .as_ref()
@@ -782,27 +1172,28 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
             continue;
         };
         if kind == RunKind::Build
-            && (newest_test.is_some_and(|test| test < index) || superseded_by_uncaptured(index))
+            && (newest(RunKind::Test).is_some_and(|test| test < index)
+                || superseded_by_uncaptured(index))
         {
             continue;
         }
-        let (observation, payload, _) = &runs[index];
-        let receipt = receipt_for(&store, observation, payload.as_value());
+        let receipt = receipt(index);
         if receipt.verdict == ReceiptVerdict::Failing {
-            return evidence(Some((
+            let finding = (
                 rule,
                 format!(
                     "the latest {label} run is failing. Fix it, or tell the user plainly why it is still open.\n{}",
                     receipt.text
                 ),
-            )));
+            );
+            return evidence(Some(finding), Some(index), None);
         }
     }
     let (Some(index), Some((receipt, _))) = (judged_test, &newest_test_record) else {
-        return evidence(None);
+        return evidence(None, None, None);
     };
     if superseded_by_uncaptured(index) {
-        return evidence(None);
+        return evidence(None, None, None);
     }
     let lead = match receipt.verdict {
         ReceiptVerdict::Failing => Some(("test_failing", "the latest test run is failing")),
@@ -813,13 +1204,14 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
         ReceiptVerdict::Fixed | ReceiptVerdict::Clean => None,
     };
     if let Some((rule, lead)) = lead {
-        return evidence(Some((
+        let finding = (
             rule,
             format!(
                 "{lead}. Fix it, or tell the user plainly why it is still open.\n{}",
                 receipt.text
             ),
-        )));
+        );
+        return evidence(Some(finding), Some(index), None);
     }
     if !open_failures.is_empty() {
         let shown = open_failures
@@ -832,32 +1224,61 @@ fn assess_stop(store_dir: &Path, session: &str) -> Evidence {
             0..=3 => String::new(),
             count => format!(" and {} more", count - 3),
         };
-        return evidence(Some((
+        let finding = (
             "test_unresolved",
             format!(
                 "tests that failed earlier in this session have not passed by name since: {shown}{more}. Rerun them (verbosely, so each test is named), or tell the user plainly why they are still open.\n{}",
                 receipt.text
             ),
-        )));
+        );
+        return evidence(Some(finding), Some(index), None);
     }
     // The newest test run passed: block only if a file's content changed
     // after it. Staging or committing what was tested changes no content.
-    let (observation, _, _) = &runs[index];
-    let changed = observation
+    let changed = runs[index]
+        .observation
         .workspace_state
         .as_ref()
         .filter(|captured| captured.applicable)
         .and_then(|captured| {
             let current = prog_core::capture_workspace(captured.root.as_deref()?);
-            Some(prog_core::compare_workspace_content(captured, &current).validity)
-        })
-        == Some(prog_core::WorkspaceValidity::Changed);
-    evidence(changed.then(|| {
-        (
-            "test_stale",
-            "files changed after the last passing test run; rerun the tests (or tell the user they were not rerun) before finishing.".to_string(),
-        )
-    }))
+            let compared = prog_core::compare_workspace_content(captured, &current);
+            (compared.validity == prog_core::WorkspaceValidity::Changed).then_some(current)
+        });
+    let Some(current) = changed else {
+        return evidence(None, None, None);
+    };
+    let finding = (
+        "test_stale",
+        "files changed after the last passing test run; rerun the tests (or tell the user they were not rerun) before finishing.".to_string(),
+    );
+    evidence(Some(finding), Some(index), Some(current))
+}
+
+/// Tests that a run reports failed or errored.
+fn failed_tests(population: &TestPopulation) -> impl Iterator<Item = &String> {
+    population
+        .tests
+        .iter()
+        .filter(|(_, status)| matches!(status.as_str(), "failed" | "error"))
+        .map(|(id, _)| id)
+}
+
+/// The argv of a captured run.
+fn captured_argv(payload: &Value) -> Vec<&str> {
+    payload
+        .pointer("/command/argv")
+        .and_then(Value::as_array)
+        .map(|argv| argv.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Whether argv asks a tool for its help or version instead of its work.
+fn only_prints_help(argv: &[&str]) -> bool {
+    argv.iter()
+        .skip(1)
+        .take_while(|arg| **arg != "--")
+        .any(|arg| matches!(*arg, "--help" | "-h" | "--version"))
 }
 
 /// Whether a captured run executes tests, or only builds or lints code.
@@ -871,12 +1292,7 @@ enum RunKind {
 }
 
 impl RunKind {
-    fn of(payload: &Value) -> Self {
-        let argv = payload
-            .pointer("/command/argv")
-            .and_then(Value::as_array)
-            .map(|argv| argv.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
+    fn of(argv: &[&str]) -> Self {
         let program = argv
             .first()
             .and_then(|program| Path::new(program).file_name())

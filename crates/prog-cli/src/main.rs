@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::{SecondsFormat, Utc};
-use clap::{Parser, error::ErrorKind};
+use clap::error::ErrorKind;
 use prog_adapters::{
     cli::{CliOperation, CliSource},
     http::{DEFAULT_MAX_RESPONSE_BYTES, HttpOperation, HttpSource},
@@ -98,7 +98,7 @@ use commands::{
         bound_readiness_report, bound_session_trail, declare_recipe_obligation, readiness_report,
         session_show,
     },
-    shim::{shim_env, shim_exec, shim_install, shim_list, shim_uninstall},
+    shim::{ShimCall, shim_env, shim_exec, shim_install, shim_list, shim_uninstall},
     source::{shell_quote, source_command},
     status::status_report,
     update::update_command,
@@ -217,10 +217,26 @@ impl InvocationContext {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     storage_guard::install_panic_hook();
 
-    let cli = match Cli::try_parse() {
+    // A shim must reproduce the wrapped tool exactly, so it runs before any
+    // step that could print prog's own output (usage errors, logging, budget
+    // validation errors).
+    if let Some(call) = ShimCall::from_command_line() {
+        return shim_exec(call).await;
+    }
+    // Hooks also come before the option parser: a `PROG_*` value that the
+    // parser rejects must not switch them off.
+    if let [_, harness, hook, host] = &std::env::args_os().collect::<Vec<_>>()[..]
+        && harness == "harness"
+        && hook == "hook"
+        && let Some(host) = host.to_str().filter(|host| !host.starts_with('-'))
+    {
+        return run_hook(host);
+    }
+    init_tracing();
+
+    let cli = match Cli::from_command_line() {
         Ok(cli) => cli,
         Err(err)
             if matches!(
@@ -237,32 +253,23 @@ async fn main() -> ExitCode {
         }
     };
 
-    // A shim must reproduce the wrapped tool exactly, so it runs before any
-    // step that could print prog's own output (budget validation errors).
     if let Command::Shim {
         command: ShimCommand::Exec(args),
     } = &cli.command
     {
-        let mut ctx = InvocationContext::for_unresolved_budget();
-        return shim_exec(&cli.dir, args, &mut ctx).await;
+        return shim_exec(ShimCall {
+            store: cli.dir.clone(),
+            shim_dir: args.shim_dir.clone(),
+            argv: args.command.clone(),
+        })
+        .await;
     }
 
-    // Host hooks speak the host's protocol on stdout and must never fail the
-    // host: unsupported hosts and every internal problem produce no output.
     if let Command::Harness {
         command: HarnessCommand::Hook(args),
     } = &cli.command
     {
-        let output = storage_guard::guard(|| match args.host.as_str() {
-            "claude-code" => claude_code_hook(&read_hook_input()),
-            "codex" => codex_hook(&read_hook_input()),
-            _ => None,
-        })
-        .unwrap_or_default();
-        if let Some(output) = output {
-            let _ = print_response(&output.to_string());
-        }
-        return ExitCode::SUCCESS;
+        return run_hook(&args.host);
     }
 
     // The Codex launcher replaces this process with `codex`; it only returns
@@ -366,6 +373,22 @@ fn open_store(dir: &Path, ctx: &mut InvocationContext) -> Result<Store> {
     let store = Store::open(dir)?;
     ctx.set_storage(store.storage_budget()?);
     Ok(store)
+}
+
+/// Answer one host hook. Host hooks speak the host's protocol on stdout and
+/// must never fail the host: unsupported hosts and every internal problem
+/// produce no output.
+fn run_hook(host: &str) -> ExitCode {
+    let output = storage_guard::guard(|| match host {
+        "claude-code" => claude_code_hook(&read_hook_input()),
+        "codex" => codex_hook(&read_hook_input()),
+        _ => None,
+    })
+    .unwrap_or_default();
+    if let Some(output) = output {
+        let _ = print_response(&output.to_string());
+    }
+    ExitCode::SUCCESS
 }
 
 fn init_tracing() {

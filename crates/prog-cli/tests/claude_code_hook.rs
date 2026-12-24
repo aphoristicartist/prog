@@ -93,6 +93,8 @@ impl Session {
             .env_remove("PROG_FORMAT")
             .env("CLAUDE_PROJECT_DIR", self.project.path())
             .env("CLAUDE_ENV_FILE", &self.env_file)
+            .env_remove("PROG_SHIM_ACTIVE")
+            .env("PATH", format!("{}:/usr/bin:/bin", self.tools.display()))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .stdin(Stdio::piped())
@@ -129,6 +131,7 @@ impl Session {
             .arg("-c")
             .arg(format!(". '{}'; {script}", self.env_file.display()))
             .current_dir(self.project.path())
+            .env_remove("PROG_SHIM_ACTIVE")
             .env("PATH", format!("{}:/usr/bin:/bin", self.tools.display()))
             .env_remove("PROG_DIR")
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -297,15 +300,19 @@ fn resume_and_compaction_keep_the_session_start_for_the_stop_gate() {
             false,
         );
         assert_eq!(output, "");
-        let blocked = session.stop(false).unwrap_or_else(|| {
-            panic!("a failing run from before `{source}` escaped the stop gate")
-        });
+        // A claim, because the same evidence blocks only once without one.
+        let blocked = session.hook(
+            json!({
+                "hook_event_name": "Stop",
+                "session_id": "s1",
+                "stop_hook_active": false,
+                "last_assistant_message": "All tests pass.",
+            }),
+            true,
+        );
         assert!(
-            blocked["reason"]
-                .as_str()
-                .unwrap()
-                .contains("latest test run is failing"),
-            "{blocked:#}"
+            blocked.contains("latest test run is failing"),
+            "a failing run from before `{source}` escaped the stop gate: {blocked}"
         );
     }
 }
@@ -350,6 +357,7 @@ fn plugin_script_fails_open_with_an_older_or_broken_prog() {
         fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
         let mut child = Command::new("sh")
             .arg(&script)
+            .env_remove("PROG_SHIM_ACTIVE")
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("HOME", root.path())
             .stdin(Stdio::piped())
@@ -376,6 +384,7 @@ fn plugin_script_fails_open_with_an_older_or_broken_prog() {
     fs::remove_file(bin.join("prog")).unwrap();
     let output = Command::new("sh")
         .arg(&script)
+        .env_remove("PROG_SHIM_ACTIVE")
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", root.path())
         .stdin(Stdio::null())
@@ -404,6 +413,46 @@ fn hooks_fail_open() {
         .unwrap();
     assert!(unknown_host.status.success());
     assert!(unknown_host.stdout.is_empty());
+}
+
+/// A `PROG_*` value that prog's options reject belongs to other commands. It
+/// neither disables the hooks nor reaches the host as a usage error.
+#[test]
+fn hooks_work_with_settings_that_prog_cannot_parse() {
+    for (name, value) in [
+        ("PROG_FORMAT", "yaml"),
+        ("PROG_FORMAT", ""),
+        ("PROG_DIR", ""),
+        ("PROG_LENS_DIR", ""),
+        ("RUST_LOG", "trace"),
+    ] {
+        let session = Session::start();
+        session.bash("cargo test --no-fail-fast 2>&1 | tail -1", "baseline");
+        let mut child = session
+            .hook_command(true)
+            .env(name, value)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = json!({
+            "hook_event_name": "Stop",
+            "session_id": "s1",
+            "cwd": session.project.path(),
+            "stop_hook_active": false,
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{name}={value}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "",
+            "{name}={value}"
+        );
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["decision"], "block", "{name}={value}: {answer:#}");
+    }
 }
 
 /// PostToolUse for a background command fires when it starts. There is no
@@ -436,4 +485,44 @@ fn a_background_test_run_gets_no_uncaptured_notice() {
         extra["tool_use_id"] = json!(id);
         assert_eq!(post(extra), "", "{id}");
     }
+}
+
+/// Sessions share the shim directory and may differ in `PATH`: one that
+/// cannot find a tool leaves the shim that serves the others.
+#[test]
+fn a_session_without_a_tool_keeps_the_shim_of_another() {
+    let session = Session::start();
+    let shims = session.root.join("data/prog/shims");
+    let start_without_cargo = |skip: Option<&str>| {
+        let mut command = session.hook_command(false);
+        command.env("PATH", "/usr/bin:/bin");
+        if let Some(skip) = skip {
+            command.env("PROG_SHIM_SKIP", skip);
+        }
+        let mut child = command.spawn().unwrap();
+        let input = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "s2",
+            "cwd": session.project.path(),
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    start_without_cargo(None);
+    session.bash("cargo test --no-fail-fast 2>&1 | tail -1", "fixed");
+    let receipt = session.post_tool_use("PostToolUse").unwrap().to_string();
+    assert!(receipt.contains("prog: `cargo test"), "{receipt}");
+
+    // Older versions wrote a shim for every tool, installed or not.
+    let old = "#!/bin/sh\n# prog-shim: generated by `prog shim install`; remove with \
+               `prog shim uninstall`.\nexec prog shim exec --shim-dir x -- jest \"$@\"\n";
+    fs::write(shims.join("jest"), old).unwrap();
+    start_without_cargo(None);
+    assert!(!shims.join("jest").exists());
+    assert!(shims.join("cargo").exists());
+
+    start_without_cargo(Some("cargo"));
+    assert!(!shims.join("cargo").exists());
 }

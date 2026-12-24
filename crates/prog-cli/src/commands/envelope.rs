@@ -76,6 +76,27 @@ fn value_contains_redaction(value: &Value) -> bool {
     }
 }
 
+/// Set by the Claude Code hook for the commands of one session.
+pub(crate) const HARNESS_SESSION_ENV: &str = "PROG_HARNESS_SESSION";
+/// Names, as a hash, the agent session a capture belongs to. Redaction takes
+/// the value of any name with the word "session" for a secret.
+pub(crate) const CAPTURED_FOR: &str = "captured_for";
+
+/// The agent session this process runs in, if a hook named one.
+fn harness_session() -> Extra {
+    std::env::var(HARNESS_SESSION_ENV)
+        .ok()
+        .filter(|session| !session.is_empty())
+        .map(|session| {
+            (
+                CAPTURED_FOR.to_string(),
+                json!(crate::commands::harness_log::short_hash(&session)),
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_capture(
     store: &Store,
@@ -155,6 +176,7 @@ pub(crate) fn record_capture(
             source_validity,
             provenance,
             cache_key,
+            extra: harness_session(),
             ..NewObservation::default()
         })?
         .observation_id)

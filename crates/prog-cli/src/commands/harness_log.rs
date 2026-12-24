@@ -223,6 +223,7 @@ fn summarize(entries: &[Value], stores: &[String], since: chrono::DateTime<Utc>)
     let mut would_block = 0u64;
     let mut stood_aside = 0u64;
     let mut second_stops = 0u64;
+    let mut same_evidence = 0u64;
     let mut contradictions = 0u64;
     let mut by_rule = BTreeMap::<String, u64>::new();
     let mut blocks_per_session = BTreeMap::<String, u64>::new();
@@ -274,6 +275,7 @@ fn summarize(entries: &[Value], stores: &[String], since: chrono::DateTime<Utc>)
                         last_rule.insert(session, None);
                     }
                     "skip_stop_hook_active" => second_stops += 1,
+                    "already_blocked" => same_evidence += 1,
                     _ => {
                         last_rule.insert(session, None);
                     }
@@ -335,6 +337,7 @@ fn summarize(entries: &[Value], stores: &[String], since: chrono::DateTime<Utc>)
         "sessions_with_more_than_3_blocks": blocks_per_session.values().filter(|count| **count > 3).count(),
         "stood_aside_for_disclosure": stood_aside,
         "second_stops_let_through": second_stops,
+        "same_evidence_let_through": same_evidence,
         "claims_contradicting_evidence": contradictions,
         "test_commands": {
             "captured": captured_test_commands,
@@ -396,6 +399,7 @@ mod tests {
             stop("a", "block", Some("test_failing"), Some("i1")),
             stop("a", "skip_stop_hook_active", None, None),
             run("a", None, None),
+            stop("a", "already_blocked", Some("test_failing"), Some("i1")),
             run("a", Some("i1"), None),
             stop("a", "block", Some("test_failing"), Some("i1")),
             run("a", None, Some("pytest")),
@@ -404,13 +408,14 @@ mod tests {
             stop("b", "stand_aside", None, None),
         ];
         let summary = summarize(&entries, &[], Utc::now());
-        assert_eq!(summary["turn_ends"], 6);
+        assert_eq!(summary["turn_ends"], 7);
         assert_eq!(summary["blocks"], 2);
         assert_eq!(summary["would_block_with_gate_off"], 1);
         assert_eq!(summary["by_rule"]["test_failing"], 2);
         assert_eq!(summary["repeat_blocks"], 1);
         assert_eq!(summary["stood_aside_for_disclosure"], 1);
         assert_eq!(summary["second_stops_let_through"], 1);
+        assert_eq!(summary["same_evidence_let_through"], 1);
         assert_eq!(summary["after_block"]["same_invocation"], 1);
         assert_eq!(summary["after_block"]["uncaptured_test_command"], 1);
         assert_eq!(summary["after_block"]["no_test_run"], 1);

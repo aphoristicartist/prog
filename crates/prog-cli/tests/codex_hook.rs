@@ -102,6 +102,8 @@ impl Session {
             .env_remove("CLAUDE_PROJECT_DIR")
             .env_remove("CLAUDE_ENV_FILE")
             .env_remove("CLAUDE_PLUGIN_OPTION_STOP_GATE")
+            .env_remove("PROG_SHIM_ACTIVE")
+            .env("PATH", format!("{}:/usr/bin:/bin", self.tools.display()))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .stdin(Stdio::piped())
@@ -130,6 +132,7 @@ impl Session {
             .arg("-c")
             .arg(script)
             .current_dir(self.project.path())
+            .env_remove("PROG_SHIM_ACTIVE")
             .env(
                 "PATH",
                 format!(
@@ -335,6 +338,7 @@ fn launch(
         .env_remove("PROG_STOP_GATE")
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_STATE_HOME", root.join("state"))
+        .env_remove("PROG_SHIM_ACTIVE")
         .env("PATH", "/usr/bin:/bin");
     for (key, value) in env {
         command.env(key, value);
@@ -347,11 +351,16 @@ fn the_launcher_puts_shims_first_and_makes_the_store_writable() {
     let root = tempfile::tempdir().unwrap();
     let project = test_git_repo();
     let codex = fake_codex(root.path());
+    let tools = root.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    fs::write(tools.join("cargo"), FAKE_CARGO).unwrap();
+    fs::set_permissions(tools.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.display());
     let output = launch(
         root.path(),
         project.path(),
         &["--stop-gate", "exec", "--json", "fix the failing test"],
-        &[("PROG_CODEX_BIN", codex.to_str().unwrap())],
+        &[("PROG_CODEX_BIN", codex.to_str().unwrap()), ("PATH", &path)],
     );
     assert!(output.status.success(), "{output:?}");
     let args = fs::read_to_string(root.path().join("launched.args")).unwrap();
@@ -376,7 +385,7 @@ fn the_launcher_puts_shims_first_and_makes_the_store_writable() {
     let shims = root.path().join("data/prog/shims");
     assert!(
         env.lines()
-            .any(|line| line == format!("PATH={}:/usr/bin:/bin", shims.display())),
+            .any(|line| line == format!("PATH={}:{path}", shims.display())),
         "{env}"
     );
     assert!(shims.join("cargo").is_file());

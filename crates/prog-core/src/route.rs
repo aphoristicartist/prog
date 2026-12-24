@@ -127,6 +127,57 @@ pub fn is_verification_command(argv: &[String]) -> bool {
     }
 }
 
+/// Whether argv starts a program or a package script of the user's own
+/// (`cargo run`, `npm run dev`, `uv run app.py`), rather than a test, build,
+/// type-check, or lint run.
+pub fn is_program_run(argv: &[String]) -> bool {
+    let Some(program) = argv.first().and_then(|value| program_name(value)) else {
+        return false;
+    };
+    if argv.get(1).map(String::as_str) != Some("run") {
+        return false;
+    }
+    match program {
+        "cargo" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => !argv[2..]
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(|script| is_verification_script(script)),
+        "uv" => !is_verification_command(argv),
+        _ => false,
+    }
+}
+
+/// Whether a package script's name says that it tests, builds, or lints. One
+/// that watches (`test:watch`) never ends and is used from the keyboard.
+fn is_verification_script(name: &str) -> bool {
+    let has = |words: &[&str]| {
+        name.split([':', '-', '_', '.'])
+            .any(|word| words.contains(&word))
+    };
+    !has(&["watch"])
+        && has(&[
+            "test",
+            "tests",
+            "e2e",
+            "spec",
+            "unit",
+            "integration",
+            "build",
+            "compile",
+            "bundle",
+            "lint",
+            "check",
+            "typecheck",
+            "types",
+            "tsc",
+            "ci",
+            "verify",
+            "validate",
+            "coverage",
+        ])
+}
+
 fn program_name(value: &str) -> Option<&str> {
     Path::new(value).file_name()?.to_str()
 }
@@ -319,6 +370,39 @@ mod tests {
         let result = classify_route(&command, &policy);
         assert_eq!(result.guidance, RouteGuidance::Raw);
         assert_eq!(result.matched_rule.as_deref(), Some("owner.raw-cargo"));
+    }
+
+    #[test]
+    fn program_runs_are_told_from_test_build_and_lint_runs() {
+        for command in [
+            &["cargo", "run", "--release"][..],
+            &["npm", "run", "dev"],
+            &["npm", "run", "--silent", "start"],
+            &["pnpm", "run", "test:watch"],
+            &["bun", "run", "server.ts"],
+            &["yarn", "run"],
+            &["uv", "run", "app.py"],
+            &["uv", "run", "python", "-m", "http.server"],
+        ] {
+            assert!(is_program_run(&argv(command)), "{command:?}");
+        }
+        for command in [
+            &["cargo", "test"][..],
+            &["cargo", "test", "run"],
+            &["npm", "test"],
+            &["npm", "run", "test"],
+            &["npm", "run", "test:unit"],
+            &["pnpm", "run", "build"],
+            &["yarn", "run", "--silent", "type-check"],
+            &["uv", "run", "pytest", "-q"],
+            &["uv", "run", "python", "-m", "unittest"],
+            &["uv", "run", "ruff", "check"],
+            &["npm", "audit"],
+            &["vitest", "run"],
+            &["go", "run", "."],
+        ] {
+            assert!(!is_program_run(&argv(command)), "{command:?}");
+        }
     }
 
     #[test]

@@ -47,7 +47,7 @@ raw command string, fires `PostToolUse` for failing commands too (without an
 exit code; receipts take it from the shim capture), and passes
 `last_assistant_message` and `stop_hook_active` to `Stop`, so receipts, the
 uncaptured-test notice, the decision log, and the stop gate work as they do in
-Claude Code. Three Codex specifics:
+Claude Code. Four Codex specifics:
 
 - **Trust.** Codex runs a non-managed hook only after you trust it in `/hooks`
   (or Settings > Hooks in the desktop app), and `codex exec` skips untrusted
@@ -66,6 +66,9 @@ Claude Code. Three Codex specifics:
   `prog harness codex --stop-gate exec "fix the failing test"`.
 - **The stop gate is enabled by `PROG_STOP_GATE=1`**, which `--stop-gate` sets
   for the session.
+- **The gate knows a little less.** Without an exit code it also stands aside
+  after a failing test run that no shim saw, and without `CLAUDE_ENV_FILE` runs
+  do not name their session, so two sessions in one project share their runs.
 
 A live check with Codex 0.167 (`gpt-6-luna`, low effort, a crate with one
 failing test, "run cargo test once and report"): the command ran as

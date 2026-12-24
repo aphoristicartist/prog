@@ -97,6 +97,7 @@ impl Fixture {
             // Run inside the fixture, never the contributor checkout: a
             // capture records the workspace it ran in.
             .current_dir(self._root.path())
+            .env_remove("PROG_SHIM_ACTIVE")
             .env("PATH", self.path(with_shims))
             .env("PROG_DIR", store)
             .output()
@@ -286,6 +287,7 @@ fn a_second_shim_directory_on_path_is_skipped_rather_than_looped() {
             let mut child = Command::new(first.join("cargo"))
                 .args(args)
                 .current_dir(fixture._root.path())
+                .env_remove("PROG_SHIM_ACTIVE")
                 .env(
                     "PATH",
                     format!(
@@ -332,6 +334,7 @@ fn termination_is_forwarded_and_reported_like_the_child() {
     let fixture = Fixture::new();
     let mut shim = Command::new(fixture.shims.join("cargo"))
         .args(["test", "--sleep"])
+        .env_remove("PROG_SHIM_ACTIVE")
         .env("PATH", fixture.path(true))
         .env("PROG_DIR", &fixture.store)
         .spawn()
@@ -390,16 +393,16 @@ fn install_never_overwrites_foreign_files_and_uninstall_removes_only_shims() {
     assert!(!dir.join("cargo").exists());
 }
 
-/// #312: `npx`, `python3`, and `python` are shimmed by default only when the
-/// real tool exists, so `command -v python` never starts succeeding on a
-/// machine without `python`; `PROG_SHIM_SKIP` opts out and removes the shim.
+/// #312: a tool is shimmed by default only when it exists, so `command -v bun`
+/// never starts succeeding on a machine without `bun`; `PROG_SHIM_SKIP` opts
+/// out and removes the shim.
 #[test]
-fn default_install_shims_interpreters_only_when_they_exist() {
+fn default_install_shims_only_tools_that_exist() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("shims");
     let tools = root.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
-    for tool in ["python3", "npx", "node"] {
+    for tool in ["python3", "npx", "node", "cargo"] {
         let path = tools.join(tool);
         fs::write(&path, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -408,6 +411,7 @@ fn default_install_shims_interpreters_only_when_they_exist() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_prog"));
         command
             .args(["shim", "install", "--dir", dir.to_str().unwrap()])
+            .env_remove("PROG_SHIM_ACTIVE")
             .env("PATH", &tools)
             .env_remove("PROG_SHIM_SKIP");
         if let Some(skip) = skip {
@@ -430,14 +434,22 @@ fn default_install_shims_interpreters_only_when_they_exist() {
     assert_eq!(action(&first, "npx").as_deref(), Some("created"));
     assert_eq!(action(&first, "node").as_deref(), Some("created"));
     assert_eq!(action(&first, "cargo").as_deref(), Some("created"));
-    assert_eq!(action(&first, "python"), None, "{first:#}");
-    assert!(!dir.join("python").exists());
+    for missing in ["python", "bun", "jest", "pytest", "go"] {
+        assert_eq!(action(&first, missing), None, "{first:#}");
+        assert!(!dir.join(missing).exists(), "{missing}");
+    }
 
     let skipped = install(Some("npx, python3"));
     assert_eq!(action(&skipped, "python3").as_deref(), Some("removed"));
     assert_eq!(action(&skipped, "npx").as_deref(), Some("removed"));
     assert_eq!(action(&skipped, "cargo").as_deref(), Some("unchanged"));
     assert!(!dir.join("python3").exists() && !dir.join("npx").exists());
+    // A tool that is gone takes its shim with it.
+    fs::remove_file(tools.join("node")).unwrap();
+    assert_eq!(
+        action(&install(Some("npx, python3")), "node").as_deref(),
+        Some("removed")
+    );
     // A foreign file with a skipped tool's name is never removed.
     fs::write(dir.join("npx"), "#!/bin/sh\necho mine\n").unwrap();
     let again = install(Some("npx"));
@@ -456,6 +468,7 @@ fn default_install_shims_interpreters_only_when_they_exist() {
             "--tool",
             "python",
         ])
+        .env_remove("PROG_SHIM_ACTIVE")
         .env("PATH", &tools)
         .output()
         .unwrap();
@@ -486,6 +499,7 @@ fn shim_list_reports_generated_shims_their_activity_and_real_tools() {
     let list = |path: &str| -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_prog"))
             .args(["shim", "list", "--dir", dir.to_str().unwrap()])
+            .env_remove("PROG_SHIM_ACTIVE")
             .env("PATH", path)
             .output()
             .unwrap();
@@ -540,6 +554,7 @@ fn shim_env_is_idempotent_and_keeps_the_store_outside_the_project() {
     let path = Command::new("sh")
         .arg("-c")
         .arg(format!("{exports}{exports}printf %s \"$PATH\""))
+        .env_remove("PROG_SHIM_ACTIVE")
         .env("PATH", "/usr/bin:/bin")
         .output()
         .unwrap();
@@ -594,6 +609,7 @@ fn a_shimmed_virtualenv_python_keeps_its_environment() {
             .arg("-c")
             .arg(script)
             .current_dir(root.path())
+            .env_remove("PROG_SHIM_ACTIVE")
             .env(
                 "PATH",
                 format!("{}:{}/bin:/usr/bin:/bin", shims.display(), venv.display()),
@@ -720,6 +736,7 @@ sys.stdout.write(data.decode() + "exit=%d\n" % os.waitstatus_to_exitcode(status)
         .args(["python3", "-c", driver, program.to_str().unwrap()])
         .args(args)
         .current_dir(fixture._root.path())
+        .env_remove("PROG_SHIM_ACTIVE")
         .env("PATH", fixture.path(with_shims))
         .env("PROG_DIR", &fixture.store)
         .output()
@@ -807,4 +824,619 @@ sys.exit(101)
         "{receipt}"
     );
     assert!(!receipt.contains('\u{1b}'), "{receipt}");
+}
+
+/// The environment as this process received it. Started as a tool behind a
+/// shim: a compiled program, so no interpreter filters the names first.
+#[test]
+fn print_environment_when_asked() {
+    if std::env::var_os("PROG_TEST_PRINT_ENV").is_some() {
+        for (name, value) in std::env::vars_os() {
+            println!("env {}={}", name.display(), value.display());
+        }
+    }
+}
+
+/// A shim as `prog shim install` wrote it up to v0.2.1.
+fn old_shim(prog: &Path, shims: &Path, tool: &str) -> String {
+    format!(
+        "#!/bin/sh\n# prog-shim: generated by `prog shim install`; remove with `prog shim uninstall`.\nexec '{}' shim exec --shim-dir '{}' -- '{tool}' \"$@\"\n",
+        prog.display(),
+        shims.display(),
+    )
+}
+
+/// The `prog` under test at a path that needs a `/bin/sh` shim.
+fn prog_at(directory: &str) -> (tempfile::TempDir, PathBuf) {
+    // Next to the binary, so it can be linked: a freshly copied executable
+    // may still be open for writing in another test's fork.
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = root.path().join(directory);
+    fs::create_dir_all(&home).unwrap();
+    let linked = home.join("prog");
+    fs::hard_link(env!("CARGO_BIN_EXE_prog"), &linked).unwrap();
+    (root, linked)
+}
+
+fn install_with(prog: &Path, shims: &Path, tool: &str) -> Value {
+    let output = Command::new(prog)
+        .args(["shim", "install", "--dir", shims.to_str().unwrap()])
+        .args(["--tool", tool])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stdout(&output));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Every way a shim script starts prog: directly, through `/bin/sh` for a
+/// path a `#!` line cannot hold, and as older versions wrote it.
+#[test]
+fn a_tool_receives_the_arguments_and_environment_it_would_have_without_prog() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    replace_cargo(
+        &fixture,
+        "#!/bin/sh\nfor argument; do printf '<%s>' \"$argument\"; done\necho oops >&2\nexit 7\n",
+    );
+    let shim = fixture.shims.join("cargo");
+    let (_spaced, spaced_prog) = prog_at("with space");
+    let long = "x".repeat(120);
+    let (_long, long_prog) = prog_at(&long);
+    let forms: [(&str, &dyn Fn()); 4] = [
+        ("direct", &|| {}),
+        ("a path with a space", &|| {
+            install_with(&spaced_prog, &fixture.shims, "cargo");
+        }),
+        ("a long path", &|| {
+            install_with(&long_prog, &fixture.shims, "cargo");
+        }),
+        ("as v0.2.1 wrote it", &|| {
+            let old = old_shim(
+                Path::new(env!("CARGO_BIN_EXE_prog")),
+                &fixture.shims,
+                "cargo",
+            );
+            fs::write(&shim, old).unwrap();
+        }),
+    ];
+    let latin1 = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    for (form, prepare) in forms {
+        prepare();
+        let first_line = fs::read_to_string(&shim).unwrap();
+        let first_line = first_line.lines().next().unwrap();
+        let expected = if form == "direct" {
+            format!("#!{}", env!("CARGO_BIN_EXE_prog"))
+        } else {
+            "#!/bin/sh".to_string()
+        };
+        assert!(first_line.starts_with(&expected), "{form}: {first_line}");
+        // `test` is captured, `metadata` is only passed through.
+        for subcommand in ["test", "metadata"] {
+            for (name, value) in [
+                ("UNRELATED", "1"),
+                ("PROG_FORMAT", "yaml"),
+                ("PROG_FORMAT", ""),
+                ("PROG_DIR", ""),
+                ("PROG_LENS_DIR", ""),
+                ("RUST_LOG", "trace"),
+            ] {
+                let output = Command::new(&shim)
+                    .args([subcommand, "--", "", "a b", "--dir", "--help"])
+                    .arg(latin1)
+                    .current_dir(fixture._root.path())
+                    .env_remove("PROG_SHIM_ACTIVE")
+                    .env("PATH", fixture.path(true))
+                    .env("PROG_DIR", &fixture.store)
+                    .env(name, value)
+                    .output()
+                    .unwrap();
+                let case = format!("{form}: cargo {subcommand} with {name}={value}");
+                let mut expected =
+                    format!("<{subcommand}><--><><a b><--dir><--help><").into_bytes();
+                expected.extend_from_slice(b"caf\xe9>");
+                assert_eq!(output.stdout, expected, "{case}: {output:?}");
+                assert_eq!(output.stderr, b"oops\n", "{case}: {output:?}");
+                assert_eq!(output.status.code(), Some(7), "{case}");
+            }
+        }
+    }
+}
+
+/// `/bin/sh` is not transparent: dash drops variables whose names are not
+/// shell identifiers (GitHub's `INPUT_WHO-TO-GREET`), macOS strips `DYLD_*`
+/// for it, and bash complains when the working directory is gone.
+#[test]
+fn no_shell_stands_between_the_caller_and_the_tool() {
+    let fixture = Fixture::new();
+    let cargo = fixture.tools.join("cargo");
+    fs::remove_file(&cargo).unwrap();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &cargo).unwrap();
+    let output = Command::new(fixture.shims.join("cargo"))
+        .args(["--exact", "print_environment_when_asked", "--nocapture"])
+        .current_dir(fixture._root.path())
+        .env_remove("PROG_SHIM_ACTIVE")
+        .env("PATH", fixture.path(true))
+        .env("PROG_DIR", &fixture.store)
+        .env("PROG_TEST_PRINT_ENV", "1")
+        .env("INPUT_WHO-TO-GREET", "world")
+        .env("DYLD_PROG_TEST", "kept")
+        .output()
+        .unwrap();
+    let seen = String::from_utf8_lossy(&output.stdout);
+    assert!(seen.contains("env INPUT_WHO-TO-GREET=world"), "{seen}");
+    assert!(seen.contains("env DYLD_PROG_TEST=kept"), "{seen}");
+
+    fs::remove_file(&cargo).unwrap();
+    replace_cargo(&fixture, FAKE_CARGO);
+    for subcommand in ["--version", "test"] {
+        let script = format!("mkdir gone && cd gone && rmdir ../gone; cargo {subcommand}");
+        let raw = fixture.bash(&script, false, &fixture.store);
+        let shimmed = fixture.bash(&script, true, &fixture.store);
+        assert_eq!(raw, shimmed, "cargo {subcommand}");
+    }
+}
+
+/// A `/bin/sh` shim keeps the tool working after prog was removed.
+#[test]
+fn a_shell_shim_runs_the_tool_when_prog_is_gone() {
+    let fixture = Fixture::new();
+    let (_root, prog) = prog_at("with space");
+    install_with(&prog, &fixture.shims, "cargo");
+    let raw = fixture.bash("cargo test 'a b' '*'", false, &fixture.store);
+    assert_eq!(
+        fixture.bash("cargo test 'a b' '*'", true, &fixture.store),
+        raw
+    );
+    assert_eq!(fixture.captures(), 1);
+    fs::remove_file(&prog).unwrap();
+    assert_eq!(
+        fixture.bash("cargo test 'a b' '*'", true, &fixture.store),
+        raw
+    );
+    // The same directory under another name must not lead back to the shim.
+    let alias = fixture._root.path().join("alias");
+    std::os::unix::fs::symlink(&fixture.shims, &alias).unwrap();
+    let output = Command::new(alias.join("cargo"))
+        .arg("--version")
+        .env_remove("PROG_SHIM_ACTIVE")
+        .env(
+            "PATH",
+            format!("{}:{}", alias.display(), fixture.path(true)),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&output), "cargo 9.9.9 (fake)\n", "{output:?}");
+}
+
+/// A shim reached through a link is still that shim.
+#[test]
+fn a_link_to_a_shim_runs_the_tool_it_stands_for() {
+    let fixture = Fixture::new();
+    let bin = fixture._root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(fixture.shims.join("cargo"), bin.join("cargo")).unwrap();
+    std::os::unix::fs::symlink(fixture.shims.join("cargo"), bin.join("my-cargo")).unwrap();
+    for name in ["cargo", "my-cargo"] {
+        let output = Command::new(bin.join(name))
+            .arg("--version")
+            .env_remove("PROG_SHIM_ACTIVE")
+            .env("PATH", format!("{}:{}", bin.display(), fixture.path(true)))
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&output),
+            "cargo 9.9.9 (fake)\n",
+            "{name}: {output:?}"
+        );
+    }
+}
+
+/// Only what `prog shim install` generated is replaced or removed: a regular
+/// file whose second line is the marker. Quoting the marker is not enough,
+/// and nothing is written through a link.
+#[test]
+fn files_that_only_mention_the_shim_marker_are_not_shims() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("shims");
+    fs::create_dir_all(&dir).unwrap();
+    let marker =
+        "# prog-shim: generated by `prog shim install`; remove with `prog shim uninstall`.";
+    let notes = format!("Shims start with\n\n    {marker}\n\nand live here.\n");
+    let wrapper = format!("#!/bin/sh\n# replaces the script with\n{marker}\nexec real-go \"$@\"\n");
+    fs::write(dir.join("NOTES.md"), &notes).unwrap();
+    fs::write(dir.join("go"), &wrapper).unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, dir.join("npm")).unwrap();
+    fs::write(
+        dir.join("cargo"),
+        old_shim(Path::new("/old/bin/prog"), &dir, "cargo"),
+    )
+    .unwrap();
+    // A link to a real shim is the user's own arrangement.
+    let own = root.path().join("own-shim");
+    let old = old_shim(Path::new("/old/bin/prog"), &dir, "yarn");
+    fs::write(&own, &old).unwrap();
+    std::os::unix::fs::symlink(&own, dir.join("yarn")).unwrap();
+
+    let installed = prog(&[
+        "shim",
+        "install",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--tool",
+        "go",
+        "--tool",
+        "npm",
+        "--tool",
+        "yarn",
+        "--tool",
+        "cargo",
+    ]);
+    assert!(installed.status.success(), "{}", stdout(&installed));
+    let installed: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    let actions = installed["shims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shim| shim["action"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(actions, ["exists", "exists", "exists", "updated"]);
+    assert_eq!(fs::read_to_string(dir.join("go")).unwrap(), wrapper);
+    assert!(!elsewhere.exists(), "install wrote through a dangling link");
+    assert_eq!(fs::read_to_string(&own).unwrap(), old);
+
+    let removed = prog(&["shim", "uninstall", "--dir", dir.to_str().unwrap()]);
+    let removed: Value = serde_json::from_slice(&removed.stdout).unwrap();
+    assert_eq!(
+        removed["removed"].as_array().unwrap().len(),
+        1,
+        "{removed:#}"
+    );
+    assert!(!dir.join("cargo").exists());
+    assert_eq!(fs::read_to_string(dir.join("NOTES.md")).unwrap(), notes);
+    assert_eq!(fs::read_to_string(dir.join("go")).unwrap(), wrapper);
+    assert!(dir.join("npm").is_symlink() && dir.join("yarn").is_symlink());
+
+    // Shims from an older version are removed too.
+    fs::write(
+        dir.join("cargo"),
+        old_shim(Path::new("/old/bin/prog"), &dir, "cargo"),
+    )
+    .unwrap();
+    prog(&["shim", "uninstall", "--dir", dir.to_str().unwrap()]);
+    assert!(!dir.join("cargo").exists());
+}
+
+/// `--dir` is also prog's store option, set by `PROG_DIR`. The store is never
+/// where shims go.
+#[test]
+fn the_shim_directory_does_not_follow_the_store() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let tools = root.path().join("tools");
+    let shims = root.path().join("data/prog/shims");
+    let store = root.path().join("store");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    let cargo = tools.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    for prog_dir in [None, Some(&store)] {
+        let shim = |args: &[&str]| -> Value {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_prog"));
+            command
+                .arg("shim")
+                .args(args)
+                .current_dir(&project)
+                .env_remove("PROG_SHIM_ACTIVE")
+                .env("PATH", &tools)
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env_remove("PROG_DIR");
+            if let Some(store) = prog_dir {
+                command.env("PROG_DIR", store);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", stdout(&output));
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        let expected = shims.to_str().unwrap();
+        assert_eq!(shim(&["install"])["dir"], expected);
+        assert!(shims.join("cargo").is_file());
+        assert_eq!(shim(&["list"])["dir"], expected);
+        assert_eq!(shim(&["list"])["installed"], true);
+        assert_eq!(shim(&["env"])["shim_dir"], expected);
+        let elsewhere = root.path().join("elsewhere");
+        assert_eq!(
+            shim(&["list", "--dir", elsewhere.to_str().unwrap()])["dir"],
+            elsewhere.to_str().unwrap()
+        );
+        assert_eq!(shim(&["uninstall"])["dir"], expected);
+        assert!(!shims.exists());
+        assert!(!store.exists() && !project.join(".prog").exists());
+    }
+}
+
+/// Drive a shim from a pseudo-terminal. Each step waits for a text in the
+/// output and then resizes the terminal, types, or signals the shim by pid.
+/// Returns everything the terminal received, then the exit status.
+fn terminal_session(fixture: &Fixture, command: &[&str], steps: Value) -> String {
+    let driver = r#"
+import fcntl, json, os, pty, select, signal, struct, sys, termios, time
+steps = json.loads(sys.argv[1])
+command = sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+data, seen = b"", 0
+deadline = time.monotonic() + 60
+while True:
+    while steps and steps[0][0].encode() in data[seen:]:
+        wanted, action, value = steps.pop(0)
+        seen = data.index(wanted.encode(), seen) + len(wanted)
+        if action == "resize":
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", *value, 0, 0))
+        elif action == "type":
+            os.write(fd, value.encode())
+        else:
+            os.kill(pid, getattr(signal, value))
+    if time.monotonic() > deadline:
+        os.killpg(pid, signal.SIGKILL)
+        data += b"TIMEOUT"
+        break
+    if not select.select([fd], [], [], 0.1)[0]:
+        continue
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    data += chunk
+status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+sys.stdout.write(data.decode() + "exit=%d\n" % status)
+"#;
+    let output = Command::new("/usr/bin/env")
+        .args(["python3", "-c", driver, &steps.to_string()])
+        .args(command)
+        .current_dir(fixture._root.path())
+        .env_remove("PROG_SHIM_ACTIVE")
+        .env("PATH", fixture.path(true))
+        .env("PROG_DIR", &fixture.store)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Counts the signals it gets and reports each one.
+const SIGNAL_TOOL: &str = r#"#!/usr/bin/env python3
+import signal, sys, time
+seen = []
+def report(number, frame):
+    seen.append(signal.Signals(number).name)
+    print("got " + " ".join(seen), flush=True)
+    if number == signal.SIGTERM:
+        sys.exit(9)
+for name in ("SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM", "SIGHUP", "SIGTERM"):
+    signal.signal(getattr(signal, name), report)
+print("ready", flush=True)
+while True:
+    time.sleep(1)
+"#;
+
+/// A caller that stops a run (`timeout -s INT`, a harness) knows only the
+/// shim's pid.
+#[test]
+fn signals_sent_to_the_shim_reach_the_tool() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+
+    let fixture = Fixture::new();
+    replace_cargo(&fixture, SIGNAL_TOOL);
+    let mut shim = Command::new(fixture.shims.join("cargo"))
+        .arg("test")
+        .current_dir(fixture._root.path())
+        .env_remove("PROG_SHIM_ACTIVE")
+        .env("PATH", fixture.path(true))
+        .env("PROG_DIR", &fixture.store)
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = shim.id() as i32;
+    let output = shim.stdout.take().unwrap();
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let _ = sender.send(line.unwrap());
+        }
+    });
+    let expect = |wanted: &str| {
+        let line = lines.recv_timeout(std::time::Duration::from_secs(30));
+        if line.as_deref() != Ok(wanted) {
+            // SAFETY: killing the process group this test created.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+            panic!("expected {wanted:?}, got {line:?}");
+        }
+    };
+    expect("ready");
+    let mut seen = "got".to_string();
+    for (signal, name) in [
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+        (libc::SIGUSR1, "SIGUSR1"),
+        (libc::SIGUSR2, "SIGUSR2"),
+        (libc::SIGALRM, "SIGALRM"),
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGTERM, "SIGTERM"),
+    ] {
+        // SAFETY: signalling a child process this test spawned.
+        assert_eq!(unsafe { libc::kill(group, signal) }, 0);
+        seen.push_str(&format!(" {name}"));
+        expect(&seen);
+    }
+    assert_eq!(shim.wait().unwrap().code(), Some(9));
+    assert_eq!(fixture.captures(), 1, "the interrupted run is recorded");
+}
+
+/// Ctrl-C already reaches the tool through the terminal's process group; a
+/// second one means "abort now" to many test runners.
+#[test]
+fn an_interrupt_from_the_keyboard_reaches_the_tool_once() {
+    let fixture = Fixture::new();
+    replace_cargo(&fixture, SIGNAL_TOOL);
+    let seen = terminal_session(
+        &fixture,
+        &["cargo", "test"],
+        serde_json::json!([
+            ["ready", "type", "\u{3}"],
+            ["got SIGINT", "signal", "SIGUSR1"],
+            ["SIGUSR1", "signal", "SIGTERM"],
+        ]),
+    );
+    assert!(seen.contains("got SIGINT SIGUSR1 SIGTERM"), "{seen}");
+    assert!(seen.contains("exit=9"), "{seen}");
+}
+
+/// The tool hears about a new size once it can read it.
+#[test]
+fn a_resized_terminal_reaches_the_tool() {
+    let fixture = Fixture::new();
+    // Quiet, and printing all the time.
+    for busy in ["False", "True"] {
+        replace_cargo(
+            &fixture,
+            &format!(
+                r#"#!/usr/bin/env python3
+import os, signal, sys, time
+size = None
+def resized(number, frame):
+    global size
+    size = tuple(os.get_terminal_size(1))
+signal.signal(signal.SIGWINCH, resized)
+print("ready", flush=True)
+while size != (123, 45):
+    if {busy}:
+        print("working", flush=True)
+    else:
+        time.sleep(0.02)
+print("size", size, flush=True)
+"#
+            ),
+        );
+        let seen = terminal_session(
+            &fixture,
+            &["cargo", "test"],
+            serde_json::json!([["ready", "resize", [45, 123]]]),
+        );
+        assert!(
+            seen.ends_with("size (123, 45)\r\nexit=0\n"),
+            "busy={busy}: {}",
+            &seen[seen.len().saturating_sub(300)..]
+        );
+    }
+}
+
+/// At a keyboard, `cargo run` or `npm run dev` starts a program of the
+/// user's, which needs the real terminal. Test, build, and lint runs keep
+/// being captured there.
+#[test]
+fn programs_started_at_a_terminal_get_that_terminal() {
+    let fixture = Fixture::new();
+    for tool in ["npm", "uv"] {
+        install_with(Path::new(env!("CARGO_BIN_EXE_prog")), &fixture.shims, tool);
+    }
+    for tool in ["cargo", "npm", "uv"] {
+        let path = fixture.tools.join(tool);
+        fs::write(
+            &path,
+            "#!/usr/bin/env python3\nimport os\nprint('real terminal:', os.ttyname(1) == os.ttyname(0))\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (command, direct) in [
+        (&["cargo", "run"][..], true),
+        (&["npm", "run", "dev"], true),
+        (&["uv", "run", "app.py"], true),
+        (&["cargo", "build"], false),
+        (&["npm", "run", "test:unit"], false),
+        (&["npm", "run", "build"], false),
+        (&["uv", "run", "pytest"], false),
+    ] {
+        let before = fixture.captures();
+        let seen = terminal_session(&fixture, command, serde_json::json!([]));
+        let expected = if direct { "True" } else { "False" };
+        assert!(
+            seen.contains(&format!("real terminal: {expected}")),
+            "{command:?}: {seen}"
+        );
+        assert_eq!(
+            fixture.captures() - before,
+            usize::from(!direct),
+            "{command:?}"
+        );
+    }
+    // Without a terminal, a program's output is evidence like any other.
+    let before = fixture.captures();
+    let output = Command::new(fixture.shims.join("cargo"))
+        .arg("run")
+        .current_dir(fixture._root.path())
+        .env_remove("PROG_SHIM_ACTIVE")
+        .env("PATH", fixture.path(true))
+        .env("PROG_DIR", &fixture.store)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(fixture.captures() - before, 1);
+}
+
+/// Node and others hand their children non-blocking pipes. A full one is a
+/// slow reader, not a closed one.
+#[test]
+fn a_non_blocking_stdout_receives_everything() {
+    let fixture = Fixture::new();
+    replace_cargo(
+        &fixture,
+        "#!/usr/bin/env python3\nimport sys\nsys.stdout.write(('x' * 99 + '\\n') * 4000)\nsys.stdout.flush()\nprint('end')\n",
+    );
+    let driver = r#"
+import os, select, subprocess, sys, time
+reader, writer = os.pipe()
+os.set_blocking(writer, False)
+child = subprocess.Popen(sys.argv[1:], stdout=writer)
+deadline = time.monotonic() + 60
+while select.select([], [writer], [], 0)[1] and time.monotonic() < deadline:
+    time.sleep(0.01)
+os.close(writer)
+total, last = 0, b""
+while True:
+    chunk = os.read(reader, 65536)
+    if not chunk:
+        break
+    total, last = total + len(chunk), (last + chunk)[-4:]
+print(total, last, child.wait())
+"#;
+    let output = Command::new("/usr/bin/env")
+        .args(["python3", "-c", driver])
+        .arg(fixture.shims.join("cargo"))
+        .arg("test")
+        .current_dir(fixture._root.path())
+        .env_remove("PROG_SHIM_ACTIVE")
+        .env("PATH", fixture.path(true))
+        .env("PROG_DIR", &fixture.store)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&output), "400004 b'end\\n' 0\n", "{output:?}");
+    let observation = fixture.latest_observation();
+    assert_eq!(
+        observation["capture"]["captured_bytes"], 400004,
+        "{observation:#}"
+    );
 }

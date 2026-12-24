@@ -71,6 +71,8 @@ impl Session {
             .env_remove("PROG_HARNESS_LOG")
             .env("CLAUDE_PROJECT_DIR", self.project.path())
             .env("CLAUDE_ENV_FILE", &self.env_file)
+            .env_remove("PROG_SHIM_ACTIVE")
+            .env("PATH", format!("{}:/usr/bin:/bin", self.tools.display()))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"));
         if stop_gate {
@@ -110,6 +112,7 @@ impl Session {
             .arg("-c")
             .arg(format!(". '{}'; {script}", self.env_file.display()))
             .current_dir(self.project.path())
+            .env_remove("PROG_SHIM_ACTIVE")
             .env("PATH", format!("{}:/usr/bin:/bin", self.tools.display()))
             .env("PROG_DIR", &self.store)
             .env("XDG_STATE_HOME", self.root.join("state"))

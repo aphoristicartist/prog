@@ -3,9 +3,11 @@
 //! Items are `pub(crate)` so the crate root can compose command dispatch.
 //! Command and argument doc comments are part of the agent-facing help surface.
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, parser::ValueSource,
+};
 use prog_core::{ObligationDeclarer, VerificationStateRelationship};
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,6 +53,29 @@ pub(crate) struct Cli {
 
     #[command(subcommand)]
     pub(crate) command: Command,
+}
+
+impl Cli {
+    /// Read the command line. A shim subcommand's `--dir` shares its name
+    /// with the store option, which also has an environment variable and a
+    /// default: neither says where shims go.
+    pub(crate) fn from_command_line() -> std::result::Result<Self, clap::Error> {
+        let mut matches = Self::command().try_get_matches()?;
+        let typed = matches.value_source("dir") == Some(ValueSource::CommandLine);
+        let mut cli = Self::from_arg_matches_mut(&mut matches)
+            .map_err(|error| error.format(&mut Self::command()))?;
+        if let Command::Shim { command } = &mut cli.command
+            && !typed
+        {
+            match command {
+                ShimCommand::Install(args) => args.dir = None,
+                ShimCommand::Uninstall(args) | ShimCommand::List(args) => args.dir = None,
+                ShimCommand::Env(args) => args.dir = None,
+                ShimCommand::Exec(_) => {}
+            }
+        }
+        Ok(cli)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -948,7 +973,7 @@ pub(crate) struct ShimExecArgs {
     pub(crate) shim_dir: PathBuf,
 
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
-    pub(crate) command: Vec<String>,
+    pub(crate) command: Vec<OsString>,
 }
 
 #[derive(Debug, Subcommand)]

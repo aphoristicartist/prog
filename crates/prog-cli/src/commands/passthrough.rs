@@ -8,7 +8,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::process::CommandExt,
@@ -33,15 +33,68 @@ const BACKGROUND_GRACE: Duration = Duration::from_millis(500);
 /// More than any pipe or terminal buffer holds, so everything written before
 /// the exit is always read, however slowly the caller reads.
 const MAX_BUFFERED_AT_EXIT: usize = 2 * 1024 * 1024;
+/// How often the tool's terminal is given the size of the real one.
+const RESIZE_CHECK: Duration = Duration::from_millis(50);
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
+/// The controlling terminal, or -1.
+static TERMINAL: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn forward_signal_to_child(signal: libc::c_int) {
+/// Hand a signal aimed at the shim to the tool. Ctrl-C and Ctrl-\ are left
+/// out: the terminal sends them to the whole process group, tool included,
+/// and to many test runners a second interrupt means "abort without cleanup".
+extern "C" fn forward_signal_to_child(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _context: *mut libc::c_void,
+) {
     let child = CHILD.load(Ordering::SeqCst);
-    if child > 0 {
-        // SAFETY: kill(2) is async-signal-safe.
-        unsafe {
+    // SAFETY: the kernel passes a valid siginfo, and only async-signal-safe
+    // functions are called.
+    unsafe {
+        let typed = matches!(signal, libc::SIGINT | libc::SIGQUIT) && sent_by_terminal(&*info);
+        if child > 0 && !typed {
             libc::kill(child, signal);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sent_by_terminal(info: &libc::siginfo_t) -> bool {
+    info.si_code == libc::SI_KERNEL
+}
+
+/// macOS does not mark the terminal's own signals, so any interrupt that
+/// arrives while this group is in the foreground is taken to be one.
+#[cfg(not(target_os = "linux"))]
+fn sent_by_terminal(_info: &libc::siginfo_t) -> bool {
+    let terminal = TERMINAL.load(Ordering::SeqCst);
+    // SAFETY: both functions are async-signal-safe and take no pointers.
+    terminal >= 0 && unsafe { libc::tcgetpgrp(terminal) == libc::getpgrp() }
+}
+
+/// Forward every signal a caller may use to stop or poke the tool, now that
+/// the tool has started with the dispositions the shim itself inherited.
+fn forward_signals() {
+    // SAFETY: a constant path, and dispositions with a valid handler.
+    unsafe {
+        let terminal = libc::open(c"/dev/tty".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        TERMINAL.store(terminal, Ordering::SeqCst);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = forward_signal_to_child
+            as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
+            as libc::sighandler_t;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        for signal in [
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+            libc::SIGALRM,
+        ] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
 }
@@ -130,30 +183,57 @@ fn open_terminal_like(fd: RawFd) -> Option<(OwnedFd, OwnedFd)> {
     }
 }
 
-/// Give the tool's terminal the size of the real one after a resize.
+/// Give the tool's terminal the size of the real one after a resize. The
+/// kernel announced the resize to the whole process group before the new size
+/// could be read here, so it is announced once more.
 fn copy_window_size(from: RawFd, to: RawFd) {
-    // SAFETY: both ioctls read or write one correctly typed winsize.
+    // SAFETY: the ioctls read or write one correctly typed winsize.
     unsafe {
         let mut wanted: libc::winsize = std::mem::zeroed();
         let mut current: libc::winsize = std::mem::zeroed();
         if libc::ioctl(from, libc::TIOCGWINSZ, &mut wanted) == 0
             && libc::ioctl(to, libc::TIOCGWINSZ, &mut current) == 0
             && (wanted.ws_row, wanted.ws_col) != (current.ws_row, current.ws_col)
+            && libc::ioctl(to, libc::TIOCSWINSZ, &wanted) == 0
         {
-            libc::ioctl(to, libc::TIOCSWINSZ, &wanted);
+            libc::kill(0, libc::SIGWINCH);
         }
     }
 }
 
-/// Wait up to `timeout_ms` for data, end-of-file, or an error on `fd`.
-fn readable(fd: RawFd, timeout_ms: libc::c_int) -> bool {
+/// Wait up to `timeout_ms` (forever if negative) until `fd` can be read or
+/// written, has reached its end, or failed.
+fn ready(fd: RawFd, events: libc::c_short, timeout_ms: libc::c_int) -> bool {
     let mut poll = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
-    // SAFETY: one valid pollfd.
-    unsafe { libc::poll(&mut poll, 1, timeout_ms) > 0 }
+    loop {
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+        if ready >= 0 || !interrupted() {
+            return ready > 0;
+        }
+    }
+}
+
+/// Write all of `bytes`. The caller may have made `fd` non-blocking (Node
+/// does for its children's pipes): a full pipe then means a slow reader.
+/// Async-signal-safe.
+fn write_fully(fd: RawFd, mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        // SAFETY: the pointer and length describe `bytes`.
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if written >= 0 {
+            bytes = &bytes[written as usize..];
+        } else if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+            ready(fd, libc::POLLOUT, -1);
+        } else if !interrupted() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Run `program` with the exact authored arguments, relaying every byte to the
@@ -168,7 +248,7 @@ fn readable(fd: RawFd, timeout_ms: libc::c_int) -> bool {
 pub(crate) fn capture_passthrough(
     program: &Path,
     arg0: &std::ffi::OsStr,
-    argv: &[String],
+    argv: &[std::ffi::OsString],
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> RunProcessResult {
@@ -213,18 +293,8 @@ pub(crate) fn capture_passthrough(
             };
         }
     };
-    // Interactive interrupts reach the child through the shared process
-    // group; the shim waits for it like a shell does. Termination aimed at the
-    // shim itself is forwarded.
     CHILD.store(child.id() as i32, Ordering::SeqCst);
-    // SAFETY: installing process-wide dispositions with valid handlers.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-        let handler = forward_signal_to_child as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler);
-        libc::signal(libc::SIGHUP, handler);
-    }
+    forward_signals();
 
     let (chunks, received) = mpsc::channel::<RunChunk>();
     let exited = OnceLock::new();
@@ -293,13 +363,15 @@ fn relay(
     // closes, so keep one writer until the tool has exited and is drained.
     let mut writer = terminal.then_some(writer);
     let mut reader = File::from(reader);
-    // SAFETY: fd 1/2 stay open for the life of the process; the ManuallyDrop
-    // wrapper never closes them.
-    let mut sink = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(sink_fd) });
     let mut capture = empty_run_capture(stream);
     let mut after_exit = 0usize;
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut size_checked = Instant::now();
     loop {
+        if terminal && size_checked.elapsed() >= RESIZE_CHECK {
+            copy_window_size(sink_fd, reader.as_raw_fd());
+            size_checked = Instant::now();
+        }
         let exit = exited.get();
         let overdue = exit.is_some_and(|at| at.elapsed() >= BACKGROUND_GRACE);
         let wait = match (overdue, exit) {
@@ -307,15 +379,13 @@ fn relay(
             (false, Some(_)) => 5,
             (false, None) => 50,
         };
-        if !readable(reader.as_raw_fd(), wait) {
+        if !ready(reader.as_raw_fd(), libc::POLLIN, wait) {
             if overdue && writer.is_none() {
                 capture.lose(CaptureGap::BackgroundProcess);
                 return (capture, Some((reader.into(), sink_fd)));
             }
             if exit.is_some() {
                 writer = None;
-            } else if terminal {
-                copy_window_size(sink_fd, reader.as_raw_fd());
             }
             continue;
         }
@@ -339,7 +409,7 @@ fn relay(
         }
         capture.total_bytes = capture.total_bytes.saturating_add(read);
         let chunk = &buffer[..read];
-        if sink.write_all(chunk).is_err() {
+        if !write_fully(sink_fd, chunk) {
             // Downstream closed: stop reading so the child sees the broken
             // pipe it would have seen directly.
             capture.lose(CaptureGap::DownstreamClosed);
@@ -364,8 +434,8 @@ fn relay(
 fn hand_over(held: Vec<(OwnedFd, RawFd)>) {
     for (index, (reader, sink)) in held.iter().enumerate() {
         // SAFETY: the forked child only calls async-signal-safe functions
-        // (close, read, write, _exit) on descriptors it inherited, and never
-        // returns.
+        // (close, read, write, poll, _exit) on descriptors it inherited, and
+        // never returns.
         unsafe {
             if libc::fork() != 0 {
                 continue;
@@ -383,20 +453,11 @@ fn hand_over(held: Vec<(OwnedFd, RawFd)>) {
             let mut buffer = [0u8; 16 * 1024];
             loop {
                 let read = libc::read(reader.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len());
-                if read == 0 || (read < 0 && !interrupted()) {
-                    libc::_exit(0);
+                if read < 0 && interrupted() {
+                    continue;
                 }
-                let mut written = 0;
-                while written < read {
-                    let count = libc::write(
-                        *sink,
-                        buffer.as_ptr().offset(written).cast(),
-                        (read - written) as usize,
-                    );
-                    if count < 0 && !interrupted() {
-                        libc::_exit(0);
-                    }
-                    written += count.max(0);
+                if read <= 0 || !write_fully(*sink, &buffer[..read as usize]) {
+                    libc::_exit(0);
                 }
             }
         }
