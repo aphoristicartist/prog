@@ -649,7 +649,7 @@ fn only_test_commands_get_the_uncaptured_notice() {
 /// prog could not see, so the gate stood aside after a failing run.
 #[test]
 fn commands_that_run_no_test_never_disarm_the_gate() {
-    let session = Session::start_with(&["pytest", "npx", "go", "ctest"]);
+    let session = Session::start_with(&["pytest", "npx", "go", "ctest", "npm", "pnpm"]);
     session.bash("cargo test", "baseline");
     session.receipt();
     assert!(session.claim().is_some());
@@ -658,8 +658,13 @@ fn commands_that_run_no_test_never_disarm_the_gate() {
         "cargo nextest list",
         "cargo test --no-run",
         "cargo test -- --list",
+        "cargo test -- --help",
+        "cargo bench -- -h",
         "pytest --version",
         "pytest --collect-only -q",
+        "pytest --setup-only",
+        "pytest --cache-show",
+        "pytest --cache-show='*' -q",
         "python3 -m pytest --help",
         "npx jest --listTests",
         "npx vitest --version",
@@ -667,6 +672,19 @@ fn commands_that_run_no_test_never_disarm_the_gate() {
         "go test -c ./...",
         "go test -list . ./...",
         "ctest -N",
+        "ctest --print-labels",
+        "npx vitest --clearCache",
+        // A package script hands its arguments to a runner prog cannot see.
+        "npm test -- --version",
+        "npm test -- --help",
+        "npm test -- --listTests",
+        "npm run test:unit -- --list",
+        "npm run test:py -- --collect-only -q",
+        "pnpm test --listTests",
+        "pnpm run test -- -h",
+        // The same where no shim sees it.
+        "PATH=$PWD/bin:$PATH npm test -- --version",
+        "PATH=$PWD/bin:$PATH pytest --setup-only",
         "command -v pytest",
         "git commit -m 'wip; pytest output below'",
         "git commit -m \"$(cat <<'EOF'\nfix the parser\n\npytest passes now\ncargo test too\nEOF\n)\"",
@@ -849,10 +867,14 @@ fn a_test_command_that_did_not_run_never_disarms_the_gate() {
         ("cd nosuch && pytest", true),
         ("cd nosuch && pytest || true", true),
         ("npm ci && npm test", true),
+        ("false && pytest", true),
+        ("false && pytest || true", true),
+        ("if false; then pytest; fi", true),
         // Past the shims, but the line failed before it.
         ("cd nosuch && .venv/bin/pytest", true),
         // Only defined or mentioned.
         ("run_tests() { pytest; }", false),
+        ("pytest() { .venv/bin/pytest \"$@\"; }", false),
         ("TESTS=(pytest -q)", false),
         ("echo $'it\\'s; pytest'", false),
     ] {
@@ -929,6 +951,7 @@ fn captured_calls_that_run_no_test_prove_nothing() {
         "cargo test --help",
         "cargo test nosuchname",
         "cargo test -- --list",
+        "cargo test -- --help",
     ];
     // After a pass that is out of date.
     let session = Session::start();
@@ -965,6 +988,17 @@ fn captured_calls_that_run_no_test_prove_nothing() {
     session.call("python3 -m unittest test_dies", "fixed");
     session.call("python3 -m unittest --help", "fixed");
     assert!(session.claim().is_some(), "unittest --help is no test run");
+    // The same for pytest, which dies before it names a test.
+    let session = Session::start_with(&["pytest"]);
+    write_script(
+        &session.tools.join("pytest"),
+        "#!/bin/sh\n[ $# = 0 ] || exit 0\necho 'INTERNALERROR> boom'\nexit 3\n",
+    );
+    session.call("pytest", "fixed");
+    for command in ["pytest --setup-only", "pytest --cache-show"] {
+        session.call(command, "fixed").unwrap();
+        assert!(session.claim().is_some(), "{command} is no test run");
+    }
 }
 
 /// Help does not compile anything either; `cargo test --no-run` does.

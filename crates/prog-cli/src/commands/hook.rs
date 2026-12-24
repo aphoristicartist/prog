@@ -724,17 +724,41 @@ fn runs_tests(tool: &str, args: &[&str]) -> bool {
                 "--fixtures-per-test",
                 "--markers",
                 "--setup-plan",
+                "--setup-only",
+                "--cache-show",
             ],
         ),
-        "test" | "bench" => !any(own, &["--no-run", "-V"]) && !any(args, &["--list"]),
+        // Cargo hands what follows `--` to the test binary.
+        "test" | "bench" => {
+            !any(own, &["--no-run", "-V"]) && !any(args, &["--list", "--help", "-h"])
+        }
+        // Which runner a package script starts is not known here.
+        "script" => !any(
+            args,
+            &[
+                "--version",
+                "--help",
+                "-h",
+                "--list",
+                "--listTests",
+                "--list-files",
+                "--collect-only",
+                "--showConfig",
+                "--clearCache",
+                "--no-run",
+                "--dry-run",
+            ],
+        ),
         "nextest" => matches!(subcommand, Some("run" | "r")) && !any(own, &["--no-run"]),
         "go" => !any(own, &["-c", "-list", "--list", "-n"]),
         "deno" => !any(own, &["--no-run"]),
         "jest" => !any(own, &["-v", "--listTests", "--showConfig", "--clearCache"]),
-        "vitest" => !any(own, &["-v"]) && !matches!(subcommand, Some("list" | "init")),
+        "vitest" => {
+            !any(own, &["-v", "--clearCache"]) && !matches!(subcommand, Some("list" | "init"))
+        }
         "playwright" => subcommand == Some("test") && !any(own, &["-V", "--list"]),
         "mocha" => !any(own, &["-V", "--dry-run", "--list-files"]),
-        "ctest" => !any(own, &["-N", "--show-only"]),
+        "ctest" => !any(own, &["-N", "--show-only", "--print-labels"]),
         _ => true,
     }
 }
