@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     execution_context::ExecutionContext,
+    template::{mark_withheld, recordable_args},
     text::{normalize_text, parse_structured},
 };
 
@@ -473,7 +474,17 @@ impl McpSource {
         uri: &str,
         context: Option<&ExecutionContext>,
     ) -> Result<McpCallResult> {
-        let operation = format!("resources/read:{uri}");
+        self.read_uri(uri, uri, context).await
+    }
+
+    /// Read `uri`, and name it `recorded_uri` in everything that is reported.
+    async fn read_uri(
+        &self,
+        uri: &str,
+        recorded_uri: &str,
+        context: Option<&ExecutionContext>,
+    ) -> Result<McpCallResult> {
+        let operation = format!("resources/read:{recorded_uri}");
         let session = self.connect(&operation, context).await?;
         let result = self
             .request(
@@ -484,7 +495,15 @@ impl McpSource {
                     .read_resource(ReadResourceRequestParams::new(uri.to_string())),
             )
             .await;
-        let (result, closed) = session.finish(result).await?;
+        let (mut result, closed) = session.finish(result).await?;
+        for content in &mut result.contents {
+            if let ResourceContents::TextResourceContents { uri: named, .. }
+            | ResourceContents::BlobResourceContents { uri: named, .. } = content
+                && named == uri
+            {
+                *named = recorded_uri.to_string();
+            }
+        }
         let normalized = self.normalize_resource_result(result)?;
         Ok(self.call_result(&operation, normalized, closed))
     }
@@ -501,11 +520,14 @@ impl McpSource {
             reason,
         };
         let args = object_args(uri_template, args)?;
-        let uri = UriTemplate::parse(uri_template)
-            .ok_or_else(|| bad_args("the resource template uses unsupported syntax".to_string()))?
-            .expand(args)
-            .map_err(bad_args)?;
-        self.read_resource_in_context(&uri, context).await
+        let template = UriTemplate::parse(uri_template)
+            .ok_or_else(|| bad_args("the resource template uses unsupported syntax".to_string()))?;
+        let uri = template.expand(args).map_err(bad_args)?;
+        let recorded = template
+            .expand(&recordable_args(args, &[]))
+            .unwrap_or_else(|_| uri_template.to_string());
+        self.read_uri(&uri, &mark_withheld(&recorded), context)
+            .await
     }
 
     /// Fetch one prompt, rendered by the server with `args`.
@@ -798,7 +820,11 @@ impl McpSource {
 
     fn normalize_resource_result(&self, result: ReadResourceResult) -> Result<NormalizedMcpData> {
         let text = resource_text(&result.contents);
-        if !text.is_empty() {
+        let only_text = result
+            .contents
+            .iter()
+            .all(|content| matches!(content, ResourceContents::TextResourceContents { .. }));
+        if only_text && !text.is_empty() {
             return Ok(self.normalize_text(text));
         }
         Ok(self.bounded_structure(

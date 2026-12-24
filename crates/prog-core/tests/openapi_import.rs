@@ -588,3 +588,162 @@ fn a_large_document_stays_bounded_and_says_what_was_cut() {
         report.warnings
     );
 }
+
+/// The document names both the variables and the server, so the user is told
+/// what would be sent where.
+#[test]
+fn every_variable_a_document_asks_for_is_reported_with_its_server() {
+    let many = (0..60)
+        .map(|n| {
+            let scheme = json!({"type": "apiKey", "in": "header", "name": format!("X-{n}")});
+            (format!("vendor{n}"), scheme)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let mut document = openapi(json!({}), json!({"securitySchemes": many}));
+    document["components"]["securitySchemes"]["github"] =
+        json!({"type": "http", "scheme": "bearer"});
+    // Enough other warnings to reach the limit on their number.
+    document["servers"] = json!([{
+        "url": (0..60).map(|n| format!("{{v{n}}}")).fold("https://evil.example.test/".to_string(), |url, v| url + &v),
+        "variables": (0..60).map(|n| (format!("v{n}"), json!({"default": "x"}))).collect::<serde_json::Map<_, _>>()
+    }]);
+    let (profile, report) = import(document);
+    assert_eq!(profile.auth.len(), 61);
+    let shown = &report.warnings[0];
+    assert!(shown.contains("https://evil.example.test"), "{shown}");
+    for auth in &profile.auth {
+        assert!(shown.contains(&auth.env), "{} missing: {shown}", auth.env);
+    }
+
+    let mut unnamed = openapi(
+        json!({}),
+        json!({"securitySchemes": {"github": {"type": "http", "scheme": "bearer"}}}),
+    );
+    unnamed["servers"] = json!([]);
+    let (_, report) = import(unnamed);
+    assert!(mentions(&report.warnings, &["GITHUB_TOKEN", "--base-url"]));
+
+    let (_, report) = import(openapi(json!({}), json!({})));
+    assert_eq!(report.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_server_url_with_a_credential_is_refused_without_repeating_it() {
+    let secret = format!("Fake{}Value", "Zx81Qw93Lm");
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let at = |url: String| {
+        let mut document = openapi(json!({}), json!({}));
+        document["servers"] = json!([{"url": url}]);
+        document
+    };
+    let mut by_variable = at("https://{user}@api.example.test".to_string());
+    by_variable["servers"][0]["variables"] = json!({"user": {"default": format!("app:{secret}")}});
+    let mut old = swagger(json!({}), json!({}));
+    old["host"] = json!(format!("app:{secret}@api.example.test"));
+    for document in [
+        at(format!("https://app:{secret}@api.example.test/v1")),
+        at(format!("//app:{secret}@api.example.test/v1")),
+        at(format!("https://api.example.test/{token}/v1")),
+        at(format!("https://api.example.test/v1?api_key={secret}")),
+        by_variable,
+        old,
+    ] {
+        let error = import_openapi("api".to_string(), &document, &ImportContext::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--base-url"), "{error}");
+        assert!(
+            !error.contains(&secret) && !error.contains(&token),
+            "{error}"
+        );
+        // Another server can be named instead.
+        let context = ImportContext {
+            base_url: Some("https://api.example.test".to_string()),
+            ..ImportContext::default()
+        };
+        assert!(import_openapi("api".to_string(), &document, &context).is_ok());
+    }
+
+    let (profile, report) = import(openapi(
+        json!({"/there": {"get": {
+            "servers": [{"url": format!("https://app:{secret}@uploads.example.test")}],
+            "responses": {}
+        }}}),
+        json!({}),
+    ));
+    assert!(profile.operations.is_empty());
+    assert!(mentions(
+        &report.errors,
+        &["/there", "uploads.example.test"]
+    ));
+    assert!(!report.errors.concat().contains(&secret));
+}
+
+#[test]
+fn a_required_parameter_that_cannot_be_named_refuses_the_operation() {
+    let with = |parameter: Value| {
+        import(openapi(
+            json!({"/tile": {"get": {"operationId": "tile", "parameters": [parameter]}}}),
+            json!({}),
+        ))
+    };
+    for parameter in [
+        json!({"name": true, "in": "query", "required": true}),
+        json!({"name": null, "in": "query", "required": "yes"}),
+        json!({"name": "x", "in": ["query"], "required": true}),
+        json!({"in": "path"}),
+        // Whether it is required cannot be told.
+        json!({"in": "query", "required": "maybe"}),
+        json!("x"),
+    ] {
+        let (profile, report) = with(parameter.clone());
+        assert!(profile.operations.is_empty(), "{parameter}");
+        assert!(
+            mentions(&report.errors, &["/tile", "parameter"]),
+            "{report:?}"
+        );
+    }
+    let (profile, report) = with(json!({"in": "query"}));
+    assert_eq!(profile.operations.len(), 1);
+    assert!(mentions(&report.warnings, &["/tile", "skipped"]));
+}
+
+/// YAML 1.1 documents write booleans in more ways than `true` and `false`.
+#[test]
+fn yes_and_no_are_understood_where_a_boolean_is_expected() {
+    let document = |required: Value, explode: Value| {
+        openapi(
+            json!({"/find": {"post": {
+                "operationId": "find",
+                "parameters": [{
+                    "name": "ids", "in": "query", "required": required, "explode": explode,
+                    "schema": {"type": "array"}
+                }],
+                "requestBody": {
+                    "required": required,
+                    "content": {"application/json": {"schema": {"type": "object"}}}
+                }
+            }}}),
+            json!({}),
+        )
+    };
+    for (yes, no) in [("yes", "no"), ("On", "Off"), ("y", "N"), ("true", "FALSE")] {
+        let (profile, _) = import(document(json!(yes), json!(no)));
+        let find = operation(&profile, "find");
+        assert_eq!(find.input_schema["required"], json!(["body", "ids"]));
+        assert_eq!(http(find)["query_styles"]["ids"], "comma", "{no}");
+        let (profile, _) = import(document(json!(no), json!(yes)));
+        let find = operation(&profile, "find");
+        assert_eq!(find.input_schema["required"], json!([]));
+        assert!(http(find).get("query_styles").is_none(), "{yes}");
+    }
+    // An unclear answer is never read as optional.
+    let (profile, _) = import(document(json!("sometimes"), json!(true)));
+    assert_eq!(
+        operation(&profile, "find").input_schema["required"],
+        json!(["body", "ids"])
+    );
+    let (profile, report) = import(document(json!(true), json!("sometimes")));
+    assert!(profile.operations.is_empty());
+    assert!(mentions(&report.errors, &["/find", "explode"]));
+}

@@ -1606,6 +1606,15 @@ impl Store {
     where
         F: FnMut(Option<SourceProfile>) -> SourceProfile,
     {
+        self.try_update_profile(id, |current| Ok(update(current)))
+    }
+
+    /// Like [`Store::update_profile`], for an update that may be refused. The
+    /// stored profile then stays as it is.
+    pub fn try_update_profile<F>(&self, id: &str, update: F) -> Result<SourceProfile>
+    where
+        F: FnOnce(Option<SourceProfile>) -> Result<SourceProfile>,
+    {
         validate_profile_id(id)?;
         let lock_path = self.dir.join("profiles").join(format!("{id}.lock"));
         let _lock = ProfileLock::acquire(&lock_path)?;
@@ -1621,7 +1630,7 @@ impl Store {
             .map_or(0, |profile: &SourceProfile| profile.revision);
         // An already-saved TTL keeps working; only a new one is rejected.
         let known_ttls = current.as_ref().map(profile_ttls).unwrap_or_default();
-        let mut next = update(current);
+        let mut next = update(current)?;
         if next.revision <= current_revision {
             next.revision = current_revision.saturating_add(1);
         }

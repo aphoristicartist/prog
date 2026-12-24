@@ -35,9 +35,9 @@ pub(crate) async fn mcp_task_command(
                 harden_operation_for_callable(&operation, &CallableSource::Mcp(source.clone()))?;
             check_call(&hardened, CallFlags { yes: args.yes }, &profile.trust)?;
             store.release()?;
-            let result = source
-                .call_tool_as_task(&tool_name, &call_args, args.ttl_ms)
-                .await?;
+            let result =
+                until_interrupted(source.call_tool_as_task(&tool_name, &call_args, args.ttl_ms))
+                    .await?;
             record_mcp_task_observation(
                 store,
                 &profile,
@@ -53,7 +53,7 @@ pub(crate) async fn mcp_task_command(
             let profile = mcp_task_profile(store, &args.source_id, ctx)?;
             let source = trusted_task_source(&profile)?;
             store.release()?;
-            match source.get_task(&args.task_id).await {
+            match until_interrupted(source.get_task(&args.task_id)).await {
                 Ok(result) => record_mcp_task_observation(
                     store,
                     &profile,
@@ -81,7 +81,7 @@ pub(crate) async fn mcp_task_command(
             let profile = mcp_task_profile(store, &args.source_id, ctx)?;
             let source = trusted_task_source(&profile)?;
             store.release()?;
-            match source.get_task_result(&args.task_id).await {
+            match until_interrupted(source.get_task_result(&args.task_id)).await {
                 Ok(result) => record_mcp_task_observation(
                     store,
                     &profile,
@@ -109,7 +109,7 @@ pub(crate) async fn mcp_task_command(
             let profile = mcp_task_profile(store, &args.source_id, ctx)?;
             let source = trusted_task_source(&profile)?;
             store.release()?;
-            match source.cancel_task(&args.task_id).await {
+            match until_interrupted(source.cancel_task(&args.task_id)).await {
                 Ok(result) => record_mcp_task_observation(
                     store,
                     &profile,

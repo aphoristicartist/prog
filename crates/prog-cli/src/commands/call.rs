@@ -8,9 +8,14 @@ pub(crate) async fn call_source(
     args: &CallArgs,
     ctx: &mut InvocationContext,
 ) -> Result<CallSourceResult> {
-    // Install handlers before polling the adapter. Dropping an interrupted
-    // call releases the adapters' owned process groups and readers; an outer
-    // host signalling only prog's group cannot reach those separate groups.
+    until_interrupted(call_source_inner(store, lens_dir, args, ctx)).await
+}
+
+/// Run work that contacts a source, and drop it on SIGINT or SIGTERM. Dropping
+/// it releases the adapters' owned process groups and readers; an outer host
+/// signalling only prog's group cannot reach those separate groups.
+pub(crate) async fn until_interrupted<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    // Install handlers before polling the adapter.
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -21,11 +26,11 @@ pub(crate) async fn call_source(
             biased;
             Some(_) = interrupt.recv() => Err(CoreError::CallCancelled { signal: libc::SIGINT }),
             Some(_) = terminate.recv() => Err(CoreError::CallCancelled { signal: libc::SIGTERM }),
-            result = call_source_inner(store, lens_dir, args, ctx) => result,
+            result = work => result,
         }
     }
     #[cfg(not(unix))]
-    call_source_inner(store, lens_dir, args, ctx).await
+    work.await
 }
 
 async fn call_source_inner(
@@ -173,14 +178,7 @@ async fn call_source_inner(
                 cursor,
                 ctx.max_envelope_bytes(),
             )?;
-            if let Some(pagination) = cached_pagination {
-                envelope.extra.insert("pagination".to_string(), pagination);
-                if let Some(actions) = entry.extra.get("pagination_next_actions") {
-                    let actions: Vec<NextAction> = serde_json::from_value(actions.clone())?;
-                    envelope.next_actions.extend(actions);
-                }
-                compact_pagination_extra_to_budget(&mut envelope, ctx.max_envelope_bytes())?;
-            }
+            attach_stored_pagination(&mut envelope, entry, ctx)?;
             return Ok(CallSourceResult {
                 envelope,
                 received_error: false,
@@ -188,7 +186,9 @@ async fn call_source_inner(
         }
     }
 
-    let revalidation = if args.refresh && page_url.is_none() {
+    // A validator covers one response. Asked for several pages, only reading
+    // them again shows that the later ones are current.
+    let revalidation = if args.refresh && page_url.is_none() && args.pages <= 1 {
         match cached_entry
             .as_ref()
             .and_then(|entry| entry.observation_id.as_deref())
@@ -255,7 +255,17 @@ async fn call_source_inner(
             adapter_call.provenance,
             &redaction,
         );
-        let provenance = provenance_capture.provenance;
+        let mut provenance = provenance_capture.provenance;
+        // The 304 has no body; the payload is the stored one, cut or not.
+        if let Some(Value::Object(adapter)) = provenance.extra.get_mut("adapter")
+            && let Some(truncated) = prior
+                .provenance
+                .as_ref()
+                .and_then(|prior| prior.extra.get("adapter"))
+                .and_then(|prior| prior.get("truncated"))
+        {
+            adapter.insert("truncated".to_string(), truncated.clone());
+        }
         let redacted_paths = provenance_capture
             .redacted_paths
             .saturating_add(usize::from(prior_observation.redacted));
@@ -319,6 +329,12 @@ async fn call_source_inner(
         )?;
         let retention_warning =
             "cache retention policy evicted this payload before it could be reused".to_string();
+        let stored_pages = prior
+            .extra
+            .get("pagination")
+            .and_then(|pagination| pagination.get("pages_fetched"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
         let mut envelope = envelope_for_payload(
             store,
             EnvelopeInput {
@@ -357,6 +373,13 @@ async fn call_source_inner(
                         "HTTP validator confirmed the source is unchanged (304 Not Modified)"
                             .to_string(),
                     ];
+                    warnings.extend(stored_capture_warnings(prior));
+                    if stored_pages > 1 {
+                        warnings.push(format!(
+                            "only the first page was checked; the other {} stored page(s) were not, use --refresh --pages {stored_pages} to read them again",
+                            stored_pages - 1
+                        ));
+                    }
                     if !cache_retained {
                         warnings.push(retention_warning);
                     }
@@ -378,6 +401,7 @@ async fn call_source_inner(
         envelope
             .extra
             .insert("source_validity".to_string(), json!("confirmed_unchanged"));
+        attach_stored_pagination(&mut envelope, prior, ctx)?;
         compact_envelope_to_budget(&mut envelope, ctx.max_envelope_bytes())?;
         return Ok(CallSourceResult {
             envelope,
@@ -419,6 +443,8 @@ async fn call_source_inner(
     let value_scan = redacted.value_scan;
     let payload = redacted.payload;
     let payload_bytes = json_len_u64(payload.as_value())?;
+    let first_is_text = is_plain_text(payload.as_value());
+    let first_records = prog_core::page_record_count(payload.as_value());
     let observed = infer(payload.as_value());
 
     provenance
@@ -677,6 +703,12 @@ async fn call_source_inner(
             });
             let mut truncated = first_truncated;
             let declared_args = declared_argument_names(&operation);
+            // The end of a chain is proven by an end marker, or by a page that
+            // names no next page after one that did.
+            let mut next_was_named = false;
+            let mut records = first_records;
+            let mut page_is_text = first_is_text;
+            let mut records_may_be_skipped = false;
             let mut pages_fetched = 1usize;
             let mut total_bytes = payload_bytes;
             let started = std::time::Instant::now();
@@ -712,19 +744,50 @@ async fn call_source_inner(
                 source_validity,
             };
             // Every exit names why it stopped. `NoMore` is reachable only when
-            // the last page's own signals show the chain ended.
+            // the chain's own signals show that it ended.
             let (stop, resume_target) = loop {
                 let target = hints.as_ref().and_then(|value| {
-                    prog_core::next_target_for_operation(value, &current_args, &declared_args)
+                    prog_core::next_target_for_operation(
+                        value,
+                        &current_args,
+                        &declared_args,
+                        match current_url {
+                            None => prog_core::PagePosition::Arguments(records),
+                            Some(_) => prog_core::PagePosition::Link,
+                        },
+                    )
                 });
                 let Some(target) = target else {
-                    if truncated || hints.as_ref().is_some_and(prog_core::chain_may_continue) {
-                        prefetch_warnings.push(format!(
+                    let ended = hints
+                        .as_ref()
+                        .is_some_and(|hints| hints.get("has_more") == Some(&Value::Bool(false)));
+                    let doubt = if truncated
+                        || hints.as_ref().is_some_and(prog_core::chain_may_continue)
+                    {
+                        Some(format!(
                             "more pages may exist after page {pages_fetched}, but the next request could not be derived from the response"
-                        ));
-                        break (prog_core::StopReason::Unresolved, None);
-                    }
-                    break (prog_core::StopReason::NoMore, None);
+                        ))
+                    } else if !ended && !next_was_named {
+                        Some(format!(
+                            "page {pages_fetched} carries no paging signal that prog knows, so more pages may exist"
+                        ))
+                    } else if !ended && page_is_text && !first_is_text {
+                        Some(format!(
+                            "page {pages_fetched} is text, unlike the first page, so it does not show that the chain ended"
+                        ))
+                    } else if records_may_be_skipped {
+                        Some(
+                            "the source did not say how many records a page holds, so records between two offsets may have been skipped"
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    let Some(doubt) = doubt else {
+                        break (prog_core::StopReason::NoMore, None);
+                    };
+                    prefetch_warnings.push(doubt);
+                    break (prog_core::StopReason::Unresolved, None);
                 };
                 let (next_args, next_url) = match &target {
                     prog_core::PageTarget::Args(page_args) => (page_args.clone(), None),
@@ -797,6 +860,8 @@ async fn call_source_inner(
                 );
                 let page_hints = page_call.pagination.clone();
                 let page_truncated = adapter_call_truncated(&page_call);
+                let next_is_text = is_plain_text(&page_call.data);
+                let next_records = prog_core::page_record_count(&page_call.data);
                 let page_failed = page_call.received_error;
                 let request_args = page_identity(&next_args, next_url.as_deref());
                 let Some(page) = page_context.capture(
@@ -821,10 +886,19 @@ async fn call_source_inner(
                 merged_shape = prog_core::merge_page_shapes(Some(&merged_shape), &page.shape);
                 page_summaries.push(page.summary);
                 pages_fetched = page_number;
+                if let Some(hints) = &hints {
+                    next_was_named |= prog_core::names_next_page(hints);
+                    // The offset changed, so it was computed from `limit`.
+                    records_may_be_skipped |= next_url.is_none()
+                        && next_args.get("offset") != current_args.get("offset")
+                        && !prog_core::offset_step_is_known(hints, records);
+                }
                 current_args = next_args;
                 current_url = next_url;
                 hints = page_hints;
                 truncated = page_truncated;
+                page_is_text = next_is_text;
+                records = next_records;
             };
 
             // Continuation: every unfinished chain with a known next request
@@ -1137,9 +1211,12 @@ impl PageContext<'_> {
 }
 
 /// Arguments that identify one page request in cache keys and source state.
+/// Holds the followed link in the identity of a page.
+pub(crate) const PAGE_URL_KEY: &str = "__url__";
+
 fn page_identity(call_args: &Value, page_url: Option<&str>) -> Value {
     match page_url {
-        Some(url) => json!({"__url__": url, "args": call_args}),
+        Some(url) => json!({PAGE_URL_KEY: url, "args": call_args}),
         None => call_args.clone(),
     }
 }
@@ -1197,10 +1274,33 @@ fn stored_capture_warnings(entry: &prog_core::CacheEntryMeta) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Show what an earlier `--pages` stored with this entry.
+fn attach_stored_pagination(
+    envelope: &mut DisclosureEnvelope,
+    entry: &prog_core::CacheEntryMeta,
+    ctx: &InvocationContext,
+) -> Result<()> {
+    let Some(pagination) = entry.extra.get("pagination").cloned() else {
+        return Ok(());
+    };
+    envelope.extra.insert("pagination".to_string(), pagination);
+    if let Some(actions) = entry.extra.get("pagination_next_actions") {
+        let actions: Vec<NextAction> = serde_json::from_value(actions.clone())?;
+        envelope.next_actions.extend(actions);
+    }
+    compact_pagination_extra_to_budget(envelope, ctx.max_envelope_bytes())
+}
+
 fn adapter_call_truncated(call: &AdapterCall) -> bool {
     ["truncated", "stdout_truncated"]
         .iter()
         .any(|field| call.provenance.get(*field) == Some(&Value::Bool(true)))
+}
+
+/// True for the form adapters give to a body that is not JSON.
+fn is_plain_text(data: &Value) -> bool {
+    data.get("format").and_then(Value::as_str) == Some("text")
+        && data.get("lines").is_some_and(Value::is_array)
 }
 
 fn declared_argument_names(operation: &OperationProfile) -> Vec<String> {

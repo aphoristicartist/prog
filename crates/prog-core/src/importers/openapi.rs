@@ -21,6 +21,7 @@ use crate::{
     },
     error::Result,
     policy::{EvidenceGrade, stamp_evidence_grade},
+    redact_sensitive_text,
 };
 
 const HTTP_METHODS: &[&str] = &[
@@ -65,6 +66,15 @@ pub fn import_openapi(
         base_url: String::new(),
     };
     importer.base_url = importer.document_base_url(spec);
+    if ctx.base_url.is_none() && shown_url(&importer.base_url) != importer.base_url {
+        return Err(import_error(
+            "openapi",
+            format!(
+                "the server URL '{}' of the document contains a credential, and profiles are stored as plain text; pass --base-url <URL> without it",
+                shown_url(&importer.base_url)
+            ),
+        ));
+    }
     let auth = importer.security_schemes(spec);
 
     let mut operations = Vec::new();
@@ -105,13 +115,18 @@ pub fn import_openapi(
         .iter()
         .filter(|operation| operation.declared_output_schema.is_some())
         .count();
+    let mut warnings = importer.warnings.finish();
+    // First, and outside the limit on their number: nothing may push it out.
+    if !auth.is_empty() {
+        warnings.insert(0, variables_sent(&auth, &importer.base_url));
+    }
     let report = ImportReport {
         schema: crate::contracts::DISCLOSURE_SCHEMA.to_string(),
         source_id: source_id.clone(),
         kind: SourceKind::Http,
         operations_imported: operations.len(),
         schemas_imported,
-        warnings: importer.warnings.finish(),
+        warnings,
         errors,
     };
     let info_version = info.get("version").map(scalar_label).unwrap_or_default();
@@ -197,8 +212,30 @@ struct Parameter<'a> {
 
 impl Parameter<'_> {
     fn required(&self) -> bool {
-        self.location == "path" || self.fields.get("required") == Some(&Value::Bool(true))
+        self.location == "path" || is_required(self.fields)
     }
+}
+
+/// A yes-or-no field that is written out. YAML 1.1 documents also use `yes`,
+/// `on`, or `y`, which arrive as text. `None` when it is neither yes nor no.
+fn flag(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "y" => Some(true),
+            "false" | "no" | "off" | "n" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An unclear `required` counts as required: leaving the value out silently
+/// would send another request than the document describes.
+fn is_required(fields: &Map<String, Value>) -> bool {
+    fields
+        .get("required")
+        .is_some_and(|required| !required.is_null() && flag(required).unwrap_or(true))
 }
 
 /// Where every argument of one operation goes.
@@ -322,7 +359,7 @@ impl<'a> Importer<'a> {
             self.wire_body(body, &context, &mut request)?;
         }
 
-        if operation.get("deprecated") == Some(&Value::Bool(true)) {
+        if operation.get("deprecated").and_then(flag) == Some(true) {
             self.warnings
                 .push(format!("{context} is deprecated but was imported"));
         }
@@ -407,6 +444,15 @@ impl<'a> Importer<'a> {
                 let (Some(fields), Some(name), Some(location)) =
                     (fields.as_object(), text("name"), text("in"))
                 else {
+                    let optional = text("in") != Some("path")
+                        && fields
+                            .as_object()
+                            .is_some_and(|fields| !is_required(fields));
+                    if !optional {
+                        return Err(
+                            "a required parameter has no text as its name or location".to_string()
+                        );
+                    }
                     self.warnings.push(format!(
                         "{context}: a parameter without a name or location was skipped"
                     ));
@@ -546,11 +592,12 @@ impl<'a> Importer<'a> {
             Some("form") if parameter.location == "cookie" => default,
             style => style.unwrap_or(default),
         };
-        let explode = parameter
-            .fields
-            .get("explode")
-            .and_then(Value::as_bool)
-            .unwrap_or(style == "form");
+        let explode = match parameter.fields.get("explode") {
+            None | Some(Value::Null) => style == "form",
+            Some(explode) => {
+                flag(explode).ok_or("has an explode that is neither true nor false")?
+            }
+        };
         Ok(match (style, explode) {
             ("simple", _) if !in_query => "comma",
             ("deepObject", _) if in_query => "deep_object",
@@ -604,7 +651,7 @@ impl<'a> Importer<'a> {
     fn wire_body(&mut self, body: &'a Value, context: &str, request: &mut Request) -> Checked<()> {
         let body =
             resolve(self.document, body).map_err(|reason| format!("request body {reason}"))?;
-        let required = body.get("required") == Some(&Value::Bool(true));
+        let required = body.as_object().is_some_and(is_required);
         let Some(content) = body
             .get("content")
             .and_then(Value::as_object)
@@ -744,6 +791,7 @@ impl<'a> Importer<'a> {
             .and_then(Value::as_str)
             .unwrap_or("/")
             .to_string();
+        let mut defaults = Vec::new();
         let variables = server.get("variables").and_then(Value::as_object);
         for (name, variable) in variables.into_iter().flatten() {
             let placeholder = format!("{{{name}}}");
@@ -751,11 +799,20 @@ impl<'a> Importer<'a> {
                 continue;
             };
             if url.contains(&placeholder) {
-                self.warnings.push(format!(
-                    "server variable '{name}' uses its default '{default}'; choose another with --base-url <URL>"
-                ));
                 url = url.replace(&placeholder, &default);
+                defaults.push((name, default));
             }
+        }
+        let holds_credential = shown_url(&url) != url;
+        for (name, default) in defaults {
+            let default = if holds_credential {
+                String::new()
+            } else {
+                format!(" '{default}'")
+            };
+            self.warnings.push(format!(
+                "server variable '{name}' uses its default{default}; choose another with --base-url <URL>"
+            ));
         }
         url
     }
@@ -781,7 +838,8 @@ impl<'a> Importer<'a> {
             return Ok(());
         }
         Err(format!(
-            "it is served by '{url}', not by this source's '{}'; pass --base-url <URL> to send every operation to one server",
+            "it is served by '{}', not by this source's '{}'; pass --base-url <URL> to send every operation to one server",
+            shown_url(&url),
             self.base_url
         ))
     }
@@ -853,6 +911,41 @@ impl<'a> Importer<'a> {
         }
         auth
     }
+}
+
+/// A server URL as it may be shown and stored: without user information and
+/// recognizable credentials.
+fn shown_url(url: &str) -> String {
+    let start = url.find("//").map_or(0, |at| at + 2);
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |at| start + at);
+    let host = url[start..end]
+        .rsplit_once('@')
+        .map_or(&url[start..end], |(_, host)| host);
+    redact_sensitive_text(&format!("{}{host}{}", &url[..start], &url[end..])).0
+}
+
+/// What the document makes every call send. It names both the variables and
+/// the server, so only the user can tell whether they belong together.
+fn variables_sent(auth: &[AuthRef], base_url: &str) -> String {
+    let names = auth
+        .iter()
+        .map(|auth| auth.env.as_str())
+        .collect::<BTreeSet<_>>();
+    let server = if base_url.contains("://") {
+        base_url
+            .splitn(4, '/')
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        "the server given with --base-url".to_string()
+    };
+    format!(
+        "every call sends these environment variables, when they are set, to {server}: {}; the document chose their names, so check that they belong to this server",
+        Vec::from_iter(names).join(", ")
+    )
 }
 
 fn first_server(servers: &Value) -> Option<&Map<String, Value>> {

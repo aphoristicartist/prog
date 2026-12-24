@@ -420,3 +420,99 @@ fn an_alias_bomb_is_refused_quickly() {
     assert_eq!(refusal(&output).0, "bad_args");
     assert!(started.elapsed().as_secs() < 20);
 }
+
+/// `y`, `no`, and `on` are ordinary words in the YAML version OpenAPI uses.
+#[tokio::test]
+async fn yaml_words_that_look_like_booleans_stay_text() {
+    let server = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let document = format!(
+        r#"
+openapi: 3.0.3
+info: {{title: Tiles, version: "1"}}
+servers: [{{url: "{}"}}]
+paths:
+  /tile:
+    get:
+      operationId: tile
+      parameters:
+        - {{name: x, in: query, required: yes, schema: {{type: integer}}}}
+        - {{name: y, in: query, required: yes, schema: {{type: integer}}}}
+        - {{name: no, in: query, schema: {{type: string, enum: [no, yes, on, off]}}}}
+      responses: {{}}
+"#,
+        server.uri()
+    );
+    let report = imported(dir.path(), "openapi", &document, &[]);
+    assert_eq!(report["warnings"], json!([]), "{report}");
+    let missing = call(dir.path(), "tile", &json!({"x": 1}), &[]);
+    assert_eq!(refusal(&missing).0, "bad_args");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let args = json!({"x": 1, "y": 2, "no": "off"});
+    let sent = call(dir.path(), "tile", &args, &[]);
+    assert!(sent.status.success(), "{}", stdout(&sent));
+    assert_eq!(last_request(&server).await.0, "GET /tile?no=off&x=1&y=2");
+    let profile: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("profiles/src.json")).unwrap()).unwrap();
+    assert_eq!(
+        profile["operations"][0]["input_schema"]["properties"]["no"]["enum"],
+        json!(["no", "yes", "on", "off"])
+    );
+}
+
+/// An import stores the URL or command it is given, as `source add-*` does.
+#[test]
+fn import_options_with_a_literal_credential_are_refused() {
+    let secret = format!("Fake{}Value", "Zx81Qw93Lm");
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let openapi = YAML.replace("SERVER", "http://127.0.0.1:9");
+    let by_name = format!("http://127.0.0.1:9/x?api_key={secret}");
+    let by_form = format!("http://127.0.0.1:9/{token}/x");
+    let command = format!("tool --token {secret}");
+    for (format, document, options, place) in [
+        (
+            "json-schema",
+            SCHEMA,
+            vec!["--base-url", &by_name],
+            "query parameter 'api_key'",
+        ),
+        (
+            "json-schema",
+            SCHEMA,
+            vec!["--base-url", &by_form],
+            "the URL path",
+        ),
+        (
+            "openapi",
+            openapi.as_str(),
+            vec!["--base-url", &by_form],
+            "the URL path",
+        ),
+        (
+            "json-schema",
+            SCHEMA,
+            vec!["--kind", "cli", "--command-base", &command],
+            "argument 3 of --command-base",
+        ),
+        (
+            "cli-help",
+            "Commands:\n  list   x\n",
+            vec!["--kind", "cli", "--command-base", &command],
+            "argument 3 of --command-base",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = import(dir.path(), format, document, &options);
+        let (kind, message) = refusal(&output);
+        assert_eq!(kind, "bad_args", "{format} {options:?}");
+        assert!(message.contains(place), "{format}: {message}");
+        assert!(message.contains("environment"), "{message}");
+        let text = stdout(&output);
+        assert!(!text.contains(&secret) && !text.contains(&token), "{text}");
+        assert!(!dir.path().join("profiles/src.json").exists());
+    }
+    // A reference is not a credential.
+    let dir = tempfile::tempdir().unwrap();
+    let placeholder = ["--base-url", "http://127.0.0.1:9/x?api_key={api_key}"];
+    imported(dir.path(), "json-schema", SCHEMA, &placeholder);
+}

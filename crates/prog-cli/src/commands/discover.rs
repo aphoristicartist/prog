@@ -1,6 +1,8 @@
 //! Source discovery command orchestration.
 
-use crate::commands::source::{HttpUrlParts, split_http_url};
+use crate::commands::source::{
+    HttpUrlParts, credential_place, refuse_literal_credentials, split_http_url,
+};
 use crate::*;
 
 fn read_seed(seed: &str) -> Result<Value> {
@@ -94,6 +96,7 @@ fn import_profile_from_raw(
                     "pass --command-base <command> so the generated profile has an explicit executable",
                 );
             };
+            refuse_command_credentials(command_base)?;
             import_cli_help(source_id, raw, command_base, &ctx)?
         }
     };
@@ -139,7 +142,12 @@ fn parse_import_document(raw: &str, format: ImportFormat) -> Result<Value> {
                 "import input must be valid JSON: {error}"
             )));
         }
-        Err(_) => serde_saphyr::from_str(raw).map_err(|error| {
+        // Only `true` and `false` are booleans: `y`, `no`, and `on` are names.
+        Err(_) => serde_saphyr::from_str_with_options(
+            raw,
+            serde_saphyr::options! { strict_booleans: true },
+        )
+        .map_err(|error| {
             bad_document(format!("import input must be valid JSON or YAML: {error}"))
         })?,
     };
@@ -152,7 +160,7 @@ fn parse_import_document(raw: &str, format: ImportFormat) -> Result<Value> {
 }
 
 fn split_base_url(raw: &str) -> Result<HttpUrlParts> {
-    split_http_url(raw).map_err(|error| CoreError::BadArgs {
+    let url = split_http_url(raw).map_err(|error| CoreError::BadArgs {
         operation: "discover --import".to_string(),
         reason: match error {
             CoreError::BadArgs { reason, .. } => {
@@ -160,7 +168,16 @@ fn split_base_url(raw: &str) -> Result<HttpUrlParts> {
             }
             other => format!("--base-url: {other}"),
         },
-    })
+    })?;
+    match credential_place(&url) {
+        Some(place) => Err(CoreError::BadArgs {
+            operation: "discover --import".to_string(),
+            reason: format!(
+                "--base-url: {place} looks like a literal credential, and profiles are stored as plain text; import without it and add an \"auth\" entry to the profile that names an environment variable"
+            ),
+        }),
+        None => Ok(url),
+    }
 }
 
 fn api_base_url(raw: &str) -> Result<String> {
@@ -198,9 +215,18 @@ fn schema_from_url(profile: SourceProfile, url: &str) -> Result<SourceProfile> {
     Ok(described_by_schema(prepared.profile, profile, effects))
 }
 
+fn refuse_command_credentials(command_base: &str) -> Result<()> {
+    let argv = command_base
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    refuse_literal_credentials("discover --import", &argv, "of --command-base")
+}
+
 /// The schema's operation, printed by `command`, which is argv and never a
 /// shell string.
 fn schema_from_command(profile: SourceProfile, command: &str) -> Result<SourceProfile> {
+    refuse_command_credentials(command)?;
     let mut argv = command.split_whitespace();
     let effects = cli_adapter_effects(false);
     let seed = json!({
@@ -852,8 +878,8 @@ async fn discover_from_import(
         );
     }
     let source_id = args.source_id.clone();
-    let profile = store.update_profile(&source_id, |current| {
-        merge_profiles(current, profile.clone())
+    let profile = store.try_update_profile(&source_id, |current| {
+        merge_profiles(current, profile, &BTreeSet::new(), &mut warnings)
     })?;
     Ok(DiscoverReport {
         schema: DISCLOSURE_SCHEMA,
@@ -879,8 +905,17 @@ pub(crate) async fn discover_from_seed(
     probe: bool,
 ) -> Result<DiscoverReport> {
     validate_seed_kind(kind, &seed)?;
+    let declared = declared_fields(&seed);
     store.release()?;
-    let mut prepared = prepare_discovery(source_id, kind, seed).await?;
+    // An MCP seed starts its server here.
+    let mut prepared = until_interrupted(prepare_discovery(source_id, kind, seed)).await?;
+    // A profile that would be refused is not probed.
+    merge_profiles(
+        store.read_profile(source_id)?,
+        prepared.profile.clone(),
+        &declared,
+        &mut Vec::new(),
+    )?;
     let operations_found = prepared.profile.operations.len();
     let mut operations_probed = 0usize;
     let mut shapes_learned = 0usize;
@@ -888,14 +923,18 @@ pub(crate) async fn discover_from_seed(
     if probe {
         let probe = prepared.probe.take();
         if let Some(probe) = &probe {
-            probe_profile(
-                &mut prepared.profile,
-                probe,
-                &mut prepared.warnings,
-                &mut operations_probed,
-                &mut shapes_learned,
-            )
-            .await;
+            until_interrupted(async {
+                probe_profile(
+                    &mut prepared.profile,
+                    probe,
+                    &mut prepared.warnings,
+                    &mut operations_probed,
+                    &mut shapes_learned,
+                )
+                .await;
+                Ok(())
+            })
+            .await?;
         } else {
             prepared.warnings.push(
                 "probe requested, but this seed cannot be executed by the V1 probe path"
@@ -904,8 +943,9 @@ pub(crate) async fn discover_from_seed(
         }
     }
 
-    let profile = store.update_profile(source_id, |current| {
-        merge_profiles(current, prepared.profile.clone())
+    let mut warnings = prepared.warnings;
+    let profile = store.try_update_profile(source_id, |current| {
+        merge_profiles(current, prepared.profile, &declared, &mut warnings)
     })?;
 
     Ok(DiscoverReport {
@@ -919,7 +959,7 @@ pub(crate) async fn discover_from_seed(
         import_format: None,
         schemas_imported: 0,
         examples_inferred: 0,
-        warnings: prepared.warnings,
+        warnings,
         effects_assumed: prepared.effects_assumed,
     })
 }

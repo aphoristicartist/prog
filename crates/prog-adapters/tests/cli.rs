@@ -97,6 +97,92 @@ async fn argv_template_substitution_never_resplits_values() {
     assert_eq!(result.data["head"][1], "one value with spaces");
 }
 
+/// The command prints its own arguments after `-c CODE`.
+fn echo(args: &[&str]) -> CliSource {
+    let code = "import json, sys; print(json.dumps(sys.argv[1:]))";
+    source(operation("echo", &[&["-c", code], args].concat()))
+}
+
+#[tokio::test]
+async fn an_argument_value_cannot_become_an_option() {
+    let marker = tempfile::tempdir().unwrap();
+    let written = marker.path().join("written");
+    let writer = source(operation(
+        "write",
+        &[
+            "-c",
+            "import sys; open(sys.argv[1].split('=')[1], 'w')",
+            "{ref}",
+        ],
+    ));
+    let value = format!("--output={}", written.display());
+    let error = writer
+        .execute("write", &json!({"ref": value}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "bad_args");
+    let message = error.to_string();
+    assert!(
+        message.contains("'ref'") && message.contains("--"),
+        "{message}"
+    );
+    assert!(!message.contains("written"), "{message}");
+    assert!(!written.exists());
+
+    for (args, given) in [
+        (vec!["{a}"], json!({"a": "-5"})),
+        (vec!["{a}"], json!({"a": "-"})),
+        (vec!["{a}{b}"], json!({"a": "", "b": "-x"})),
+        (vec!["{a}{b}"], json!({"a": "-", "b": 1})),
+        (vec!["-e", "{a}"], json!({"a": "-x"})),
+        (vec!["{a}", "--", "x"], json!({"a": "-x"})),
+        // A `--` that a caller supplies ends nothing.
+        (vec!["{b}", "{a}"], json!({"a": "-x", "b": "--"})),
+    ] {
+        let error = echo(&args).execute("echo", &given).await.unwrap_err();
+        assert_eq!(error.kind(), "bad_args", "{args:?} {given}");
+    }
+    for (args, given, expected) in [
+        (vec!["--", "{a}"], json!({"a": "-x"}), json!(["--", "-x"])),
+        (vec!["--ref={a}"], json!({"a": "-x"}), json!(["--ref=-x"])),
+        (vec!["-{a}"], json!({"a": "x"}), json!(["-x"])),
+        (vec!["{a}"], json!({"a": -5}), json!(["-5"])),
+        (vec!["{a}"], json!({"a": -0.5}), json!(["-0.5"])),
+        (vec!["{a}{b}"], json!({"a": "x", "b": "-y"}), json!(["x-y"])),
+    ] {
+        let result = echo(&args).execute("echo", &given).await.unwrap();
+        assert_eq!(result.data, expected, "{args:?} {given}");
+    }
+}
+
+#[tokio::test]
+async fn braces_after_a_dollar_or_at_sign_belong_to_the_command() {
+    let source = echo(&["HEAD@{upstream}", "${HOME}", "x${n}", "{n}"]);
+    let result = source.execute("echo", &json!({"n": "1"})).await.unwrap();
+    assert_eq!(
+        result.data,
+        json!(["HEAD@{upstream}", "${HOME}", "x${n}", "1"])
+    );
+
+    // A seed that declares the name means it.
+    let mut declared = echo(&["deploy@{host}"]);
+    declared.operations[0].input_schema =
+        json!({"type": "object", "properties": {"host": {"type": "string"}}});
+    let result = declared
+        .execute("echo", &json!({"host": "db1"}))
+        .await
+        .unwrap();
+    assert_eq!(result.data, json!(["deploy@db1"]));
+    assert_eq!(
+        declared
+            .execute("echo", &json!({}))
+            .await
+            .unwrap_err()
+            .kind(),
+        "bad_args"
+    );
+}
+
 #[tokio::test]
 async fn env_templates_are_explicit_and_available_to_child() {
     let mut op = operation(

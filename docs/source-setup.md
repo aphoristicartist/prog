@@ -46,8 +46,9 @@ pass the value with `--args`.
 
 ## Credentials
 
-Profiles are stored as plain text, so every `source add-*` command refuses a
-literal credential in the command, its headers, or the URL, and stores nothing.
+Profiles are stored as plain text, so every `source add-*` command, and
+`discover --import` with `--base-url` or `--command-base`, refuses a literal
+credential in the command, its headers, or the URL, and stores nothing.
 The error names the argument or query parameter, not its value. Use one of:
 
 - a CLI or MCP command that reads the credential from an environment variable;
@@ -93,6 +94,23 @@ prog call api get --args '{"id":"42","view":"full"}'
 Pass `--probe` when the generated operation is safe to execute immediately and
 you want the profile to learn an output shape during setup.
 
+## Changing A Stored Source
+
+Adding an operation, or running `discover` again with the same id, updates the
+stored profile:
+
+- All operations of a source share one kind and one server. If the new
+  operations need another kind or server and a stored operation would be left
+  behind, the command is refused; use another source id. When every stored
+  operation is defined again, the source moves, but its stored `auth` does not
+  move with it.
+- `auth`, `default_headers`, the limits, `cache`, and `redaction` are kept unless
+  the new seed sets them. `"auth": []` in a seed removes the stored entries.
+- `trust.allow_network: false` and `trust.auto_upgrade: false` are never turned
+  on again by adding or discovering. To allow network calls again, set
+  `trust.allow_network` to `true` in `profiles/<source id>.json` in the prog data
+  directory.
+
 ## CLI From A Command
 
 ```bash
@@ -111,7 +129,14 @@ prog call local inspect --args '{}' --yes
 
 A `{name}` in an argument is a required argument here too, and stays one argv
 element whatever its value contains. Braces that are not a plain name, such as
-those of a JSON literal, are passed through.
+those of a JSON literal, are passed through. So are braces right after `$` or
+`@`, as in `${HOME}` and `HEAD@{upstream}`; for an argument in that place, as in
+`user@{host}`, use a seed whose `input_schema` declares the name.
+
+A text value that would start an argument with `-` is refused, because the
+command could read it as an option. Register the command with `--` before the
+placeholder, or as `--flag={name}`, if such values are expected. JSON numbers may
+be negative.
 
 The command is stored as argv, not as a shell string. Shell-backed sources still
 require explicit seed/profile editing because shell trust should be reviewed.
@@ -213,8 +238,9 @@ prog call remote search --args '{"query":"release"}'
 `prog` is only ever the client. The rules are those of HTTP sources:
 
 - Credentials come from the environment variables named in `auth`. A URL or
-  `default_headers` entry that contains one is refused before any request. If a
-  variable is not set, the request is sent without that header and says so.
+  `default_headers` entry that `prog` recognizes as a credential, by its name or
+  its form, is refused before any request. If a variable is not set, the request
+  is sent without that header and says so.
 - Redirects are followed only within the origin, and only when they repeat the
   same request (307 and 308).
 - `timeout_ms` and `max_message_bytes` bound every request.
@@ -249,12 +275,18 @@ schema ends where it repeats. Cookie parameters, form bodies, and the declared
 encoding of array parameters are sent as written. Parameters that share a name
 get separate arguments: the second is prefixed with its location, as in
 `query_id`. Header credentials become `auth` entries read from the environment.
+The document chooses the names of these variables, and usually the server too,
+so the first warning of the import lists the variables and where they are sent.
+Check it before the first call.
 
 An operation is refused by name, in `warnings`, when it cannot be sent as
 declared: it uploads a file, requires a multipart body, has a parameter defined
-outside the document, or is served by another server than the rest.
+outside the document or a required one without a usable name, or is served by
+another server than the rest. A document whose server URL contains a credential
+is refused as a whole; pass `--base-url` without it.
 `--base-url` replaces every server the document names, and is needed when it
-names none.
+names none. In YAML, only `true` and `false` are booleans, so a parameter or an
+enum value named `y`, `no`, or `on` keeps its name.
 
 **JSON Schema.** A schema describes a value, not how to get it. Give
 `--base-url` the URL that returns the value, or give `--kind cli

@@ -189,6 +189,9 @@ separate source-state dimension; see [source-state evidence](source-state.md).
 A failed refresh is retained as a separate error observation and does not
 replace the prior successful cache entry.
 
+`--refresh` sends the stored HTTP validator, and a `304` confirms that one
+response. With `--pages N` no validator is sent and every page is read again.
+
 ## Further pages
 
 `prog call --pages N` stores the next pages of a read-only operation, within
@@ -200,11 +203,24 @@ page, byte, and time caps. `pagination.stop_reason` says why it stopped:
 | `page_cap`, `byte_cap`, `time_cap` | A cap was reached. |
 | `fetch_failed` | The next page could not be retrieved. |
 | `page_error` | The source answered the next page with an error, kept as `pagination.failed_page`. |
-| `unresolved` | There is or may be more, but no request for it could be derived. |
+| `unresolved` | There is or may be more, but no request for it could be derived, or nothing shows that this was the end. |
 
 After any other reason than `no_more`, the envelope offers the call that
 continues, when there is one. A source that names its next page only as a URL is
 continued with `prog call SOURCE OP --args '{}' --page-url <URL>`.
+
+The end counts as reported when a page says so (`has_more: false`, or an empty
+next field), or when a page names no next page after an earlier page of the same
+call named one by a token or a link. A response without any paging signal that `prog` knows is
+`unresolved`, with a warning, also when it is the only page.
+
+A next page is read from a `Link` header, from top-level fields such as `next`,
+`next_cursor`, `nextCursor`, `nextPageToken`, and `next_page_token`, and from
+`response_metadata.next_cursor`, `@odata.nextLink`, `links.next`, and
+`_links.next.href`. A cursor token comes first, then a link, and only then a
+request computed from the `page`, or `offset` and `limit`, arguments. An offset
+advances by the records the page held or the `limit` it reported; when the page
+shows neither, the chain ends as `unresolved`.
 
 ## Purge behavior
 

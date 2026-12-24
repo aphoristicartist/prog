@@ -54,6 +54,11 @@ network-backed operations can run. Both gates fire before transport — even
 `shell_not_trusted` error rather than a silent attempt. Set them only for
 profiles whose source you are willing to contact or execute.
 
+Discovery sets `trust.allow_network` for a new HTTP source or MCP URL. After you
+set it to `false` in `profiles/<source id>.json`, adding operations or
+discovering the source again leaves it `false` and says so; only editing the
+file turns it on.
+
 ### Network boundary
 
 Once network access is trusted, it stays scoped to the declared source origin:
@@ -113,7 +118,7 @@ Before inference and persistence, `prog` redacts object fields whose names look 
 `name=value` text, for `call`, `run`, and `observe`. A source profile can set
 the same per source under `redaction`.
 
-HTTP and CLI adapters also redact sensitive argument values from provenance URLs, command argv, and recorded args. Operation seeds can list explicit `sensitive_args` to extend this behavior; imported cookie parameters are always listed.
+HTTP and CLI adapters also redact sensitive argument values from provenance URLs, command argv, and recorded args. A URL is recorded as it would look without those values. When the server wrote the URL, in a redirect or a next-page link, and the request had a sensitive argument in its path or query, only the origin is recorded. Operation seeds can list explicit `sensitive_args` to extend this behavior; imported cookie parameters are always listed.
 
 The arguments of an MCP server command are withheld from provenance as `<configured argument>`. That says nothing about the payload, so it does not mark the observation as redacted.
 

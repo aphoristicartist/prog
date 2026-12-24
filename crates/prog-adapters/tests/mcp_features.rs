@@ -79,6 +79,35 @@ async fn resource_templates_are_listed_and_expand_into_a_read() {
 }
 
 #[tokio::test]
+async fn a_secret_template_argument_is_not_recorded_with_the_read() {
+    let (_dir, source) = server("normal");
+    let result = source
+        .read_resource_template_in_context(
+            "notes://{token}/{+page}",
+            &json!({"token": "orchid lamp", "page": "x/mixed"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.provenance.operation,
+        "resources/read:notes://[REDACTED]/x/mixed"
+    );
+    // The server repeats the URI beside each content.
+    assert_eq!(result.data[0]["uri"], "notes://[REDACTED]/x/mixed");
+}
+
+#[tokio::test]
+async fn a_resource_with_text_and_binary_contents_keeps_both() {
+    let (_dir, source) = server("normal");
+    let result = source.read_resource("notes://a/mixed").await.unwrap();
+    assert_eq!(result.data[0]["text"], "contents of a mixed note");
+    assert_eq!(result.data[1]["blob"], "AAEC");
+    assert_eq!(result.data[1]["mimeType"], "image/png");
+    assert!(!result.provenance.truncated);
+}
+
+#[tokio::test]
 async fn a_server_without_resource_templates_is_still_discovered() {
     let (_dir, source) = server("no_templates");
     let discovery = source.discover().await.unwrap();

@@ -416,14 +416,20 @@ pub(crate) async fn execute_callable(
                         .await?
                 }
                 "resource" => {
-                    let uri = args
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .or_else(|| invocation.get("uri").and_then(Value::as_str))
-                        .ok_or_else(|| CoreError::BadArgs {
-                            operation: operation.id.clone(),
-                            reason: "resource calls require args.uri".to_string(),
-                        })?;
+                    let bad_uri = |reason: &str| CoreError::BadArgs {
+                        operation: operation.id.clone(),
+                        reason: reason.to_string(),
+                    };
+                    let listed = invocation.get("uri").and_then(Value::as_str);
+                    let given = args.get("uri");
+                    if listed.is_some() && given.is_some_and(|uri| uri.as_str() != listed) {
+                        return Err(bad_uri(
+                            "this operation reads one listed resource; leave args.uri out, or use the operation of the other resource",
+                        ));
+                    }
+                    let uri = listed
+                        .or_else(|| given.and_then(Value::as_str))
+                        .ok_or_else(|| bad_uri("resource calls require args.uri"))?;
                     source.read_resource_in_context(uri, context).await?
                 }
                 "resource_template" => {

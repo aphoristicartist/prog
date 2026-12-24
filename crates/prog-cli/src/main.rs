@@ -58,7 +58,7 @@ use cli_args::*;
 use commands::{
     adapters::*,
     cache::cache_command,
-    call::call_source,
+    call::{call_source, until_interrupted},
     codex::codex_launch,
     cost::cost_report,
     delta::{
@@ -653,7 +653,12 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
             let store = open_store(&cli.dir, ctx)?;
             let output = mcp_task_command(&store, command, ctx).await?;
             write_success(&output, cli.pretty, ctx)?;
-            Ok(ExitCode::SUCCESS)
+            // As for `call`: a tool's own error is evidence and a failure.
+            Ok(if output.payload["received_error"] == json!(true) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Command::Session { command } => {
             let store = open_store(&cli.dir, ctx)?;
@@ -946,9 +951,17 @@ fn push_bounded_example(operation: &mut OperationProfile, args: &Value, redacted
 
 fn redacted_profile_args(operation: &OperationProfile, args: &Value) -> Value {
     let sensitive_args = operation_sensitive_args(operation);
-    RedactionPolicy::with_extra_persistence_names(&sensitive_args)
+    let mut redacted = RedactionPolicy::with_extra_persistence_names(&sensitive_args)
         .apply_persistence(args)
-        .0
+        .0;
+    // The server wrote a page link and may repeat a secret argument in it, in
+    // any encoding.
+    if redacted != *args
+        && let Some(url) = redacted.get_mut(commands::call::PAGE_URL_KEY)
+    {
+        *url = json!("[REDACTED]");
+    }
+    redacted
 }
 
 fn operation_sensitive_args(operation: &OperationProfile) -> Vec<String> {

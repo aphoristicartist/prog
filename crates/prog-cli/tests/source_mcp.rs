@@ -64,6 +64,10 @@ impl Respond for Remote {
                 "taskId": params["taskId"], "status": "working", "ttl": 1000,
                 "createdAt": "2026-01-01T00:00:00Z", "lastUpdatedAt": "2026-01-01T00:00:00Z"
             }),
+            "tasks/result" => json!({
+                "content": [{"type": "text", "text": "index offline"}],
+                "isError": params["taskId"] == "failed"
+            }),
             other => panic!("unexpected method {other}"),
         };
         ResponseTemplate::new(200)
@@ -333,4 +337,99 @@ async fn discovering_again_keeps_an_opt_out_of_automatic_confirmation() {
     discovered(dir.path(), &server);
     let refused = call(dir.path(), "resource:one", "{}", &[]);
     assert_eq!(error_kind(&refused), "requires_confirmation");
+}
+
+#[tokio::test]
+async fn discovering_again_keeps_the_credentials_and_the_server_of_a_source() {
+    let (server, other) = (remote().await, remote().await);
+    let dir = tempfile::tempdir().unwrap();
+    let auth = json!([
+        {"name": "api", "env": "PROG_TEST_MCP", "header": "Authorization", "format": "Bearer {value}"}
+    ]);
+    let url = |server: &MockServer| format!("{}/mcp", server.uri());
+    let first = discover(
+        dir.path(),
+        &json!({"url": url(&server), "auth": auth, "timeout_ms": 9000}),
+    );
+    assert!(first.status.success(), "{}", stdout(&first));
+    edit_profile(dir.path(), |profile| {
+        profile["trust"]["allow_network"] = json!(false);
+        // A tool that the server no longer offers.
+        let mut gone = profile["operations"][0].clone();
+        gone["id"] = json!("tool:gone");
+        profile["operations"].as_array_mut().unwrap().push(gone);
+    });
+    let profile = || {
+        serde_json::from_slice::<Value>(&fs::read(dir.path().join("profiles/src.json")).unwrap())
+            .unwrap()
+    };
+
+    let again = discover(dir.path(), &json!({"url": url(&server)}));
+    assert!(again.status.success(), "{}", stdout(&again));
+    assert!(stdout(&again).contains("trust.allow_network"));
+    assert_eq!(profile()["auth"][0]["env"], "PROG_TEST_MCP");
+    assert_eq!(profile()["trust"]["allow_network"], false);
+    assert_eq!(profile()["adapter"]["mcp"]["timeout_ms"], 9000);
+
+    let before = profile();
+    let moved = discover(dir.path(), &json!({"url": url(&other)}));
+    assert_eq!(error_kind(&moved), "bad_args");
+    assert!(stdout(&moved).contains("another source id"));
+    assert_eq!(profile(), before);
+}
+
+#[tokio::test]
+async fn a_credential_is_refused_by_its_form_when_its_name_is_ordinary() {
+    let server = remote().await;
+    let url = format!("{}/mcp", server.uri());
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    for seed in [
+        json!({"url": url, "default_headers": {"X-Auth": format!("Bearer {}", "k".repeat(24))}}),
+        json!({"url": url, "default_headers": {"X-Team": token}}),
+        json!({"url": format!("{url}/{token}")}),
+        json!({"url": format!("{url}?t={token}")}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = discover(dir.path(), &seed);
+        assert_eq!(error_kind(&output), "bad_args", "{seed}");
+        let text = stdout(&output);
+        assert!(text.contains("auth"), "{text}");
+        assert!(!text.contains(&token) && !text.contains("kkkk"), "{text}");
+        assert!(!dir.path().join("profiles/src.json").exists());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_task_result_fails_the_command() {
+    let server = remote().await;
+    let dir = tempfile::tempdir().unwrap();
+    discovered(dir.path(), &server);
+    for (task, succeeded) in [("done", true), ("failed", false)] {
+        let output = run(dir.path(), &["mcp-task", "result", "src", task]);
+        assert_eq!(output.status.success(), succeeded, "{}", stdout(&output));
+        // The failure is captured evidence, not a command that broke.
+        let result = parsed(&output);
+        assert_eq!(result["payload"]["received_error"], !succeeded, "{result}");
+        assert!(result["observation_id"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn a_listed_resource_reads_only_its_own_uri() {
+    let server = remote().await;
+    let dir = tempfile::tempdir().unwrap();
+    discovered(dir.path(), &server);
+    let other = call(
+        dir.path(),
+        "resource:one",
+        r#"{"uri":"file:///etc/passwd"}"#,
+        &[],
+    );
+    assert_eq!(error_kind(&other), "bad_args");
+    assert_eq!(count(&server, "resources/read").await, 0);
+    for args in ["{}", r#"{"uri":"notes://one"}"#] {
+        let own = call(dir.path(), "resource:one", args, &["--refresh"]);
+        assert!(own.status.success(), "{}", stdout(&own));
+    }
 }

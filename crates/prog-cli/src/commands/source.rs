@@ -25,7 +25,7 @@ async fn source_add_mcp(
             reason: "pass an MCP stdio server command after --".to_string(),
         });
     };
-    refuse_literal_credentials("source add-mcp", &args.command)?;
+    refuse_literal_credentials("source add-mcp", &args.command, "after --")?;
     let seed = json!({
         "kind": "mcp",
         "command": command,
@@ -141,7 +141,7 @@ async fn source_add_cli(
             reason: "pass a command after --".to_string(),
         });
     };
-    refuse_literal_credentials("source add-cli", &args.command)?;
+    refuse_literal_credentials("source add-cli", &args.command, "after --")?;
     let read_only = args.read_only;
     let mut warnings = Vec::new();
     if !read_only {
@@ -212,8 +212,13 @@ async fn source_add_cli(
 }
 
 /// Profiles are stored as plain text and reused, so a literal credential in a
-/// registered command is refused before anything is written.
-fn refuse_literal_credentials(operation: &str, argv: &[String]) -> Result<()> {
+/// registered command is refused before anything is written. `place` says
+/// where the arguments were written.
+pub(crate) fn refuse_literal_credentials(
+    operation: &str,
+    argv: &[String],
+    place: &str,
+) -> Result<()> {
     let redacted = resolve_redaction(None).redact_argv(argv);
     let literal = argv
         .iter()
@@ -225,30 +230,33 @@ fn refuse_literal_credentials(operation: &str, argv: &[String]) -> Result<()> {
     Err(CoreError::BadArgs {
         operation: operation.to_string(),
         reason: format!(
-            "argument {} after -- looks like a literal credential, and profiles are stored as plain text; the command inherits your environment, so let it read the credential from an environment variable or its own config file, or register a wrapper script that does",
+            "argument {} {place} looks like a literal credential, and profiles are stored as plain text; the command inherits your environment, so let it read the credential from an environment variable or its own config file, or register a wrapper script that does",
             index + 1
         ),
     })
 }
 
-fn refuse_url_credentials(url: &HttpUrlParts) -> Result<()> {
+/// Where a URL holds a literal credential, if it does.
+pub(crate) fn credential_place(url: &HttpUrlParts) -> Option<String> {
     let policy = resolve_redaction(None);
-    let place = if policy
+    if policy
         .redact_text(&format!("{}{}", url.base_url, url.path))
         .1
         > 0
     {
-        "the URL path".to_string()
-    } else {
-        let literal = url.query.iter().find(|(name, value)| {
-            let pair = format!("{name}={value}");
-            let redacted = policy.redact_argv(std::slice::from_ref(&pair));
-            holds_literal(&pair, &redacted[0])
-        });
-        let Some((name, _)) = literal else {
-            return Ok(());
-        };
-        format!("query parameter '{}'", policy.redact_text(name).0)
+        return Some("the URL path".to_string());
+    }
+    let (name, _) = url.query.iter().find(|(name, value)| {
+        let pair = format!("{name}={value}");
+        let redacted = policy.redact_argv(std::slice::from_ref(&pair));
+        holds_literal(&pair, &redacted[0])
+    })?;
+    Some(format!("query parameter '{}'", policy.redact_text(name).0))
+}
+
+fn refuse_url_credentials(url: &HttpUrlParts) -> Result<()> {
+    let Some(place) = credential_place(url) else {
+        return Ok(());
     };
     Err(CoreError::BadArgs {
         operation: "source add-http".to_string(),

@@ -2,17 +2,182 @@
 
 use crate::*;
 
+/// The fields a seed sets itself. Every other value of the profile built from
+/// it is a default, which must not replace a stored choice.
+pub(crate) fn declared_fields(seed: &Value) -> BTreeSet<String> {
+    let adapters = seed
+        .get("adapter")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values);
+    std::iter::once(seed)
+        .chain(adapters)
+        .filter_map(Value::as_object)
+        .flat_map(Map::keys)
+        .cloned()
+        .collect()
+}
+
+/// Where the calls of a source go; `None` for commands, and while no server is
+/// known.
+fn endpoint(profile: &SourceProfile) -> Option<Value> {
+    let adapter = profile.extra.get("adapter")?;
+    match profile.kind {
+        prog_core::SourceKind::Http => adapter["http"]["base_url"]
+            .as_str()
+            .map(|url| url.trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+            .map(|url| json!(url)),
+        prog_core::SourceKind::Mcp => match &adapter["mcp"] {
+            Value::Object(server) if server.contains_key("url") => Some(server["url"].clone()),
+            server => Some(json!([server["command"], server["args"]])),
+        },
+        prog_core::SourceKind::Cli => None,
+    }
+}
+
+/// Stored operations that `authored` does not define again are kept, and use
+/// the one kind and server of the source. Refuse a profile that would send
+/// them somewhere else.
+fn check_kept_operations(current: &SourceProfile, authored: &SourceProfile) -> Result<()> {
+    let kept = current.operations.iter().find(|existing| {
+        !is_schema_only(existing)
+            && !authored
+                .operations
+                .iter()
+                .any(|operation| operation.id == existing.id)
+    });
+    let Some(kept) = kept else {
+        return Ok(());
+    };
+    let (stored, new) = (endpoint(current), endpoint(authored));
+    let change = if current.kind != authored.kind {
+        format!(
+            "is {} and not {}",
+            kind_name(current.kind),
+            kind_name(authored.kind)
+        )
+    } else if stored.is_none()
+        || stored == new
+        // Another command line for the same server is an ordinary update.
+        || [&stored, &new]
+            .iter()
+            .all(|endpoint| endpoint.as_ref().is_some_and(Value::is_array))
+    {
+        return Ok(());
+    } else {
+        let name = |endpoint: Option<Value>| match endpoint {
+            Some(Value::String(url)) => format!("'{}'", prog_core::redact_sensitive_text(&url).0),
+            Some(_) => "a local command".to_string(),
+            None => "no server".to_string(),
+        };
+        format!("uses {} and not {}", name(stored), name(new))
+    };
+    Err(CoreError::BadArgs {
+        operation: "discover".to_string(),
+        reason: format!(
+            "source '{}' {change}, and its operation '{}' would change with it; use another source id for the new operations",
+            current.id, kept.id
+        ),
+    })
+}
+
+fn kind_name(kind: prog_core::SourceKind) -> &'static str {
+    match kind {
+        prog_core::SourceKind::Http => "http",
+        prog_core::SourceKind::Cli => "cli",
+        prog_core::SourceKind::Mcp => "mcp",
+    }
+}
+
+/// Keep the credentials and adapter settings that `authored` does not mention.
+/// They belong to one server, so they never follow a source to another.
+fn keep_connection_settings(
+    current: &SourceProfile,
+    authored: &mut SourceProfile,
+    declared: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let same_endpoint = current.kind == authored.kind && endpoint(current) == endpoint(authored);
+    if !declared.contains("auth") && !declared.contains("auth_refs") {
+        if same_endpoint && authored.auth.is_empty() {
+            authored.auth = current.auth.clone();
+        }
+        for dropped in current
+            .auth
+            .iter()
+            .filter(|stored| !authored.auth.iter().any(|auth| auth.name == stored.name))
+        {
+            warnings.push(format!(
+                "the stored auth '{}', which sends the variable {}, was not kept because {}; declare it in a seed if it is still needed",
+                dropped.name,
+                dropped.env,
+                if same_endpoint {
+                    "the document declares its own"
+                } else {
+                    "the source now has another server"
+                }
+            ));
+        }
+    }
+    let kind = kind_name(authored.kind);
+    if same_endpoint
+        && let Some(stored) = current
+            .extra
+            .get("adapter")
+            .and_then(|adapter| adapter[kind].as_object())
+        && let Some(adapter) = authored
+            .extra
+            .get_mut("adapter")
+            .and_then(|adapter| adapter.get_mut(kind))
+            .and_then(Value::as_object_mut)
+    {
+        for (field, value) in stored {
+            if field != "base_url" && !declared.contains(field) {
+                adapter.insert(field.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Merge a newly built profile into the stored one. `declared` names the
+/// fields its seed sets (see [`declared_fields`]).
 pub(crate) fn merge_profiles(
     current: Option<SourceProfile>,
     mut authored: SourceProfile,
-) -> SourceProfile {
+    declared: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<SourceProfile> {
     let Some(current) = current else {
-        return authored;
+        return Ok(authored);
     };
+    check_kept_operations(&current, &authored)?;
+    keep_connection_settings(&current, &mut authored, declared, warnings);
 
     // Discovery always authors the default. A stricter choice made since then
     // must survive running it again.
     authored.trust.auto_upgrade &= current.trust.auto_upgrade;
+    // With nothing to call yet, `false` was not a choice.
+    let had_calls = !current.operations.iter().all(is_schema_only);
+    if had_calls && authored.trust.allow_network && !current.trust.allow_network {
+        authored.trust.allow_network = false;
+        warnings.push(format!(
+            "trust.allow_network is false in the stored profile and stays false, so network calls are refused; to allow them, set it to true in profiles/{}.json in the prog data directory",
+            current.id
+        ));
+    }
+    if authored.redaction == prog_core::RedactionConfig::default() {
+        authored.redaction = current.redaction.clone();
+    }
+    if authored.cache == CachePolicy::default() {
+        authored.cache = current.cache.clone();
+    }
+    if authored.effect_defaults == EffectSet::default() {
+        authored.effect_defaults = current.effect_defaults.clone();
+    }
+    if authored.description.is_none() {
+        authored.description = current.description.clone();
+    }
 
     if authored.disclosure_budget.is_none() {
         authored.disclosure_budget = current.disclosure_budget.clone();
@@ -57,7 +222,7 @@ pub(crate) fn merge_profiles(
     for (key, value) in current.extra {
         authored.extra.entry(key).or_insert(value);
     }
-    authored
+    Ok(authored)
 }
 
 pub(crate) fn build_hints_document(

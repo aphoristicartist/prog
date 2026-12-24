@@ -8,7 +8,7 @@ use std::{
 use crate::process::{ProcessCapture, capture_process, configure_capture_process};
 
 use crate::{
-    template::{Part, parts, placeholder_names, scalar_text},
+    template::{Part, parts_in_context, scalar_text},
     text::{hidden_lines, normalize_text, parse_structured, text_window},
 };
 use prog_core::{CoreError, RedactionPolicy, Result, TrustSettings, is_sensitive_name};
@@ -68,9 +68,52 @@ impl CliOperation {
         std::iter::once(&self.command)
             .chain(&self.args)
             .chain(self.env.values())
-            .flat_map(|template| placeholder_names(template, is_placeholder_name))
-            .map(str::to_string)
+            .flat_map(|template| self.parts(template))
+            .filter_map(|part| match part {
+                Part::Placeholder(name) => Some(name.to_string()),
+                Part::Literal(_) => None,
+            })
             .collect()
+    }
+
+    /// `${HOME}` and `HEAD@{upstream}` belong to the command, so a brace right
+    /// after `$` or `@` is literal unless the input schema declares the name.
+    fn parts<'t>(&self, template: &'t str) -> Vec<Part<'t>> {
+        let declared = |name: &str| {
+            self.input_schema
+                .get("properties")
+                .is_some_and(|properties| properties.get(name).is_some())
+        };
+        parts_in_context(template, |before, name| {
+            is_placeholder_name(name) && (!before.ends_with(['$', '@']) || declared(name))
+        })
+    }
+
+    /// Refuse a text argument that would start an argv element with `-`: the
+    /// command would read it as an option, whatever the operation declares.
+    fn refuse_option_values(&self, args: &Map<String, Value>) -> Result<()> {
+        for template in self.args.iter().take_while(|template| *template != "--") {
+            let first = self
+                .parts(template)
+                .into_iter()
+                .find_map(|part| match part {
+                    Part::Literal(_) => Some(None),
+                    Part::Placeholder(name) => match args.get(name) {
+                        Some(Value::String(text)) if text.is_empty() => None,
+                        Some(Value::String(text)) if text.starts_with('-') => Some(Some(name)),
+                        _ => Some(None),
+                    },
+                });
+            if let Some(Some(name)) = first {
+                return Err(CoreError::BadArgs {
+                    operation: self.id.clone(),
+                    reason: format!(
+                        "the value of '{name}' starts with '-', so the command could read it as an option; pass a number as a JSON number, or register the command with -- before {{{name}}} or as --flag={{{name}}}"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -149,17 +192,20 @@ impl CliSource {
         }
         let args_object = args_object(operation, args)?;
         validate_args(operation, args_object)?;
+        operation.refuse_option_values(args_object)?;
 
-        let rendered_command = substitute_template(&operation.command, args_object)?;
+        let render =
+            |template: &String| substitute_template(operation.parts(template), args_object);
+        let rendered_command = render(&operation.command)?;
         let rendered_args = operation
             .args
             .iter()
-            .map(|template| substitute_template(template, args_object))
+            .map(render)
             .collect::<Result<Vec<_>>>()?;
         let rendered_env = operation
             .env
             .iter()
-            .map(|(name, template)| Ok((name.clone(), substitute_template(template, args_object)?)))
+            .map(|(name, template)| Ok((name.clone(), render(template)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let timeout_ms = operation.timeout_ms.unwrap_or(self.timeout_ms);
         let max_stdout_bytes = operation.max_stdout_bytes.unwrap_or(self.max_stdout_bytes);
@@ -411,9 +457,9 @@ fn arg_constraints(operation: &CliOperation) -> Result<ArgConstraints> {
     })
 }
 
-fn substitute_template(template: &str, args: &Map<String, Value>) -> Result<String> {
+fn substitute_template(template: Vec<Part>, args: &Map<String, Value>) -> Result<String> {
     let mut output = String::new();
-    for part in parts(template, is_placeholder_name) {
+    for part in template {
         match part {
             Part::Literal(text) => output.push_str(text),
             Part::Placeholder(name) => {

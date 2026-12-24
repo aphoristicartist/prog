@@ -5,7 +5,7 @@ use std::{
 
 use prog_core::{
     AuthRef, CoreError, RedactionPolicy, Result, SourceStateKind, SourceStateToken,
-    invocation_scope, is_sensitive_name, redact_sensitive_text, validate_http_validator,
+    invocation_scope, redact_sensitive_text, validate_http_validator,
 };
 use reqwest::{
     Method,
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    template::{Part, parts, placeholder_names, scalar_text},
+    template::{Part, mark_withheld, parts, placeholder_names, recordable_args, scalar_text},
     text::{normalize_text, parse_structured},
 };
 
@@ -224,6 +224,9 @@ impl HttpSource {
         })?;
         let body = request_body(operation, args)?;
         let conditional = conditional_header(self, operation, args, source_state)?;
+        let shown = recordable_args(args, &operation.sensitive_args);
+        // A replaced value may not fit its style; the URL is then hidden whole.
+        let recorded_url = build_url(self, operation, &shown).ok();
         self.exchange(
             operation,
             args,
@@ -232,6 +235,7 @@ impl HttpSource {
                 method,
                 origin: url.clone(),
                 url,
+                recorded_url,
                 body,
                 conditional,
             },
@@ -252,9 +256,9 @@ impl HttpSource {
         let max_response_bytes = operation
             .max_response_bytes
             .unwrap_or(self.max_response_bytes);
-        let sensitive_names = sensitive_arg_names(operation, args);
         let client = http_client(&operation.id, &exchange.origin, Redirects::Any)?;
         let is_conditional = exchange.conditional.is_some();
+        let requested_url = without_userinfo(&exchange.url);
         let (mut headers, mut warnings) = self.request_headers(operation, args, env)?;
         if let Some((name, value)) = exchange.conditional {
             headers.insert(name, header_value(operation, name, &value)?);
@@ -322,7 +326,14 @@ impl HttpSource {
                 source_id: self.id.clone(),
                 operation: operation.id.clone(),
                 method: exchange.method.as_str().to_uppercase(),
-                final_url: redact_url(response.url().as_str(), args, &sensitive_names),
+                final_url: recordable_url(
+                    operation,
+                    args,
+                    &without_userinfo(response.url()),
+                    exchange
+                        .recorded_url
+                        .filter(|_| without_userinfo(response.url()) == requested_url),
+                ),
                 status: status.as_u16(),
                 selected_headers: selected_headers(response.headers(), self),
                 duration_ms,
@@ -432,6 +443,7 @@ impl HttpSource {
                 method: Method::GET,
                 origin: base,
                 url: target,
+                recorded_url: None,
                 body: None,
                 conditional: None,
             },
@@ -445,6 +457,8 @@ struct Exchange {
     url: reqwest::Url,
     /// The only origin that redirects may reach.
     origin: reqwest::Url,
+    /// `url` rendered without secret arguments, when it came from a template.
+    recorded_url: Option<reqwest::Url>,
     body: Option<RequestBody>,
     conditional: Option<(&'static str, String)>,
 }
@@ -620,16 +634,27 @@ pub(crate) fn http_client(
 }
 
 fn http_transport_error(operation: &str, error: reqwest::Error) -> CoreError {
-    // reqwest attaches the request or redirect URL to transport errors. That
-    // URL can contain templated credentials, so remove it before the error can
-    // reach the CLI's structured output. The text scan is a second boundary
-    // for secret-like fragments emitted by lower transport layers.
-    let message = error.without_url().to_string();
-    let (message, _) = redact_sensitive_text(&message);
+    // The text scan is a second boundary for secret-like fragments emitted by
+    // lower transport layers.
+    let (message, _) = redact_sensitive_text(&describe(error));
     CoreError::HttpTransport {
         operation: operation.to_string(),
         message,
     }
+}
+
+/// A transport error with its causes. The URL may hold templated values, so it
+/// is left out: reqwest attaches the request or redirect URL.
+pub(crate) fn describe(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 pub(crate) fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
@@ -1128,35 +1153,35 @@ fn redacted_args(args: &Map<String, Value>, sensitive: &[String]) -> Value {
     redacted
 }
 
-fn sensitive_arg_names(operation: &HttpOperation, args: &Map<String, Value>) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = operation.sensitive_args.iter().cloned().collect();
-    for name in args.keys() {
-        if is_sensitive_name(name) {
-            names.insert(name.clone());
-        }
+/// The answered URL without any secret argument. `rendered` is the request URL
+/// built without them. A URL written by the server, in a link or a redirect,
+/// may repeat a secret in any place and encoding, so then only the origin is
+/// kept.
+fn recordable_url(
+    operation: &HttpOperation,
+    args: &Map<String, Value>,
+    answered: &reqwest::Url,
+    rendered: Option<reqwest::Url>,
+) -> String {
+    let shown = recordable_args(args, &operation.sensitive_args);
+    let mut names = BTreeSet::new();
+    for template in std::iter::once(&operation.path).chain(operation.query.values()) {
+        collect_placeholders(template, &mut names);
     }
-    names
-}
-
-fn redact_url(url: &str, args: &Map<String, Value>, sensitive_names: &BTreeSet<String>) -> String {
-    let mut output = url.to_string();
-    for name in sensitive_names {
-        if let Some(value) = redaction_value(args.get(name)) {
-            output = output.replace(&value, "[REDACTED]");
-            output = output.replace(&percent_encode(&value), "[REDACTED]");
-        }
-    }
-    redact_sensitive_text(&output).0
-}
-
-fn redaction_value(value: Option<&Value>) -> Option<String> {
-    let value = match value? {
-        Value::String(value) => value.clone(),
-        Value::Number(value) => value.to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Null | Value::Array(_) | Value::Object(_) => return None,
+    let holds_secret = names.iter().any(|name| args.get(name) != shown.get(name));
+    let url = match rendered {
+        Some(rendered) if holds_secret => mark_withheld(without_userinfo(&rendered).as_str()),
+        None if holds_secret => format!("{}/[REDACTED]", answered.origin().ascii_serialization()),
+        _ => answered.to_string(),
     };
-    (!value.is_empty()).then_some(value)
+    redact_sensitive_text(&url).0
+}
+
+fn without_userinfo(url: &reqwest::Url) -> reqwest::Url {
+    let mut url = url.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
 }
 
 fn is_sensitive_header(name: &str) -> bool {

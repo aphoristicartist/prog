@@ -72,6 +72,12 @@ for line in sys.stdin:
         })
     elif method == "resources/read":
         uri = params["uri"]
+        if uri.endswith("/mixed"):
+            reply(message_id, {"contents": [
+                {"uri": uri, "text": "contents of a mixed note"},
+                {"uri": uri, "blob": "AAEC", "mimeType": "image/png"},
+            ]})
+            continue
         reply(message_id, {"contents": [{"uri": uri, "text": f"contents of {uri}"}]})
     elif method == "tools/call":
         name = params["name"]

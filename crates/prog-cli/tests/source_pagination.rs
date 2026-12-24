@@ -592,6 +592,533 @@ async fn stored_resume_arguments_never_contain_caller_secrets() {
     }
 }
 
+#[tokio::test]
+async fn a_declared_sensitive_argument_is_never_written_to_disk() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .respond_with(|request: &wiremock::Request| {
+            // The next link repeats the value in the encoding of the server.
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(
+                        "</items?{}&page=2>; rel=\"next\"",
+                        request.url.query().unwrap_or_default()
+                    )
+                    .as_str(),
+                )
+                .set_body_json(json!({"items": [1]}))
+        })
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    discover(
+        dir.path(),
+        &list_seed(
+            &server.uri(),
+            json!({"query": {"ref": "{pin}"}, "sensitive_args": ["pin"]}),
+        ),
+    );
+    for args in [
+        r#"{"pin":"orchid lamp*7~z"}"#,
+        r#"{"pin":["orchidlamp77","tulipdesk88"]}"#,
+    ] {
+        let envelope = call(dir.path(), args, &["--pages", "2"]);
+        assert_eq!(envelope["pagination"]["pages_fetched"], 2, "{envelope}");
+        assert!(
+            !envelope["provenance"].to_string().contains("orchid"),
+            "{}",
+            envelope["provenance"]
+        );
+    }
+    for entry in walk(dir.path()) {
+        let bytes = fs::read(&entry).unwrap();
+        for secret in ["orchid", "tulip"] {
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "'{secret}' persisted in {}",
+                entry.display()
+            );
+        }
+    }
+}
+
+/// Mount one page of a list for each `(query value, body)` pair of `param`.
+async fn mount_pages(server: &MockServer, param: &str, pages: &[(&str, Value)]) {
+    for (value, body) in pages {
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .and(query_param(param, *value))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+}
+
+/// The query strings the server received, in order.
+async fn requested(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.query().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_response_without_a_paging_signal_is_never_called_complete() {
+    for (body, args, seed) in [
+        // Paged by a name prog does not know.
+        (json!({"items": [1], "more_after": "c2"}), "{}", json!({})),
+        // A bare array says nothing about paging, even when asked by page.
+        (
+            json!([{"id": 1}, {"id": 2}]),
+            r#"{"page":1}"#,
+            json!({"query": {"page": "{page}"}}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        discover(dir.path(), &list_seed(&server.uri(), seed));
+        let envelope = call(dir.path(), args, &["--pages", "5"]);
+        assert_eq!(envelope["pagination"]["pages_fetched"], 1);
+        assert_eq!(
+            envelope["pagination"]["stop_reason"], "unresolved",
+            "{envelope}"
+        );
+        assert!(
+            has_warning(&envelope, "no paging signal"),
+            "the reader must learn why: {envelope}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn next_links_and_tokens_in_common_styles_are_followed_to_the_end() {
+    let link = |target: &str| match target {
+        "" => Value::Null,
+        target => json!(target),
+    };
+    type Style = fn(Value) -> Value;
+    let styles: [(&str, bool, Style); 6] = [
+        (
+            "slack",
+            false,
+            |next| json!({"ok": true, "response_metadata": {"next_cursor": next.as_str().unwrap_or("")}}),
+        ),
+        ("camel case", false, |next| json!({"nextCursor": next})),
+        ("snake case", false, |next| json!({"next_page_token": next})),
+        ("odata", true, |next| match next {
+            Value::Null => json!({"value": [2]}),
+            next => json!({"value": [1], "@odata.nextLink": next}),
+        }),
+        (
+            "json api",
+            true,
+            |next| json!({"data": [], "links": {"next": next}}),
+        ),
+        ("hal", true, |next| match next {
+            Value::Null => json!({"_links": {"self": {"href": "/items"}}}),
+            next => json!({"_links": {"next": {"href": next}}}),
+        }),
+    ];
+    for (name, by_link, body) in styles {
+        let server = MockServer::start().await;
+        let next = if by_link { "/items?cursor=c2" } else { "c2" };
+        mount_pages(
+            &server,
+            "cursor",
+            &[("start", body(link(next))), ("c2", body(link("")))],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        discover(
+            dir.path(),
+            &list_seed(&server.uri(), json!({"query": {"cursor": "{cursor}"}})),
+        );
+        let envelope = call(dir.path(), r#"{"cursor":"start"}"#, &["--pages", "5"]);
+        assert_eq!(
+            requested(&server).await,
+            ["cursor=start", "cursor=c2"],
+            "{name}"
+        );
+        assert_eq!(envelope["pagination"]["pages_fetched"], 2, "{name}");
+        assert_eq!(
+            envelope["pagination"]["stop_reason"], "no_more",
+            "{name}: {envelope}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn next_links_in_a_body_cannot_leave_the_source_origin() {
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": ["foreign"]})))
+        .expect(0)
+        .mount(&other)
+        .await;
+    let foreign = format!("{}/items", other.uri());
+    for body in [
+        json!({"@odata.nextLink": foreign}),
+        json!({"links": {"next": foreign}}),
+        json!({"_links": {"next": {"href": foreign}}}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        discover(dir.path(), &list_seed(&server.uri(), json!({})));
+        let envelope = call(dir.path(), "{}", &["--pages", "3"]);
+        assert_eq!(
+            envelope["pagination"]["stop_reason"], "fetch_failed",
+            "{body}: {envelope}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_next_page_in_an_unusable_form_is_not_the_end() {
+    for next in [
+        json!({"_links": {"next": {"href": "/items{?page}", "templated": true}}}),
+        json!({"links": {"next": 2}}),
+        json!({"next": {"page": 3}}),
+    ] {
+        let server = MockServer::start().await;
+        mount_pages(
+            &server,
+            "cursor",
+            &[
+                ("start", json!({"next_cursor": "c2"})),
+                ("c2", next.clone()),
+            ],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        discover(
+            dir.path(),
+            &list_seed(&server.uri(), json!({"query": {"cursor": "{cursor}"}})),
+        );
+        let envelope = call(dir.path(), r#"{"cursor":"start"}"#, &["--pages", "5"]);
+        assert_eq!(envelope["pagination"]["pages_fetched"], 2);
+        assert_eq!(
+            envelope["pagination"]["stop_reason"], "unresolved",
+            "{next}: {envelope}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_is_not_json_does_not_end_a_json_chain() {
+    let server = MockServer::start().await;
+    mount_pages(
+        &server,
+        "cursor",
+        &[("start", json!({"items": [1], "next_cursor": "c2"}))],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .and(query_param("cursor", "c2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("<html>Please sign in</html>", "text/html"),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    discover(
+        dir.path(),
+        &list_seed(&server.uri(), json!({"query": {"cursor": "{cursor}"}})),
+    );
+    let envelope = call(dir.path(), r#"{"cursor":"start"}"#, &["--pages", "5"]);
+    assert_eq!(
+        envelope["pagination"]["stop_reason"], "unresolved",
+        "{envelope}"
+    );
+}
+
+/// A server that returns at most 100 of its 250 records, whatever is asked.
+async fn capped_server(body: fn(&str, u64, Vec<u64>) -> Value) -> MockServer {
+    let server = MockServer::start().await;
+    let origin = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .respond_with(move |request: &wiremock::Request| {
+            let offset = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "offset")
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let records = (offset.min(250)..(offset + 100).min(250)).collect();
+            ResponseTemplate::new(200).set_body_json(body(&origin, offset, records))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+fn offset_seed(server: &MockServer) -> Value {
+    list_seed(
+        &server.uri(),
+        json!({"query": {"limit": "{limit}", "offset": "{offset}"}}),
+    )
+}
+
+#[tokio::test]
+async fn a_counted_page_without_a_signal_does_not_prove_the_end() {
+    // Page 1 only said that more exists, and page 2 was computed from it.
+    let server = MockServer::start().await;
+    mount_pages(
+        &server,
+        "page",
+        &[
+            ("1", json!({"items": [1, 2], "has_more": true})),
+            ("2", json!({"items": [3]})),
+        ],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    discover(
+        dir.path(),
+        &list_seed(&server.uri(), json!({"query": {"page": "{page}"}})),
+    );
+    let envelope = call(dir.path(), r#"{"page":1}"#, &["--pages", "5"]);
+    assert_eq!(requested(&server).await, ["page=1", "page=2"]);
+    assert_eq!(
+        envelope["pagination"]["stop_reason"], "unresolved",
+        "{envelope}"
+    );
+    assert!(has_warning(&envelope, "no paging signal"));
+}
+
+#[tokio::test]
+async fn a_next_link_wins_over_offset_arithmetic() {
+    let server = capped_server(|origin, offset, records| {
+        let next = offset + 100;
+        json!({
+            "count": 250,
+            "next": (next < 250).then(|| format!("{origin}/items?limit=100&offset={next}")),
+            "results": records
+        })
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    discover(dir.path(), &offset_seed(&server));
+    let envelope = call(
+        dir.path(),
+        r#"{"limit":1000,"offset":0}"#,
+        &["--pages", "10"],
+    );
+    assert_eq!(
+        requested(&server).await,
+        [
+            "limit=1000&offset=0",
+            "limit=100&offset=100",
+            "limit=100&offset=200"
+        ]
+    );
+    assert_eq!(envelope["pagination"]["pages_fetched"], 3);
+    assert_eq!(envelope["pagination"]["stop_reason"], "no_more");
+}
+
+#[tokio::test]
+async fn offset_arithmetic_advances_by_what_the_page_held() {
+    // The page itself, or the limit it says it applied, shows the real step.
+    for body in [
+        (|_, offset, records| json!({"items": records, "has_more": offset + 100 < 250}))
+            as fn(&str, u64, Vec<u64>) -> Value,
+        |_, offset, records| json!({"data": {"rows": records}, "has_more": offset + 100 < 250}),
+        |_, offset, records| {
+            json!({
+                "items": records, "errors": [], "offset": offset, "limit": 100,
+                "has_more": offset + 100 < 250
+            })
+        },
+    ] {
+        let server = capped_server(body).await;
+        let dir = tempfile::tempdir().unwrap();
+        discover(dir.path(), &offset_seed(&server));
+        let envelope = call(
+            dir.path(),
+            r#"{"limit":1000,"offset":0}"#,
+            &["--pages", "10"],
+        );
+        assert_eq!(
+            requested(&server).await,
+            [
+                "limit=1000&offset=0",
+                "limit=1000&offset=100",
+                "limit=1000&offset=200"
+            ],
+            "{envelope}"
+        );
+        assert_eq!(envelope["pagination"]["stop_reason"], "no_more");
+    }
+}
+
+#[tokio::test]
+async fn an_offset_chain_with_an_unknown_page_size_is_not_called_complete() {
+    let server = capped_server(|_, offset, records| {
+        json!({"items": records, "errors": [], "has_more": offset + 100 < 250})
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    discover(dir.path(), &offset_seed(&server));
+    let envelope = call(
+        dir.path(),
+        r#"{"limit":1000,"offset":0}"#,
+        &["--pages", "10"],
+    );
+    assert_eq!(
+        envelope["pagination"]["stop_reason"], "unresolved",
+        "{envelope}"
+    );
+    assert!(has_warning(&envelope, "may have been skipped"));
+}
+
+#[tokio::test]
+async fn after_a_followed_link_the_first_arguments_no_longer_describe_the_page() {
+    // Page 2 has more but no link. Counting up from `page: 1` would read page 2
+    // again.
+    let server = MockServer::start().await;
+    mount_pages(
+        &server,
+        "page",
+        &[
+            ("1", json!({"items": [1], "next": "/items?page=2"})),
+            ("2", json!({"items": [2], "has_more": true})),
+        ],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    discover(
+        dir.path(),
+        &list_seed(&server.uri(), json!({"query": {"page": "{page}"}})),
+    );
+    let envelope = call(dir.path(), r#"{"page":1}"#, &["--pages", "5"]);
+    assert_eq!(requested(&server).await, ["page=1", "page=2"]);
+    assert_eq!(envelope["pagination"]["stop_reason"], "unresolved");
+}
+
+#[tokio::test]
+async fn refreshing_several_pages_reads_them_all_again() {
+    let server = MockServer::start().await;
+    // The first page never changes and can prove it; the second one changed.
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .and(query_param("page", "1"))
+        .and(header("if-none-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v1\"")
+                .set_body_json(json!({"items": ["one"], "next": "/items?page=2"})),
+        )
+        .mount(&server)
+        .await;
+    for (times, body) in [
+        (Some(1), json!({"items": ["old"], "next": null})),
+        (None, json!({"items": ["new"], "next": null})),
+    ] {
+        let mock = Mock::given(method("GET"))
+            .and(path("/items"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body));
+        match times {
+            Some(times) => mock.up_to_n_times(times).mount(&server).await,
+            None => mock.mount(&server).await,
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    discover(
+        dir.path(),
+        &list_seed(&server.uri(), json!({"query": {"page": "{page}"}})),
+    );
+    let args = r#"{"page":1}"#;
+    let first = call(dir.path(), args, &["--pages", "5"]);
+    assert_eq!(first["pagination"]["stop_reason"], "no_more", "{first}");
+
+    let refreshed = call(dir.path(), args, &["--pages", "5", "--refresh"]);
+    assert_eq!(refreshed["pagination"]["pages_fetched"], 2, "{refreshed}");
+    let second = refreshed["pagination"]["pages"][1]["cursor"]
+        .as_str()
+        .unwrap();
+    let page = prog(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "expand",
+        second,
+        "--path",
+        "/items",
+    ]);
+    assert!(stdout(&page).contains("new"), "{}", stdout(&page));
+
+    // Refreshing one page may use the validator, and then says that the other
+    // stored pages were not looked at.
+    let one = call(dir.path(), args, &["--refresh"]);
+    assert_eq!(one["source_validity"], "confirmed_unchanged", "{one}");
+    assert_eq!(one["pagination"]["pages_fetched"], 2);
+    assert!(has_warning(&one, "only the first page"), "{one}");
+}
+
+#[tokio::test]
+async fn an_unchanged_source_keeps_the_caveats_of_the_stored_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .and(header("if-none-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v1\"")
+                .set_body_json(json!({"items": ["x".repeat(4000)]})),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = list_seed(&server.uri(), json!({}));
+    seed["max_response_bytes"] = json!(1000);
+    discover(dir.path(), &seed);
+    let first = call(dir.path(), "{}", &[]);
+    assert!(has_warning(&first, "body was truncated"), "{first}");
+    for more in [&["--refresh"][..], &[]] {
+        let envelope = call(dir.path(), "{}", more);
+        assert_eq!(envelope["cache"]["status"], "hit");
+        assert!(
+            has_warning(&envelope, "body was truncated"),
+            "{more:?}: {envelope}"
+        );
+        assert_eq!(
+            envelope["provenance"]["adapter"]["truncated"], true,
+            "{more:?}: {envelope}"
+        );
+    }
+}
+
 fn walk(root: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in fs::read_dir(root).unwrap() {

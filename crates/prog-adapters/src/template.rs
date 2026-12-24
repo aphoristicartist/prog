@@ -5,7 +5,8 @@
 //! arguments survive: in `{"id":"{id}"}` only the inner `{id}` is a
 //! placeholder.
 
-use serde_json::Value;
+use prog_core::RedactionPolicy;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part<'a> {
@@ -16,6 +17,14 @@ pub(crate) enum Part<'a> {
 /// Split a template into literals and placeholders. `is_name` decides which
 /// brace contents are names; everything else is kept byte for byte.
 pub(crate) fn parts(template: &str, is_name: fn(&str) -> bool) -> Vec<Part<'_>> {
+    parts_in_context(template, |_, name| is_name(name))
+}
+
+/// Like [`parts`], for names that also depend on the text before the brace.
+pub(crate) fn parts_in_context(
+    template: &str,
+    is_name: impl Fn(&str, &str) -> bool,
+) -> Vec<Part<'_>> {
     let mut parts = Vec::new();
     let mut literal_start = 0;
     let mut cursor = 0;
@@ -27,7 +36,7 @@ pub(crate) fn parts(template: &str, is_name: fn(&str) -> bool) -> Vec<Part<'_>> 
             .map(|offset| after + offset)
             .filter(|close| template.as_bytes()[*close] == b'}');
         if let Some(close) = close
-            && is_name(&template[after..close])
+            && is_name(&template[..open], &template[after..close])
         {
             if literal_start < open {
                 parts.push(Part::Literal(&template[literal_start..open]));
@@ -66,6 +75,39 @@ pub(crate) fn scalar_text(value: &Value) -> Option<String> {
         Value::Bool(value) => Some(value.to_string()),
         Value::Null | Value::Array(_) | Value::Object(_) => None,
     }
+}
+
+/// Stands in for a secret while a template is rendered. No encoding changes
+/// it, so it can be found again in the result.
+const WITHHELD: &str = "prog-withheld-argument";
+
+/// The arguments as they may be shown inside a rendered template. Every value
+/// that provenance would redact is replaced before it is encoded, because
+/// afterwards it can no longer be recognized reliably.
+pub(crate) fn recordable_args(
+    args: &Map<String, Value>,
+    sensitive: &[String],
+) -> Map<String, Value> {
+    fn withhold(value: &mut Value) {
+        match value {
+            Value::String(text) if text.contains("[REDACTED") => *text = WITHHELD.to_string(),
+            Value::Array(items) => items.iter_mut().for_each(withhold),
+            Value::Object(fields) => fields.values_mut().for_each(withhold),
+            _ => {}
+        }
+    }
+    let (mut redacted, _) = RedactionPolicy::with_extra_persistence_names(sensitive)
+        .apply_persistence(&Value::Object(args.clone()));
+    withhold(&mut redacted);
+    match redacted {
+        Value::Object(args) => args,
+        _ => Map::new(),
+    }
+}
+
+/// Mark the withheld values in a template rendered with [`recordable_args`].
+pub(crate) fn mark_withheld(rendered: &str) -> String {
+    rendered.replace(WITHHELD, "[REDACTED]")
 }
 
 #[cfg(test)]

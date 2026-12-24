@@ -30,7 +30,7 @@ use super::{
     McpSource,
     tasks::{mentions_task, rename_task_fields},
 };
-use crate::http::{Redirects, apply_auth, http_client, read_bounded_body};
+use crate::http::{Redirects, apply_auth, describe, http_client, read_bounded_body};
 
 const SESSION_ID: &str = "mcp-session-id";
 const LAST_EVENT_ID: &str = "last-event-id";
@@ -95,6 +95,9 @@ pub(super) fn parse_server_url(operation: &str, url: &str) -> Result<Url> {
         url.query_pairs()
             .find(|(name, _)| is_sensitive_name(name))
             .map(|(name, _)| format!("query parameter '{name}'"))
+            .or_else(|| {
+                (redact_sensitive_text(url.as_str()).1 > 0).then(|| "path or query".to_string())
+            })
     };
     match credential {
         Some(credential) => Err(refuse(format!(
@@ -112,7 +115,7 @@ pub(super) fn connect(source: &McpSource, url: &str, operation: &str) -> Result<
             operation: operation.to_string(),
             reason: format!("default_headers '{name}' {reason}"),
         };
-        if is_sensitive_name(name) {
+        if is_sensitive_name(name) || redact_sensitive_text(value).1 > 0 {
             return Err(refuse(
                 "would store a credential; name an environment variable under 'auth' instead",
             ));
@@ -389,18 +392,4 @@ fn has_media_type(headers: &HeaderMap, expected: &str) -> bool {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-/// A transport error with its causes. The URL may hold templated values, so it
-/// is left out.
-fn describe(error: reqwest::Error) -> String {
-    let error = error.without_url();
-    let mut message = error.to_string();
-    let mut source = std::error::Error::source(&error);
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }

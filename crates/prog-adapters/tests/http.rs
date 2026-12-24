@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use prog_adapters::http::{DEFAULT_MAX_RESPONSE_BYTES, HttpOperation, HttpSource};
+use prog_adapters::http::{DEFAULT_MAX_RESPONSE_BYTES, HttpOperation, HttpSource, QueryStyle};
 use prog_core::{
     AuthRef, Extra, RawPayload, RedactionPolicy, SOURCE_STATE_SCHEMA, SourceStateKind,
     SourceStateToken, Store, invocation_scope, new_cache_entry,
@@ -107,7 +107,29 @@ async fn redirects_are_same_origin_and_provenance_records_the_final_url() {
     let error = cross_origin.execute("cross", &json!({})).await.unwrap_err();
     assert_eq!(error.kind(), "http_transport");
     assert!(!error.to_string().contains("ordinary-cross-origin-secret"));
+    // The cause is named, so the user can tell it from a network problem.
+    assert!(error.to_string().contains("origin"), "{error}");
     assert!(foreign.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_connection_names_its_cause_and_not_the_url() {
+    let mut unreachable = source(
+        &MockServer::start().await,
+        HttpOperation {
+            query: map([("ref", "{ref}")]),
+            ..get("/items")
+        },
+    );
+    unreachable.base_url = "http://127.0.0.1:9".to_string();
+    let error = unreachable
+        .execute("op", &json!({"ref": "ordinary-value"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "http_transport");
+    let message = error.to_string();
+    assert!(message.contains("refused"), "{message}");
+    assert!(!message.contains("ordinary-value"), "{message}");
 }
 
 #[tokio::test]
@@ -310,6 +332,106 @@ async fn non_string_sensitive_args_are_redacted_from_final_url() {
     assert!(!result.provenance.final_url.contains("12345"));
     assert!(!result.provenance.final_url.contains("active=true"));
     assert!(result.provenance.final_url.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn sensitive_args_never_reach_the_recorded_url_in_any_encoding() {
+    let server = MockServer::start().await;
+    // Matches only the unredirected requests: `/moved/...` adds a slash and
+    // repeats the value, as many servers do.
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex("^/moved/[^/]+$"))
+        .respond_with(|request: &wiremock::Request| {
+            ResponseTemplate::new(301)
+                .insert_header("location", format!("{}/", request.url.path()).as_str())
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .mount(&server)
+        .await;
+    let operation = |path: &str| HttpOperation {
+        query: map([("ref", "{pin}"), ("kind", "{kind}")]),
+        sensitive_args: vec!["pin".to_string()],
+        ..get(path)
+    };
+    let leaked = |url: &str| url.contains("orchid") || url.contains("lamp");
+    for pin in [
+        // `+`, `%7E`, and `*` in the query; `%20` and `~` in the path.
+        json!("orchid lamp*7~z"),
+        json!(["orchidlamp77", "lamporchid88"]),
+        json!("orchid/lamp%2B"),
+    ] {
+        let args = json!({"pin": pin, "kind": "open"});
+        let run = async |path: &str| {
+            source(&server, operation(path))
+                .execute_with_env("op", &args, &|_| None)
+                .await
+                .unwrap()
+                .provenance
+        };
+        let direct = run("/items/{pin}").await;
+        assert!(
+            !leaked(&serde_json::to_string(&direct).unwrap()),
+            "{direct:?}"
+        );
+        assert_eq!(
+            direct.final_url,
+            format!("{}/items/[REDACTED]?kind=open&ref=[REDACTED]", server.uri())
+        );
+        // The server wrote this URL, so where the value went is unknown.
+        let moved = run("/moved/{pin}").await;
+        assert_eq!(moved.final_url, format!("{}/[REDACTED]", server.uri()));
+    }
+
+    let nested = HttpOperation {
+        query: map([("filter", "{filter}")]),
+        query_styles: BTreeMap::from([("filter".to_string(), QueryStyle::DeepObject)]),
+        ..get("/items")
+    };
+    let result = source(&server, nested)
+        .execute_with_env(
+            "op",
+            &json!({"filter": {"password": "orchidlamp77", "state": "open"}}),
+            &|_| None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !leaked(&result.provenance.final_url),
+        "{:?}",
+        result.provenance
+    );
+    assert!(result.provenance.final_url.contains("open"));
+
+    // The whole object is secret, and a marker cannot take its place.
+    let hidden = HttpOperation {
+        query: map([("filter", "{filter}")]),
+        query_styles: BTreeMap::from([("filter".to_string(), QueryStyle::DeepObject)]),
+        sensitive_args: vec!["filter".to_string()],
+        ..get("/items")
+    };
+    let result = source(&server, hidden)
+        .execute_with_env("op", &json!({"filter": {"name": "orchidlamp77"}}), &|_| {
+            None
+        })
+        .await
+        .unwrap();
+    assert!(!leaked(&serde_json::to_string(&result.provenance).unwrap()));
+
+    let followed = source(&server, operation("/items/{pin}"))
+        .execute_url(
+            "op",
+            &format!("{}/next?after=orchid%20lamp*7%7ez", server.uri()),
+            &json!({"pin": "orchid lamp*7~z", "kind": "open"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        followed.provenance.final_url,
+        format!("{}/[REDACTED]", server.uri())
+    );
 }
 
 #[tokio::test]

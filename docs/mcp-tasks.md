@@ -75,6 +75,8 @@ task is not treated as a read just because the result arrives later.
 `get` reports current status, `result` retrieves the completed value, and
 `cancel` requests cancellation. Each takes the task id returned by `start`.
 A status that `prog` does not know is a protocol error, not a failed task.
+`result` exits 1 when the tool itself reported an error (`isError`), as
+`prog call` does; the error text is still captured.
 
 The server must advertise the task capability of MCP 2025-11-25. The later task
 extension with a different lifecycle is not supported.
