@@ -263,6 +263,10 @@ prog --dir /tmp/prog-demo cache purge --source demo_cli
 
 Purging entries also removes their payloads and cascades to cursors that point at those entries. After purge, old cursors fail closed with a cache-miss or cursor-not-found JSON error. Run records stay after `--source` and `--expired`: the command, its outcome, and the names of tests that failed and were not yet proven fixed, so purging never turns an open failure into `clean`. `--all` removes them too.
 
+`--all` and `--expired` also remove results kept in `cache/unsaved` because the
+store was busy. Only files that `prog` named are removed, and a symbolic link is
+never followed.
+
 ## What to commit
 
 Profiles under `--dir/profiles` are intentionally readable JSON and can be committed when they describe stable local sources. Cache entries, payloads, cursors, and temporary output files are runtime state and should not be committed.

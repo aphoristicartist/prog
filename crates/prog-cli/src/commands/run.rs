@@ -60,6 +60,24 @@ pub(crate) async fn run_command_with(
     ctx: &mut InvocationContext,
     spawn: RunSpawn,
 ) -> Result<RunEnvelopeResult> {
+    // The caller already has the output and the exit code of a precaptured
+    // command, and must keep both whatever happens to the recording.
+    let is_recording = matches!(spawn, RunSpawn::Precaptured(_));
+    let run = capture_command(store, lens_dir, args, ctx, spawn);
+    if is_recording {
+        crate::storage_guard::guard_recording(run).await
+    } else {
+        run.await
+    }
+}
+
+async fn capture_command(
+    store: &Store,
+    lens_dir: Option<&Path>,
+    args: &RunArgs,
+    ctx: &mut InvocationContext,
+    spawn: RunSpawn,
+) -> Result<RunEnvelopeResult> {
     let cwd = std::env::current_dir()?;
     let (started_at, started_instant) = match &spawn {
         RunSpawn::Bounded => (Utc::now(), Instant::now()),
@@ -295,11 +313,11 @@ pub(crate) async fn run_command_with(
         selection_coverage(&args.selection_scopes, args.selection_exhaustive)
     };
     if let Some(provider) = &provider {
-        // Authored scope names cannot override evidence of incomplete selection.
-        selection.exhaustive &= provider.selection.exhaustive;
         // Runner-reported skips stay the only gap only when the author did
         // not declare a non-exhaustive selection of their own.
-        let declared_exhaustive = args.selection_scopes.is_empty() || args.selection_exhaustive;
+        let declared_exhaustive = args.selection_scopes.is_empty() || selection.exhaustive;
+        // Authored scope names cannot override evidence of incomplete selection.
+        selection.exhaustive &= provider.selection.exhaustive;
         if declared_exhaustive && provider.selection.excludes_only_skipped_tests() {
             selection.extra.insert(
                 prog_core::SELECTION_EXCLUDES_SKIPPED_TESTS.to_string(),

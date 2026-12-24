@@ -36,6 +36,7 @@ src/policy.rs
 src/readback.rs
 src/receipt.rs
 src/records.rs
+src/redaction/exempt.rs
 src/redaction/scan.rs
 src/redaction.rs
 src/report.rs
@@ -79,6 +80,7 @@ tests/pagination.rs
 tests/policy.rs
 tests/redaction.rs
 tests/redaction_leaks.rs
+tests/redaction_regressions.rs
 tests/shape.proptest-regressions
 tests/shape.rs
 tests/store.rs

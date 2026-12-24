@@ -1,3 +1,4 @@
+mod exempt;
 mod scan;
 
 use std::sync::LazyLock;
@@ -5,7 +6,10 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use self::scan::{Layer, SecretNames, TEXT_MARKER, TextSecretRange, VALUE_MARKER, secret_ranges};
+use self::{
+    exempt::names_a_location,
+    scan::{Layer, SecretNames, TEXT_MARKER, TextSecretRange, VALUE_MARKER, secret_ranges},
+};
 use crate::{CoreError, Extra, Result, VerificationObligation, VerificationOperation};
 
 /// Protect descriptive metadata, and reject sensitive identity/operation data
@@ -367,7 +371,7 @@ impl RedactionPolicy {
                 if arg.starts_with('-')
                     && !arg.contains(['=', ':'])
                     && names.is_sensitive(arg)
-                    && !scan::names_a_location(arg)
+                    && !names_a_location(arg)
                 {
                     redact_next = true;
                     return arg.clone();
@@ -379,7 +383,7 @@ impl RedactionPolicy {
                         && !value.starts_with(['=', ':'])
                         && !name.contains(['/', '?', '&', ' ', '\n'])
                         && names.is_sensitive(name)
-                        && !(name.starts_with('-') && scan::names_a_location(name))
+                        && !(name.starts_with('-') && names_a_location(name))
                     {
                         return format!("{name}{}{MARKER}", &arg[at..=at]);
                     }
@@ -436,16 +440,22 @@ impl RedactionPolicy {
         report: &mut ValueScanReport,
     ) -> Value {
         match value {
-            Value::Array(items) => Value::Array(
-                items
+            Value::Array(items) => {
+                let key_lines = if self.scan_values {
+                    scan::pem_items(items)
+                } else {
+                    Vec::new()
+                };
+                let items = items
                     .iter()
                     .enumerate()
                     .map(|(index, item)| {
                         let item_path = push_path(path, &index.to_string());
                         // `["--token", "…"]`: an argument vector as data.
-                        if self.scan_values
-                            && index > 0
-                            && is_flag_value(&items[index - 1], item, names)
+                        if key_lines.binary_search(&index).is_ok()
+                            || self.scan_values
+                                && index > 0
+                                && is_flag_value(&items[index - 1], item, names)
                         {
                             redacted_paths.push(item_path);
                             report.high_confidence_redactions += 1;
@@ -460,8 +470,9 @@ impl RedactionPolicy {
                             report,
                         )
                     })
-                    .collect(),
-            ),
+                    .collect();
+                Value::Array(items)
+            }
             Value::Object(map) => {
                 let mut output = Map::new();
                 let holds_named_secret = self.scan_values && is_named_secret_entry(map, names);
@@ -650,11 +661,18 @@ fn redact_fragments_with(names: &SecretNames, fragments: &[&str]) -> (Vec<String
     (redacted, found + evidence)
 }
 
+/// More rounds than any real text needs.
+const MAX_ROUNDS: usize = 8;
+
 /// Redact, then scan the result again until nothing new is found. Replacing a
 /// secret changes the text around it, so a second scan can see a pair the
 /// first one could not. Stopping only at a fixed point makes redaction
 /// idempotent (I4) by construction. Every round removes unredacted bytes, so
-/// this ends; text without a secret is scanned once.
+/// this ends; text without a secret is scanned once, and other text twice.
+///
+/// Text built so that each round uncovers one more secret would take a round
+/// per secret. After [`MAX_ROUNDS`] everything from the first new one is
+/// redacted at once.
 ///
 /// Returns the fragments, the number of secrets replaced, and the number of
 /// markers that were already present.
@@ -669,10 +687,16 @@ fn redact_until_stable(
     let evidence = ranges.iter().filter(|range| range.evidence).count();
     let mut redacted: Vec<String> = fragments.iter().map(ToString::to_string).collect();
     let mut found = 0;
-    loop {
+    for round in 1.. {
         let new = ranges.iter().filter(|range| !range.evidence).count();
         if new == 0 {
-            return (redacted, found, evidence);
+            break;
+        }
+        if round > MAX_ROUNDS
+            && let Some(first) = ranges.iter().position(|range| !range.evidence)
+        {
+            ranges.truncate(first + 1);
+            ranges[first].value_end = input.len();
         }
         found += new;
         let borrowed: Vec<&str> = redacted.iter().map(String::as_str).collect();
@@ -680,6 +704,7 @@ fn redact_until_stable(
         input = redacted.concat();
         ranges = secret_ranges(&input, names, layer);
     }
+    (redacted, found, evidence)
 }
 
 /// Replace `ranges` of `input` with `marker`, fragment by fragment. `input` is

@@ -76,9 +76,16 @@ fn pending_targets(store: &Store) -> Result<Vec<ObservationRecord>> {
     let pending = store
         .dir()
         .join(crate::commands::shim::PENDING_RECEIPTS_DIR);
-    let mut markers = match fs::read_dir(&pending) {
+    let mut markers = match prog_core::own_files(&pending) {
         Ok(entries) => entries
-            .flatten()
+            .into_iter()
+            // Reading a marker deletes it, so only prog's own names count.
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("obs_"))
+            })
             .filter_map(|entry| {
                 let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
                 Some((modified, entry.path()))
@@ -252,4 +259,33 @@ fn receipt_cursor(store: &Store, observation: &ObservationRecord) -> Result<Opti
             RECEIPT_CURSOR_TTL_SECONDS,
         )
         .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_pending_receipts_deletes_only_markers_inside_the_store() {
+        let outside = tempfile::tempdir().unwrap();
+        for name in ["notes.txt", "obs_1"] {
+            fs::write(outside.path().join(name), "keep me").unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pending = dir.path().join(crate::commands::shim::PENDING_RECEIPTS_DIR);
+        std::os::unix::fs::symlink(outside.path(), &pending).unwrap();
+        assert!(pending_targets(&store).unwrap().is_empty());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 2);
+
+        fs::remove_file(&pending).unwrap();
+        fs::create_dir(&pending).unwrap();
+        for name in ["notes.txt", "obs_1"] {
+            fs::write(pending.join(name), "").unwrap();
+        }
+        assert!(pending_targets(&store).unwrap().is_empty());
+        assert!(pending.join("notes.txt").exists());
+        assert!(!pending.join("obs_1").exists());
+    }
 }

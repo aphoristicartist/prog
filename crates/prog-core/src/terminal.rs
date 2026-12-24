@@ -1,6 +1,6 @@
 //! Terminal control sequences in captured output.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, iter::Peekable, ops::Range, str::CharIndices};
 
 /// Remove terminal escape sequences: colours and other CSI sequences, OSC
 /// strings (titles, hyperlinks), and two-character escapes. Test runners
@@ -12,58 +12,82 @@ pub fn strip_terminal_escapes(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let mut output = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\u{1b}' {
-            output.push(ch);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                // Parameters and intermediates, then one final byte. Anything
-                // else is a broken sequence and is kept.
-                while let Some(next) = chars.peek().copied() {
-                    match next {
-                        ' '..='?' => {
-                            chars.next();
-                        }
-                        '@'..='~' => {
-                            chars.next();
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                // Ends at BEL or ESC \. An unterminated string must not
-                // swallow the following lines.
-                while let Some(next) = chars.peek().copied() {
-                    if next == '\n' || next == '\u{1b}' {
-                        break;
-                    }
-                    chars.next();
-                    if next == '\u{7}' {
-                        break;
-                    }
-                }
-            }
-            // Character set selection: ESC ( B.
-            Some('(' | ')' | '*' | '+' | '#' | '%') => {
-                chars.next();
-                if chars.peek().is_some_and(char::is_ascii_alphanumeric) {
-                    chars.next();
-                }
-            }
-            Some('\\' | '7' | '8' | '=' | '>' | '@'..='Z' | 'a'..='z') => {
-                chars.next();
-            }
-            _ => {}
-        }
+    for range in visible_ranges(text) {
+        output.push_str(&text[range]);
     }
     Cow::Owned(output)
+}
+
+/// The parts of `text` between its terminal escape sequences.
+pub(crate) fn visible_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut visible = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if ch != '\u{1b}' {
+            continue;
+        }
+        if at > visible {
+            ranges.push(visible..at);
+        }
+        skip_escape(&mut chars);
+        visible = chars.peek().map_or(text.len(), |(next, _)| *next);
+    }
+    if text.len() > visible {
+        ranges.push(visible..text.len());
+    }
+    ranges
+}
+
+/// Skip the rest of a sequence whose escape character was just read.
+fn skip_escape(chars: &mut Peekable<CharIndices<'_>>) {
+    match chars.peek().map(|(_, ch)| *ch) {
+        Some('[') => {
+            chars.next();
+            // Parameters and intermediates, then one final byte. Anything
+            // else is a broken sequence and is kept.
+            while let Some((_, next)) = chars.peek().copied() {
+                match next {
+                    ' '..='?' => {
+                        chars.next();
+                    }
+                    '@'..='~' => {
+                        chars.next();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Some(']') => {
+            chars.next();
+            // Ends at BEL or ESC \. An unterminated string must not
+            // swallow the following lines.
+            while let Some((_, next)) = chars.peek().copied() {
+                if next == '\n' || next == '\u{1b}' {
+                    break;
+                }
+                chars.next();
+                if next == '\u{7}' {
+                    break;
+                }
+            }
+        }
+        // Character set selection: ESC ( B.
+        Some('(' | ')' | '*' | '+' | '#' | '%') => {
+            chars.next();
+            if chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_ascii_alphanumeric())
+            {
+                chars.next();
+            }
+        }
+        Some('\\' | '7' | '8' | '=' | '>' | '@'..='Z' | 'a'..='z') => {
+            chars.next();
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

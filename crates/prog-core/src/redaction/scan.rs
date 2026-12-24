@@ -9,14 +9,26 @@
 //!   `API_KEY=…`, `--token …`, `"secret": …`).
 //!
 //! When a rule cannot tell a secret from ordinary text it redacts. The
-//! exemptions below cover text that cannot be a credential: module paths,
-//! comparisons, type annotations, `None`, `<PLACEHOLDER>`, and `$ENV_NAMES`.
+//! exemptions live in [`super::exempt`].
+//!
+//! Work per name is bounded: a value that is left alone was at most
+//! [`MAX_EXEMPT`] bytes long, and any other is redacted, so the scan continues
+//! after it. Never search from a name to the end of a line or of the input.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::normalize_field;
+use super::{
+    exempt::{
+        MAX_EXEMPT, bounded_line, first_odd_word, group_end, is_absent, is_flag_prose,
+        is_module_path, is_path_value, is_plain_call, is_plain_path, is_plain_struct,
+        is_reference_or_mask, is_scheme, is_version_pin, names_a_location, prefix,
+        starts_a_message, type_annotation,
+    },
+    normalize_field,
+};
+use crate::terminal::{strip_terminal_escapes, visible_ranges};
 
 /// Marker written into free text by the text layer.
 pub(super) const TEXT_MARKER: &str = "[REDACTED:observed_text_secret]";
@@ -140,14 +152,52 @@ impl SecretNames {
 }
 
 /// Every credential range in `input`, sorted and non-overlapping.
+///
+/// Colour codes can stand between a name, its separator, and its value, or
+/// inside any of them. Such text is also read the way a terminal shows it, and
+/// what is found there is mapped back, so the stored text keeps its colours.
 pub(super) fn secret_ranges(
     input: &str,
     names: &SecretNames,
     layer: Layer,
 ) -> Vec<TextSecretRange> {
+    let mut ranges = scan(input, names, layer);
+    if input.contains('\u{1b}') {
+        let parts = visible_ranges(input);
+        let shown: String = parts.iter().map(|part| &input[part.clone()]).collect();
+        let mut part = 0;
+        // Offset in `shown` of the current part.
+        let mut offset = 0;
+        for range in merge_text_ranges(scan(&shown, names, layer)) {
+            let mut locate = |position: usize, is_end: bool| {
+                // An end belongs to the part that holds the last character.
+                while position + usize::from(!is_end) > offset + parts[part].len() {
+                    offset += parts[part].len();
+                    part += 1;
+                }
+                parts[part].start + position - offset
+            };
+            ranges.push(TextSecretRange {
+                value_start: locate(range.value_start, false),
+                value_end: locate(range.value_end, true),
+                ..range
+            });
+        }
+    }
+    let mut merged = merge_text_ranges(ranges);
+    for range in &mut merged {
+        range.evidence = is_only_markers(&input[range.value_start..range.value_end]);
+    }
+    merged
+}
+
+fn scan(input: &str, names: &SecretNames, layer: Layer) -> Vec<TextSecretRange> {
     let mut ranges = name_value_ranges(input, names, layer);
     ranges.extend(named_entry_ranges(input, names));
     ranges.extend(shape_ranges(input));
+    if layer == Layer::Text {
+        ranges.extend(cut_off_vendor_token(input));
+    }
     // Counting bare markers keeps a re-captured redacted log from looking
     // like a complete, never-redacted capture.
     ranges.extend(
@@ -155,11 +205,7 @@ pub(super) fn secret_ranges(
             .find_iter(input)
             .map(|found| TextSecretRange::new(found.start(), found.end())),
     );
-    let mut merged = merge_text_ranges(ranges);
-    for range in &mut merged {
-        range.evidence = is_only_markers(&input[range.value_start..range.value_end]);
-    }
-    merged
+    ranges
 }
 
 /// Sort and coalesce overlapping ranges so callers can walk them once.
@@ -180,6 +226,14 @@ fn merge_text_ranges(mut ranges: Vec<TextSecretRange>) -> Vec<TextSecretRange> {
 static MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[REDACTED(?::[A-Za-z0-9_]+)?\]").expect("marker pattern"));
 
+/// End of the marker at the start of `text`.
+fn marker_end(text: &str) -> Option<usize> {
+    static AT_START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A\[REDACTED(?::[A-Za-z0-9_]{1,64})?\]").expect("marker pattern")
+    });
+    AT_START.find(text).map(|found| found.end())
+}
+
 /// `text` without any redaction marker.
 pub(super) fn strip_markers(text: &str) -> std::borrow::Cow<'_, str> {
     MARKER.replace_all(text, "")
@@ -187,7 +241,7 @@ pub(super) fn strip_markers(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn is_only_markers(text: &str) -> bool {
     text.contains("[REDACTED")
-        && strip_markers(text)
+        && strip_markers(&strip_terminal_escapes(text))
             .chars()
             .all(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '\\'))
 }
@@ -228,41 +282,59 @@ fn shape_ranges(input: &str) -> Vec<TextSecretRange> {
 static VENDOR_TOKEN_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         // GitHub personal, OAuth, user-to-server, server-to-server, refresh.
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b",
+        r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})(?-u:\b)",
         // AWS access key ids.
-        r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b",
+        r"(?-u:\b)(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?-u:\b)",
         // Anthropic API and admin keys.
-        r"\bsk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_-]{20,}",
+        r"(?-u:\b)sk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_-]{20,}",
         // OpenAI project/service/admin keys and the legacy marker form.
-        r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
-        r"\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b",
+        r"(?-u:\b)sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
+        r"(?-u:\b)sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}(?-u:\b)",
         // Slack bot, user, app, refresh, configuration, and app-level tokens.
-        r"\bxox[a-z]-[A-Za-z0-9-]{10,}",
-        r"\bxoxe\.xox[a-z]-[A-Za-z0-9-]{10,}",
-        r"\bxapp-[0-9]+-[A-Za-z0-9-]{10,}",
+        r"(?-u:\b)xox[a-z]-[A-Za-z0-9-]{10,}",
+        r"(?-u:\b)xoxe\.xox[a-z]-[A-Za-z0-9-]{10,}",
+        r"(?-u:\b)xapp-[0-9]+-[A-Za-z0-9-]{10,}",
         // Slack webhook URLs: the path is the credential.
-        r"\bhooks\.slack\.com\\?/(?:services|workflows|triggers)\\?/([A-Za-z0-9_\\/-]{16,})",
+        r"(?-u:\b)hooks\.slack\.com\\?/(?:services|workflows|triggers)\\?/([A-Za-z0-9_\\/-]{16,})",
         // Stripe secret and restricted keys, and webhook signing secrets.
-        r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}",
-        r"\bwhsec_[A-Za-z0-9+/]{16,}={0,2}",
+        r"(?-u:\b)(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}",
+        r"(?-u:\b)whsec_[A-Za-z0-9+/]{16,}={0,2}",
         // GitLab personal access tokens.
-        r"\bglpat-[A-Za-z0-9_-]{20,}",
+        r"(?-u:\b)glpat-[A-Za-z0-9_-]{20,}",
         // npm access tokens.
-        r"\bnpm_[A-Za-z0-9]{36}\b",
+        r"(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)",
         // Google API keys.
-        r"\bAIza[0-9A-Za-z_-]{35}",
+        r"(?-u:\b)AIza[0-9A-Za-z_-]{35}",
         // Hugging Face access tokens.
-        r"\bhf_[A-Za-z0-9]{34,}",
+        r"(?-u:\b)hf_[A-Za-z0-9]{34,}",
         // SendGrid API keys.
-        r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}",
+        r"(?-u:\b)SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}",
         // Azure storage and service bus keys, and shared access signatures.
-        r#"(?i)\b(?:Account|SharedAccess)_?Key\\?["']?\s*[=:]\s*\\?["']?([A-Za-z0-9+/]{32,}={0,2})"#,
+        r#"(?i)(?-u:\b)(?:Account|SharedAccess)_?Key\\?["']?\s*[=:]\s*\\?["']?([A-Za-z0-9+/]{32,}={0,2})"#,
         r"(?i)[?&]sig=([A-Za-z0-9%+/]{20,}={0,2})",
     ]
     .iter()
     .map(|pattern| Regex::new(pattern).expect("vendor token pattern compiles"))
     .collect()
 });
+
+/// A vendor token at the very end of a captured text, shorter than a whole
+/// one: the capture stopped inside it, and most of it is still a secret. A
+/// JSON string is complete, so there the full length is required.
+static CUT_OFF_VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?-u:\b)(?:gh[pousr]_|github_pat_|sk-ant-|sk-(?:proj|svcacct|admin)-|xox[a-z]-|[sr]k_(?:live|test)_|whsec_|glpat-|npm_|AIza|hf_)([A-Za-z0-9_-]{8,254})\z",
+    )
+    .expect("cut-off vendor token pattern compiles")
+});
+
+fn cut_off_vendor_token(input: &str) -> Option<TextSecretRange> {
+    let captures = CUT_OFF_VENDOR_TOKEN.captures(suffix(input, MAX_EXEMPT + 16))?;
+    // `npm_config_cache` and `hf_transformers` are ordinary names.
+    first_odd_word(captures.get(1)?.as_str(), false)?;
+    let start = input.len() - captures.get(0)?.as_str().len();
+    Some(TextSecretRange::new(start, input.len()))
+}
 
 /// AWS secret access keys have no prefix. Only a 40-character base64 run that
 /// follows AWS context on the same line qualifies, and it must mix upper- and
@@ -286,12 +358,13 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
 /// A path after the word `bearer` is not a token, so the first byte may not be
 /// a separator; later ones may, because base64 contains `/`.
 static BEARER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bbearer[ \t]+([A-Za-z0-9_~+-][A-Za-z0-9._~+/=-]{15,})")
+    Regex::new(r"(?i)(?-u:\b)bearer[ \t]+([A-Za-z0-9_~+-][A-Za-z0-9._~+/=-]{15,})")
         .expect("bearer pattern compiles")
 });
 
 static BASIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bbasic[ \t]+([A-Za-z0-9+/_-]{4,}={0,2})").expect("basic pattern compiles")
+    Regex::new(r"(?i)(?-u:\b)basic[ \t]+([A-Za-z0-9+/_-]{4,}={0,2})")
+        .expect("basic pattern compiles")
 });
 
 /// "Basic authentication" is prose. A Basic credential is base64 of
@@ -353,6 +426,43 @@ pub(super) fn vendor_token_ranges(input: &str) -> Vec<TextSecretRange> {
     ranges
 }
 
+/// At most the last `limit` bytes of `text`.
+fn suffix(text: &str, limit: usize) -> &str {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Indices of the array items that hold part of a PEM block whose lines are
+/// separate strings.
+pub(super) fn pem_items(items: &[serde_json::Value]) -> Vec<usize> {
+    let is_edge =
+        |item: &serde_json::Value| item.as_str().is_some_and(|text| PEM_EDGE.is_match(text));
+    if !items.iter().any(is_edge) {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(items.len());
+    for item in items {
+        starts.push(text.len());
+        // Anything but a string ends a block.
+        text.push_str(item.as_str().unwrap_or("-"));
+        text.push('\n');
+    }
+    let mut found = Vec::new();
+    for range in pem_ranges(&text) {
+        let first = starts.partition_point(|start| *start <= range.value_start) - 1;
+        let last = starts.partition_point(|start| *start < range.value_end) - 1;
+        // A block inside one string is redacted with that string.
+        if first < last {
+            found.extend((first..=last).filter(|index| items[*index].is_string()));
+        }
+    }
+    found
+}
+
 static PEM_EDGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"-{4,5} ?(BEGIN|END) [A-Z0-9 ]*(?:KEY|CERTIFICATE|PARAMETERS|PARAMS|KEY BLOCK|REQUEST) ?-{4,5}",
@@ -379,7 +489,8 @@ fn pem_ranges(input: &str) -> Vec<TextSecretRange> {
     while let Some(&(start, end, begins)) = edges.get(index) {
         index += 1;
         if !begins {
-            let body_start = pem_body_start(input, start);
+            let floor = index.checked_sub(2).map_or(0, |previous| edges[previous].1);
+            let body_start = pem_body_start(input, floor, start);
             if body_start < start {
                 ranges.push(TextSecretRange::new(body_start, end));
             }
@@ -390,8 +501,9 @@ fn pem_ranges(input: &str) -> Vec<TextSecretRange> {
                 ranges.push(TextSecretRange::new(start, block_end));
                 index += 1;
             }
-            _ => {
-                let body_end = pem_body_end(input, end);
+            following => {
+                let limit = following.map_or(input.len(), |next| next.0);
+                let body_end = pem_body_end(&input[..limit], end);
                 if body_end > end {
                     ranges.push(TextSecretRange::new(start, body_end));
                 }
@@ -440,12 +552,13 @@ fn pem_body_end(input: &str, begin_end: usize) -> usize {
     end
 }
 
-/// Start of the body that precedes an END line whose BEGIN was not captured.
-fn pem_body_start(input: &str, end_start: usize) -> usize {
+/// Start of the body that precedes an END line whose BEGIN was not captured,
+/// looking back no further than `floor`.
+fn pem_body_start(input: &str, floor: usize, end_start: usize) -> usize {
     let mut start = end_start;
     let mut offset = end_start;
     let mut closest = true;
-    for line in input[..end_start].split_inclusive('\n').rev() {
+    for line in input[floor..end_start].split_inclusive('\n').rev() {
         offset -= line.len();
         let text = line.trim();
         if text.is_empty() {
@@ -538,10 +651,10 @@ static USER_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     .expect("user flag pattern compiles")
 });
 static HTTP_CLIENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:curl|wget|https?|httpie|xh|lftp)\b").expect("client pattern")
+    Regex::new(r"(?i)(?-u:\b)(?:curl|wget|https?|httpie|xh|lftp)(?-u:\b)").expect("client pattern")
 });
 static OWNER_FLAG_TOOL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:docker|podman|nerdctl|kubectl|rsync|git|chroot|sudo|sort)\b")
+    Regex::new(r"(?i)(?-u:\b)(?:docker|podman|nerdctl|kubectl|rsync|git|chroot|sudo|sort)(?-u:\b)")
         .expect("owner tool pattern")
 });
 
@@ -552,8 +665,8 @@ fn user_flag_ranges(input: &str) -> Vec<TextSecretRange> {
         .filter_map(|captures| {
             let whole = captures.get(0)?;
             let secret = (1..=3).find_map(|group| captures.get(group))?;
-            let pair = whole.as_str().trim_end_matches(['"', '\'']);
-            let user = pair[..pair.len() - secret.len() - 1]
+            // The byte before the password is always the `:`.
+            let user = input[whole.start()..secret.start() - 1]
                 .rsplit([' ', '\t', '=', '"', '\''])
                 .next()
                 .unwrap_or_default();
@@ -595,7 +708,7 @@ pub(super) fn is_next_option(text: &str) -> bool {
 fn named_entry_ranges(input: &str, names: &SecretNames) -> Vec<TextSecretRange> {
     static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#""(?:name|key)"\s*:\s*"([\w.-]+)"\s*,\s*"value"\s*:\s*"((?:[^"\\]|\\.)+)|\b(?:name|key):[ \t]*["']?([\w.-]+)["']?[ \t]*\r?\n[ \t]*value:[ \t]*["']?([^\s"'][^\r\n"']*)"#,
+            r#""(?:name|key)"\s*:\s*"([\w.-]+)"\s*,\s*"value"\s*:\s*"((?:[^"\\]|\\.)+)|(?-u:\b)(?:name|key):[ \t]*["']?([\w.-]+)["']?[ \t]*\r?\n[ \t]*value:[ \t]*["']?([^\s"'][^\r\n"']*)"#,
         )
         .expect("named entry pattern compiles")
     });
@@ -659,11 +772,9 @@ fn next_sensitive_text_value(
         let (key_start, ch) = next_char(input, index)?;
         index = key_start + ch.len_utf8();
         if ch == '['
-            && input[key_start..].starts_with("[REDACTED")
-            && let Some(marker) = MARKER.find_at(input, key_start)
-            && marker.start() == key_start
+            && let Some(length) = marker_end(&input[key_start..])
         {
-            index = marker.end();
+            index = key_start + length;
             continue;
         }
         if !is_text_key_char(ch) || previous_char(input, key_start).is_some_and(is_text_key_char) {
@@ -705,6 +816,16 @@ impl Name<'_> {
         &self.input[self.start..self.end]
     }
 
+    /// `Authorization: …` and `Cookie: …`: the value is the rest of the line,
+    /// and its first word is often a scheme that looks like a type name.
+    fn is_header(&self, separator: Separator) -> bool {
+        let normalized = normalize_field(self.text());
+        separator == Separator::Colon
+            && (normalized.contains("authorization")
+                || normalized.contains("cookie")
+                || normalized == "bearer")
+    }
+
     fn value_range(&self) -> Option<TextSecretRange> {
         let input = self.input;
         if let Some(range) = self.quoted_list_value() {
@@ -722,20 +843,120 @@ impl Name<'_> {
         if separator == Separator::Compare {
             return None;
         }
-        if matches!(first, b'|' | b'>')
-            && input[start..line_end(input, start)]
-                .trim_end()
-                .bytes()
-                .skip(1)
-                .all(|byte| matches!(byte, b'+' | b'-' | b'0'..=b'9'))
+        if separator == Separator::Colon
+            && let Some(header) = block_scalar_header(&input[start..])
         {
-            return self.block_scalar(line_end(input, start));
+            let block = self.block_scalar(start + header);
+            // `password: |` alone holds nothing; `password: |9` is a value.
+            if block.is_some() || !input[start..start + header].contains(char::is_numeric) {
+                return block;
+            }
         }
-        if let Some(range) = self.annotated_literal(separator, start) {
-            return range;
+        self.unquoted_value(separator, start)
+    }
+
+    fn unquoted_value(&self, separator: Separator, start: usize) -> Option<TextSecretRange> {
+        let rest = &self.input[start..];
+        if separator == Separator::Colon {
+            if let Some(length) = self.annotation(rest, separator) {
+                return self.initializer(start + length);
+            }
+            if starts_a_message(rest) {
+                return self.message(start);
+            }
         }
-        let end = self.value_end(separator, start);
+        if separator == Separator::Flag && is_flag_prose(rest) {
+            return None;
+        }
+        let mut end = self.value_end(separator, start);
+        if matches!(separator, Separator::Assign | Separator::Colon)
+            && let Some(length) = group_end(rest)
+        {
+            if separator == Separator::Colon
+                && is_plain_struct(&rest[..length], self.class != NameClass::Phrase)
+            {
+                return None;
+            }
+            end = end.max(start + length);
+        }
         self.accept(separator, start, end)
+    }
+
+    /// Length of a type annotation (`token: &str`, `session: Session`), which
+    /// is not a value. A password is never exempt because its value is spelled
+    /// like a type name, and a header only when nothing else is on the line.
+    fn annotation(&self, rest: &str, separator: Separator) -> Option<usize> {
+        let length = type_annotation(rest, self.class != NameClass::Phrase)?;
+        (!self.is_header(separator)
+            || bounded_line(&rest[length..]).is_some_and(|tail| {
+                tail.chars()
+                    .all(|ch| ch.is_whitespace() || ",;)}]>\"'`".contains(ch))
+            }))
+        .then_some(length)
+    }
+
+    /// The value assigned after a type annotation that ends at `end`.
+    fn initializer(&self, end: usize) -> Option<TextSecretRange> {
+        let equals = skip_horizontal_whitespace(self.input, end);
+        if self.input.as_bytes().get(equals) != Some(&b'=') {
+            return None;
+        }
+        let value = skip_horizontal_whitespace(self.input, equals + 1);
+        if matches!(self.input.as_bytes().get(value)?, b'\n' | b'\r') {
+            return None;
+        }
+        quoted_literal(self.input, value).or_else(|| self.unquoted_value(Separator::Assign, value))
+    }
+
+    /// `password: must be at least 8 characters` says something about the
+    /// field. A word in it that is not ordinary prose may be the value.
+    fn message(&self, start: usize) -> Option<TextSecretRange> {
+        let input = self.input;
+        let is_header = self.is_header(Separator::Colon);
+        let is_phrase = self.class == NameClass::Phrase || is_header;
+        let end = self.words_end(
+            start,
+            if is_header {
+                Extent::Header
+            } else {
+                Extent::Line
+            },
+        );
+        if end - start > MAX_EXEMPT {
+            // Too long to read as a message.
+            let end = if is_phrase {
+                end
+            } else {
+                token_end(input, start)
+            };
+            return Some(TextSecretRange::new(start, end));
+        }
+        let text = &input[start..end];
+        let mut offset = 0;
+        while let Some(odd) = first_odd_word(&text[offset..], false) {
+            let odd = offset + odd.start..offset + odd.end;
+            // The rest of a value may stand before its first odd part.
+            let first = text[..odd.start]
+                .rfind(|ch: char| ch.is_whitespace() || "\"'`(<[{=".contains(ch))
+                .map_or(0, |at| at + 1);
+            let word = text[first..]
+                .split(char::is_whitespace)
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches([')', '>', ']', '}', '"', '\'', '`', ',', ';', '.']);
+            if is_phrase {
+                let first = if is_header { 0 } else { first };
+                return Some(TextSecretRange::new(start + first, end));
+            }
+            if word.len() >= 8 && !is_date(word) {
+                return Some(TextSecretRange::new(
+                    start + first,
+                    start + first + word.len(),
+                ));
+            }
+            offset = odd.end;
+        }
+        None
     }
 
     /// `"--token", "value"`: an argument vector printed as a list.
@@ -765,14 +986,34 @@ impl Name<'_> {
         let after_spaces = skip_horizontal_whitespace(input, self.end);
         let rest = &input[after_spaces..];
         let found = |separator, len| Some((separator, after_spaces + len));
-        if rest.starts_with("::") || rest.starts_with("://") || rest.starts_with("=~") {
-            return None;
+        if rest.starts_with("::") {
+            return (!is_module_path(rest))
+                .then(|| found(Separator::Assign, 2))
+                .flatten();
         }
-        if rest.starts_with("===") {
-            return found(Separator::Compare, 3);
+        if let Some(target) = rest.strip_prefix("://") {
+            // `session://name` is an address.
+            return first_odd_word(&target[..prefix_token_len(target)], true)
+                .and_then(|_| found(Separator::Colon, 1));
         }
         if rest.starts_with("==") {
-            return found(Separator::Compare, 2);
+            let operator = if rest.starts_with("===") { 3 } else { 2 };
+            // `a == b` compares. Without spaces the second `=` may belong to
+            // the value, unless a version is pinned.
+            let is_comparison = after_spaces > self.end
+                || rest[operator..].starts_with([' ', '\t', '\n', '\r', '"', '\'', '`'])
+                || is_version_pin(&rest[operator..]);
+            return found(
+                if is_comparison {
+                    Separator::Compare
+                } else {
+                    Separator::Assign
+                },
+                operator,
+            );
+        }
+        if rest.starts_with("=~") && after_spaces > self.end && rest[2..].starts_with([' ', '\t']) {
+            return None;
         }
         if rest.starts_with("=>") || rest.starts_with(":=") {
             return found(Separator::Assign, 2);
@@ -804,89 +1045,42 @@ impl Name<'_> {
         None
     }
 
-    /// A type annotation (`token: &str`, `session: Session`) is not a value,
-    /// but a literal assigned after it is. Returns `None` when `start` is not
-    /// an annotation.
-    fn annotated_literal(
-        &self,
-        separator: Separator,
-        start: usize,
-    ) -> Option<Option<TextSecretRange>> {
-        if separator != Separator::Colon {
-            return None;
-        }
-        let rest = &self.input[start..];
-        let annotation = BUILTIN_TYPE.find(rest).or_else(|| {
-            // `token: AuthToken` names a type. A password is never exempt on
-            // its spelling alone.
-            let found = NAMED_TYPE.captures(rest)?.get(1)?;
-            let name = normalize_field(found.as_str());
-            (self.class != NameClass::Phrase
-                && WEAK_KEYWORDS
-                    .iter()
-                    .chain(["key", "credential", "authorization"].iter())
-                    .any(|keyword| name.contains(keyword)))
-            .then_some(found)
-        })?;
-        let mut after = start + annotation.end();
-        // Skip generic arguments and lifetimes up to an initializer.
-        while let Some((at, ch)) = next_char(self.input, after) {
-            match ch {
-                '=' => {
-                    let value = skip_horizontal_whitespace(self.input, at + 1);
-                    return Some(quoted_literal(self.input, value));
-                }
-                ',' | ';' | ')' | '{' | '\n' | '\r' => break,
-                _ => after = at + ch.len_utf8(),
-            }
-        }
-        Some(None)
+    fn accept(&self, separator: Separator, start: usize, end: usize) -> Option<TextSecretRange> {
+        let value = &self.input[start..end];
+        let is_exempt = !is_only_markers(value)
+            && value.len() <= MAX_EXEMPT
+            && self.is_exempt(separator, start, value);
+        (!is_exempt && end > start).then(|| TextSecretRange::new(start, end))
     }
 
-    fn accept(&self, separator: Separator, start: usize, end: usize) -> Option<TextSecretRange> {
-        let input = self.input;
-        let value = &input[start..end];
-        if is_only_markers(value) {
-            return Some(TextSecretRange::new(start, end));
-        }
-        if is_reference_or_mask(value) || NOT_A_VALUE.is_match(value) {
-            return None;
-        }
-        // These patterns are anchored at the value, so the long tail of a
-        // minified capture is never rescanned per name.
-        let rest = &input[start..];
-        if separator == Separator::Colon && DIAGNOSTIC.is_match(rest)
-            || separator == Separator::Flag && FLAG_PROSE.is_match(rest)
-        {
-            return None;
+    fn is_exempt(&self, separator: Separator, start: usize, value: &str) -> bool {
+        if is_reference_or_mask(value) || is_absent(value) {
+            return true;
         }
         if separator == Separator::Assign
-            && previous_char(input, start) == Some(' ')
-            && CALL_EXPRESSION.is_match(rest)
+            && previous_char(self.input, start) == Some(' ')
+            && is_plain_call(&self.input[start..])
         {
-            return None;
+            return true;
         }
-        if (matches!(self.text(), "PWD" | "OLDPWD") && value.starts_with('/'))
-            || (names_a_location(self.text()) && is_plain_path(value))
+        if is_plain_path(value)
+            && (names_a_location(self.text())
+                || matches!(self.text(), "PWD" | "OLDPWD")
+                    && value.starts_with('/')
+                    && !matches!(previous_char(self.input, self.start), Some(';' | '&' | '?')))
         {
             // The shell's working directory, not a password.
-            return None;
+            return true;
         }
         if self.class == NameClass::Weak && !value.bytes().any(|byte| byte.is_ascii_alphanumeric())
         {
-            return None;
+            return true;
         }
-        if self.layer == Layer::Value {
-            // Markers do not count: a value that was too short before a rule
-            // redacted part of it is still too short afterwards.
-            if self.class == NameClass::Weak && strip_markers(value).len() < 8 {
-                return None;
-            }
-            if self.class != NameClass::Phrase && PATH_VALUE.is_match(value) {
-                return None;
-            }
-        }
-        Some(TextSecretRange::new(start, end))
+        // Markers do not count: a value that was too short before a rule
+        // redacted part of it is still too short afterwards.
+        self.layer == Layer::Value
+            && (self.class == NameClass::Weak && strip_markers(value).len() < 8
+                || self.class != NameClass::Phrase && is_path_value(value))
     }
 
     fn value_end(&self, separator: Separator, start: usize) -> usize {
@@ -894,65 +1088,86 @@ impl Name<'_> {
         if matches!(previous_char(input, self.start), Some('?' | '&'))
             && separator == Separator::Assign
         {
-            return consume_while(input, start, |ch| {
-                !ch.is_whitespace() && !matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>' | '`')
-            });
+            return query_value_end(input, start);
         }
-        let normalized = normalize_field(self.text());
-        let is_header = separator == Separator::Colon
-            && (normalized.contains("authorization")
-                || normalized.contains("cookie")
-                || normalized == "bearer");
-        let spans_words = self.class == NameClass::Phrase
-            && matches!(separator, Separator::Assign | Separator::Colon);
-        let end = if is_header {
-            line_end(input, start)
-        } else {
-            let limit = if spans_words {
-                input.len()
-            } else {
-                token_end(input, start)
-            };
-            NEXT_PAIR
-                .find(&input[start..limit])
-                .map_or(limit, |next| start + next.start())
-        };
-        let end = self.closing_quote(start, end).unwrap_or(end);
-        start + input[start..end].trim_end().len()
-    }
-
-    /// When the name sits inside a quoted string, its value cannot extend past
-    /// the string (`-H 'X-Api-Key: …' https://host`). A JSON-escaped newline
-    /// ends the value too.
-    fn closing_quote(&self, start: usize, end: usize) -> Option<usize> {
-        let input = self.input;
-        let bytes = input.as_bytes();
-        let quote = enclosing_quote(input, self.start)?;
-        let mut index = start;
-        while index < end {
-            match bytes[index] {
-                b'\\' if quote == b'"' && matches!(bytes.get(index + 1), Some(b'n' | b'r')) => {
-                    return Some(index);
-                }
-                b'\\' => index += 2,
-                byte if byte == quote
-                    && bytes.get(index + 1).is_none_or(|next| {
-                        next.is_ascii_whitespace()
-                            || matches!(
-                                next,
-                                b',' | b';' | b':' | b')' | b']' | b'}' | b'>' | b'.' | b'\\'
-                            )
-                    }) =>
-                {
-                    return Some(index);
-                }
-                _ => index += 1,
+        if self.is_header(separator) {
+            return self.words_end(start, Extent::Header);
+        }
+        if normalize_field(self.text()).contains("cookie") {
+            return self.cookies_end(start);
+        }
+        if self.class == NameClass::Phrase
+            && matches!(separator, Separator::Assign | Separator::Colon)
+        {
+            return self.words_end(start, Extent::Line);
+        }
+        let end = self.words_end(start, Extent::Word);
+        let next = skip_horizontal_whitespace(input, end);
+        if next > end && is_scheme(&input[start..end]) {
+            let word = prefix(&input[next..], MAX_EXEMPT);
+            let word = word.split(char::is_whitespace).next().unwrap_or_default();
+            if first_odd_word(word, true).is_some() {
+                return self.words_end(next, Extent::Word);
             }
         }
-        None
+        end
     }
 
-    /// The value starts on the next line (`password:\n  value`).
+    /// Where an unquoted value ends: at the end of its extent, before a
+    /// following pair, or at the quote that encloses the name.
+    ///
+    /// The input is searched in windows that double, so the cost follows the
+    /// length of the value and not the length of a minified line.
+    fn words_end(&self, start: usize, extent: Extent) -> usize {
+        let input = self.input;
+        let quote = enclosing_quote(input, self.start);
+        let mut window = MAX_EXEMPT;
+        loop {
+            let visible = prefix(&input[start..], window);
+            let boundary = visible.find(|ch: char| match extent {
+                Extent::Word => ch.is_whitespace(),
+                Extent::Line | Extent::Header => matches!(ch, '\n' | '\r'),
+            });
+            let mut end = start + boundary.unwrap_or(visible.len());
+            let closing = quote.and_then(|quote| closing_quote(input, quote, start, end, extent));
+            end = closing.unwrap_or(end);
+            let pair = (extent != Extent::Header)
+                .then(|| NEXT_PAIR.find(&input[start..end]))
+                .flatten()
+                .map(|next| start + next.start());
+            if boundary.is_some()
+                || closing.is_some()
+                || pair.is_some()
+                || start + visible.len() == input.len()
+            {
+                let end = pair.unwrap_or(end);
+                return start + input[start..end].trim_end().len();
+            }
+            window *= 2;
+        }
+    }
+
+    /// `COOKIE=a=1;b=2` and `cookie=a=1; b=2`: every pair belongs to the value.
+    fn cookies_end(&self, start: usize) -> usize {
+        static NEXT_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"\A[ \t]{1,8}[\w.-]{1,128}=[^\s"']"#).expect("cookie pattern compiles")
+        });
+        let input = self.input;
+        let mut end = token_end(input, start);
+        while input[start..end].ends_with(';')
+            && let Some(next) = NEXT_COOKIE.find(prefix(&input[end..], MAX_EXEMPT))
+        {
+            end = token_end(input, end + next.end());
+        }
+        enclosing_quote(input, self.start)
+            .and_then(|quote| closing_quote(input, quote, start, end, Extent::Word))
+            .unwrap_or(end)
+    }
+
+    /// The value starts on the next line (`password:\n  value`). A name can
+    /// also end a message, and the next line is then evidence: it is the value
+    /// only when it is indented like one, or is a single word that nothing but
+    /// a secret looks like. A line of test output never is.
     fn following_line_value(
         &self,
         separator: Separator,
@@ -962,46 +1177,53 @@ impl Name<'_> {
         if separator == Separator::Compare {
             return None;
         }
-        let key_line_start = input[..self.start].rfind('\n').map_or(0, |at| at + 1);
+        let key_line_start = line_start(input, self.start);
         let key_line = &input[key_line_start..newline];
-        let line_start = newline
+        let next_line = newline
             + if input[newline..].starts_with("\r\n") {
                 2
             } else {
                 1
             };
-        if line_start > input.len() {
+        if next_line > input.len() {
             return None;
         }
-        let mut start = skip_horizontal_whitespace(input, line_start);
+        let mut start = skip_horizontal_whitespace(input, next_line);
         let end = line_end(input, start);
         let text = input[start..end].trim_end();
         if text.is_empty() {
             return None;
         }
+        let indent = leading_spaces(&input[next_line..end]);
+        let mut is_indented = indent > leading_spaces(key_line);
         if let Some(item) = text.strip_prefix("- ") {
             start += text.len() - item.trim_start().len();
+            is_indented = true;
         }
         let text = input[start..end].trim_end();
         if let Some(range) = quoted_literal(input, start) {
             return Some(range);
         }
-        if NOT_A_CONTINUATION.is_match(text) {
+        let one_word = !text.contains(char::is_whitespace);
+        if NOT_A_CONTINUATION.is_match(text)
+            || separator != Separator::Flag
+                && !is_indented
+                && !(one_word && first_odd_word(text, false).is_some())
+        {
             return None;
         }
-        let one_word = !text.contains(char::is_whitespace);
         let end = start + text.len();
         match (separator, self.class) {
             (Separator::Flag, _) => {
                 // One argument per line. Help text indents the description.
-                let same_indent =
-                    leading_spaces(key_line) == leading_spaces(&input[line_start..end]);
+                let same_indent = leading_spaces(key_line) == indent;
                 (key_line.trim() == self.text() && (one_word || same_indent))
                     .then(|| self.accept(separator, start, end))
                     .flatten()
             }
-            (_, NameClass::Phrase) => self.accept(separator, start, end),
-            (_, NameClass::Key) => self.accept(separator, start, token_end(input, start)),
+            _ if self.class == NameClass::Phrase || self.is_header(separator) => {
+                self.accept(separator, start, end)
+            }
             (_, NameClass::Weak) => (one_word
                 && text.len() >= 8
                 && !text
@@ -1009,13 +1231,14 @@ impl Name<'_> {
                     .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_')))
             .then(|| self.accept(separator, start, end))
             .flatten(),
+            _ => self.accept(separator, start, token_end(input, start)),
         }
     }
 
     /// A YAML block scalar: every following line indented past the key.
     fn block_scalar(&self, newline: usize) -> Option<TextSecretRange> {
         let input = self.input;
-        let key_line_start = input[..self.start].rfind('\n').map_or(0, |at| at + 1);
+        let key_line_start = line_start(input, self.start);
         let indent = leading_spaces(&input[key_line_start..self.start]);
         let mut offset = newline;
         let mut start = None;
@@ -1037,93 +1260,134 @@ impl Name<'_> {
     }
 }
 
-/// Where an unquoted value ends: at the line end, or before a following
-/// `name=`, `name: `, or `--flag`.
+/// How far an unquoted value may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// One word.
+    Word,
+    /// Several words, up to the next pair.
+    Line,
+    /// The rest of the line, whatever it contains.
+    Header,
+}
+
+/// What ends an unquoted value: a line end, or a following `name=`, `name: `,
+/// or `--flag`. Directly after `;` or `&` only a name of three or more letters
+/// counts, because a password may contain those characters.
 static NEXT_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"[\r\n]|(?:\s+|\s*[;&]\s*|,\s+)(?:--?[A-Za-z][\w-]*|["']?[A-Za-z_][\w.-]*["']?\s?(?:=[^=]|:\s))"#,
+        r#"[\r\n]|(?:\s+|\s*[;&]\s+|,\s+)(?:--?[A-Za-z][\w-]*|["']?[A-Za-z_][\w.-]*["']?\s?(?:=[^=]|:\s))|\s*[;&](?:--?[A-Za-z][\w-]*|["']?[A-Za-z][A-Za-z_.-]{2,}["']?\s?(?:=[^=]|:\s))"#,
     )
     .expect("next pair pattern compiles")
 });
 
-/// Values that say "no value here". `****` is another tool's mask.
-static NOT_A_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:None|null|nil|undefined|true|false|\(none\)|\(null\)|\(unset\))[\s,;.)\]}]*$")
-        .expect("absent value pattern compiles")
-});
-
-/// A reference to a secret, a documentation placeholder, or a mask.
-/// `--token-file`, `DB_PASSWORD_FILE`: the name says where the secret is.
-pub(super) fn names_a_location(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["file", "path", "dir", "env", "stdin"].iter().any(|place| {
-        name.strip_suffix(place)
-            .is_some_and(|rest| rest.ends_with(['-', '_']))
-    })
-}
-
-/// An absolute, home or dot-relative path in ordinary file-name characters.
-fn is_plain_path(value: &str) -> bool {
-    ["/", "~/", "./", "../"]
-        .iter()
-        .any(|root| value.starts_with(root))
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '~'))
-}
-
-fn is_reference_or_mask(value: &str) -> bool {
-    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"^(?:\$[A-Z_][A-Z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$\{\{[^}\n]*\}\}|%[A-Z_][A-Z0-9_]*%|<[A-Za-z][A-Za-z _-]*>|[*•]{3,})[\s,;.)\]}'"]*$"#,
-        )
-        .expect("reference pattern compiles")
+/// The end of a query parameter: before the next `&name=`, or at a character
+/// that ends a URL and is not followed by more of the value.
+fn query_value_end(input: &str, start: usize) -> usize {
+    static NEXT_PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A&[\w.\[\]%-]{1,128}=").expect("query parameter pattern compiles")
     });
-    REFERENCE.is_match(value)
+    let mut index = start;
+    while let Some((at, ch)) = next_char(input, index) {
+        let after = at + ch.len_utf8();
+        let ends = match ch {
+            '&' => NEXT_PARAMETER.is_match(prefix(&input[at..], MAX_EXEMPT)),
+            '"' | '\'' | '<' | '>' | '`' => {
+                !next_char(input, after).is_some_and(|(_, next)| next.is_alphanumeric())
+            }
+            _ => ch.is_whitespace(),
+        };
+        if ends {
+            return at;
+        }
+        index = after;
+    }
+    index
 }
 
-static BUILTIN_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:&(?:'[a-z_]+ )?(?:mut )?)?(?:(?:String|str|string|number|boolean|unknown|never|any|bytes|int|float|bool|object|[iu](?:8|16|32|64|128|size)|f(?:32|64)|\[\]byte)\b|(?:Option|Vec|Box|Arc|Rc|Cow|Result)<|(?:Optional|List|Dict|Sequence|Union|Literal)\[)",
-    )
-    .expect("builtin type pattern compiles")
-});
-static NAMED_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^&?(?:mut )?((?:[a-z_]+(?:::|\.))*[A-Z][A-Za-z]*)(?:$|[\s,;)=<{])")
-        .expect("named type pattern compiles")
-});
+/// When the name sits inside a string quoted with `quote`, its value cannot
+/// extend past the string (`-H 'X-Api-Key: …' https://host`). A JSON-escaped
+/// newline ends the value too.
+fn closing_quote(
+    input: &str,
+    quote: u8,
+    start: usize,
+    end: usize,
+    extent: Extent,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut index = start;
+    while index < end {
+        match bytes[index] {
+            b'\\' if quote == b'"' && matches!(bytes.get(index + 1), Some(b'n' | b'r')) => {
+                return Some(index);
+            }
+            b'\\' => index += 2,
+            byte if byte == quote => {
+                if bytes.get(index + 1).is_none_or(|next| {
+                    next.is_ascii_whitespace()
+                        || matches!(
+                            next,
+                            b',' | b';' | b':' | b')' | b']' | b'}' | b'>' | b'.' | b'\\'
+                        )
+                }) {
+                    return Some(index);
+                }
+                // `Digest username="b", response="…"`: a quoted parameter.
+                let is_parameter =
+                    extent == Extent::Header && index > start && bytes[index - 1] == b'=';
+                index = is_parameter
+                    .then(|| quoted_token_end(&input[..end], index))
+                    .flatten()
+                    .unwrap_or(index + 1);
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
 
-/// Validation messages about a field (`password: must be at least 8 …`).
-static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?i:(?:must|should|cannot|can't|may) (?:be|not|contain|have|match|include)\b|(?:is|was|has) (?:required|invalid|missing|too|not|incorrect|empty|expired|been)\b|too (?:short|long|weak)\b|not (?:found|set|provided|valid)\b|(?:required|missing|invalid|incorrect|expected|expired|unexpected|unknown)[,;.!)]?(?:\s|$))",
-    )
-    .expect("diagnostic pattern compiles")
-});
-static FLAG_PROSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?i:flags?|options?|arguments?|parameters?|is|was|and|or|must|cannot|requires?|with|to|for|not|instead|found)[,;.)]?(?:\s|$)",
-    )
-    .expect("flag prose pattern compiles")
-});
+/// Length of a YAML block scalar header (`|`, `>-`, `|2`) that ends its line.
+fn block_scalar_header(text: &str) -> Option<usize> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A([|>][+0-9-]{0,2})[ \t]{0,16}(?:[\r\n]|\z)")
+            .expect("block scalar pattern compiles")
+    });
+    let header = HEADER.captures(prefix(text, 32))?.get(1)?;
+    Some(header.end())
+}
 
-/// `token = lexer.next().unwrap();` is code. A call with a quoted argument may
-/// carry a literal secret, so it is not exempt.
-static CALL_EXPRESSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\A(?:await |&|\*)?[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)*\([^"'`\r\n]*\)[?;,.)\]} \t]*(?:[\r\n]|\z)"#)
-        .expect("call pattern compiles")
-});
+/// `2026-01-31T12:00:00Z` in a message about an expired token.
+fn is_date(word: &str) -> bool {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}(?:\z|T[0-9:.]*)").expect("date")
+    });
+    DATE.is_match(word)
+}
 
-static PATH_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:~|\.{1,2})?(?:/[\w.-]+){2,}/?[,;)]*$|^(?:~|\.{1,2})/[\w.-]+[,;)]*$")
-        .expect("path pattern compiles")
-});
+/// Length of the first word of `text`, no further than an exemption reaches.
+fn prefix_token_len(text: &str) -> usize {
+    let text = prefix(text, MAX_EXEMPT);
+    text.find(char::is_whitespace).unwrap_or(text.len())
+}
 
-/// Text on the line after `name:` that starts something else.
+/// Text on the line after `name:` that is something else: another pair, a
+/// comment, or a line that a compiler or a test runner prints.
 static NOT_A_CONTINUATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:--[a-z>-]|(?:[|^✓✔✗✘×●○#]+|//)(?:\s|$)|[}\])]+[,;]?$|at |[A-Za-z_][\w .-]*:(?:\s|$)|[A-Z][A-Z0-9_]*=[^=]|test |ok |not ok |PASS |FAIL )",
-    )
+    Regex::new(concat!(
+        r"^(?:--[a-z>-]|(?:[|^>$#✓✔✗✘✕✖⨯×●○•]+|//)(?:\s|$)|[}\])]+[,;]?$",
+        r"|[A-Za-z_][\w .-]*:(?:\s|$)|[A-Z][A-Z0-9_]*=[^=]",
+        r"|(?:at|test|ok|not ok|running|assert|thread|Finished|Compiling|Traceback|Caused by|E|F)\s",
+        r"|(?:PASS|FAIL|ERROR|SKIP|OK|PASSED|FAILED|ERRORS|SKIPPED|XFAIL|XPASS|WARN|WARNING)(?:[\s:]|$)",
+        r"|[=_-]{3,}(?:\s|$)|\((?:pass|fail|skip|todo)\)\s|(?:error|warning)\[",
+        r#"|File "[^"]*", line [0-9]|= (?:note|help): "#,
+        r"|[0-9]+ (?:tests?|passed|passing|failed|failing|pending|skipped|errors?|warnings?)\b",
+        r"|[\w.]*(?:Error|Exception)(?:[\s:]|$))",
+        // A result, a duration, or a progress figure at the end; a file with a
+        // line number, or a test id.
+        r"|\s(?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s|$)|\([0-9.]+ ?m?s\)$|\[ *[0-9]+%\]$",
+        r"|\w\.\w{1,4}(?:::|:[0-9]|\([0-9]+,[0-9]+\))",
+    ))
     .expect("continuation pattern compiles")
 });
 
@@ -1158,11 +1422,9 @@ fn next_quoted_sensitive_value(
         index = end;
         let separator = consume_while(input, end, |ch| ch.is_ascii_whitespace());
         let bytes = input.as_bytes();
-        let is_comparison = bytes[separator..].starts_with(b"==");
-        if is_comparison
-            || !bytes
-                .get(separator)
-                .is_some_and(|ch| matches!(ch, b':' | b'='))
+        if !bytes
+            .get(separator)
+            .is_some_and(|ch| matches!(ch, b':' | b'='))
         {
             // Quotes in a log prefix are not necessarily string boundaries.
             // Reconsider the closing quote as a possible key opener; escaped
@@ -1182,10 +1444,14 @@ fn next_quoted_sensitive_value(
         if !names.is_sensitive(&key) {
             continue;
         }
+        let equals = bytes[separator..]
+            .iter()
+            .take_while(|byte| **byte == b'=')
+            .count();
         let after_separator = if bytes[separator..].starts_with(b"=>") {
             separator + 2
         } else {
-            separator + 1
+            separator + equals.clamp(1, 3)
         };
         let value_start = consume_while(input, after_separator, |ch| ch.is_ascii_whitespace());
         let Some(first) = bytes.get(value_start) else {
@@ -1193,6 +1459,10 @@ fn next_quoted_sensitive_value(
         };
         let range = if matches!(first, b'"' | b'\'') {
             quoted_literal(input, value_start).unwrap_or(quoted_value_range(input, value_start))
+        } else if equals > 1 {
+            // `"token" == other` compares with something that is not a literal.
+            index = separator + equals;
+            continue;
         } else {
             // Consume a complete JSON value, including nested containers. On
             // malformed/truncated input the boundary is unknown, so redact
@@ -1242,12 +1512,12 @@ fn quoted_literal(input: &str, start: usize) -> Option<TextSecretRange> {
             .map_or_else(|| line_end(input, value), |at| value + at);
         return Some(TextSecretRange::new(value, end));
     }
-    let prefix = bytes[start..]
+    let letters = bytes[start..]
         .iter()
         .take(2)
         .take_while(|byte| matches!(byte.to_ascii_lowercase(), b'b' | b'f' | b'r' | b'u'))
         .count();
-    let quote_at = start + prefix;
+    let quote_at = start + letters;
     let quote = *bytes.get(quote_at)?;
     if !matches!(quote, b'"' | b'\'' | b'`') {
         return None;
@@ -1261,7 +1531,21 @@ fn quoted_literal(input: &str, start: usize) -> Option<TextSecretRange> {
             .map_or(input.len(), |at| value + at);
         return Some(TextSecretRange::new(value, end));
     }
-    Some(quoted_value_range(input, quote_at))
+    let range = quoted_value_range(input, quote_at);
+    // `b'ab'rest`: a password that starts like a literal, or two shell words
+    // joined, goes on after the quote. The opening quote goes with it, because
+    // it would otherwise pair with a later one.
+    let after = (range.value_end + 1).min(input.len());
+    let continues = next_char(input, after).is_some_and(|(_, ch)| {
+        ch.is_alphanumeric() || letters > 0 && !ch.is_whitespace() && !",;:.)]}\"'`".contains(ch)
+    });
+    if !continues {
+        return Some(range);
+    }
+    let end = consume_while(input, after, |ch| {
+        !ch.is_whitespace() && (letters > 0 || !",;)]}\"'`".contains(ch))
+    });
+    Some(TextSecretRange::new(start, end))
 }
 
 fn quoted_value_range(input: &str, start: usize) -> TextSecretRange {
@@ -1329,6 +1613,12 @@ fn line_before(input: &str, position: usize) -> &str {
     window
         .rfind('\n')
         .map_or(window, |newline| &window[newline + 1..])
+}
+
+/// Start of the line that holds `position`. A bare carriage return starts a
+/// line too, or a progress bar would be one endless line.
+fn line_start(input: &str, position: usize) -> usize {
+    input[..position].rfind(['\n', '\r']).map_or(0, |at| at + 1)
 }
 
 fn leading_spaces(line: &str) -> usize {

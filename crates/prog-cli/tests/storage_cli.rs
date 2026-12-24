@@ -560,3 +560,69 @@ fn observe_redacts_whole_texts_with_configured_names_and_says_so() {
     assert_eq!(lines[0]["text"], "first");
     assert_eq!(lines[lines.len() - 1]["text"], "last");
 }
+
+/// A test id can carry a parameter that is a secret. It reaches the store
+/// through the arguments, the runner's output, and the recorded selection.
+#[cfg(unix)]
+#[test]
+fn selections_and_families_never_store_a_credential_and_stay_comparable() {
+    use std::os::unix::fs::PermissionsExt;
+    let secret = format!("hunter2{}", "zz9Qx");
+    let tools = tempfile::tempdir().unwrap();
+    let pytest = tools.path().join("pytest");
+    // `$1` is the test id.
+    std::fs::write(
+        &pytest,
+        "#!/bin/sh\necho \"collected 1 item\"\necho \"FAILED $1 - assert 1 == 2\"\n\
+         echo \"===== 1 failed in 0.01s =====\"\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&pytest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let run = |extra: &[&str]| {
+        let id = format!("test_a.py::test_login[token={secret}]");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_prog"))
+            .args(["--dir", store.path().to_str().unwrap(), "run"])
+            .args(extra)
+            .args(["--", "pytest", &id])
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.path().display()))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains(&secret), "{text}");
+        text
+    };
+    let scope = format!("token={secret}");
+    let first = run(&[]);
+    assert!(
+        first.contains("test_a.py::test_login[token=[REDACTED:observed_text_secret]"),
+        "{first}"
+    );
+    let outputs = [
+        first,
+        run(&[]),
+        run(&["--selection-scope", &scope, "--selection-exhaustive"]),
+        run(&["--comparison-family", &scope]),
+    ];
+    assert!(!on_disk(store.path(), &secret));
+
+    let store = prog_core::Store::open(store.path()).unwrap();
+    let [first, second, scoped, family] = outputs.map(|output| {
+        let envelope: Value = serde_json::from_str(&output).unwrap();
+        let id = envelope["observation"]["observation_id"].as_str().unwrap();
+        store.get_observation(id).unwrap().unwrap()
+    });
+    let hidden = "token=[REDACTED:observed_text_secret]";
+    assert_eq!(scoped.selection.scopes, [hidden]);
+    assert_eq!(family.comparison_family.as_deref(), Some(hidden));
+
+    // The same command stays comparable with itself.
+    assert_eq!(first.selection.scopes, second.selection.scopes);
+    assert_eq!(first.invocation_fingerprint, second.invocation_fingerprint);
+    assert!(first.selection.exhaustive);
+
+    // Two different declared secrets look the same once redacted, so nothing
+    // may be proven from such a declaration.
+    assert!(!scoped.selection.exhaustive);
+    assert!(!family.selection.exhaustive);
+}

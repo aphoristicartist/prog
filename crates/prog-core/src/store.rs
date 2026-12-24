@@ -202,6 +202,9 @@ impl Store {
         let logs = dir.join("logs");
         // A directory that already exists may be the user's own (`--dir .`), so
         // its permissions stay. Everything below it that holds data is private.
+        for path in [&profiles, &cache, &logs] {
+            refuse_link(path)?;
+        }
         for path in [&dir, &profiles, &cache, &logs] {
             create_private_dir(path)?;
         }
@@ -317,6 +320,7 @@ impl Store {
             // The handle is only absent after `release`, so an external
             // operation has run and a plain retry could repeat its effects.
             let path = self.dir.join("cache/data.redb");
+            refuse_link(&path)?;
             let db = open_store_handle_with_policy(
                 || Database::create(&path),
                 self.reopen_attempts,
@@ -387,6 +391,7 @@ impl Store {
 
     fn keep_unsaved(&self, digest: &str, bytes: &[u8]) -> Result<PathBuf> {
         let dir = self.unsaved_dir();
+        refuse_link(&dir)?;
         create_private_dir(&dir)?;
         let path = dir.join(format!("{digest}.json"));
         write_private_atomically(&path, bytes)?;
@@ -396,19 +401,36 @@ impl Store {
     /// Remove results kept outside the database, or only those last written
     /// before `cutoff`.
     fn purge_unsaved(&self, cutoff: Option<DateTime<Utc>>) -> Result<()> {
-        let entries = match fs::read_dir(self.unsaved_dir()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let expired = match cutoff {
-                Some(cutoff) => DateTime::<Utc>::from(entry.metadata()?.modified()?) <= cutoff,
-                None => true,
-            };
-            if expired {
-                fs::remove_file(entry.path())?;
+        for entry in own_files(&self.unsaved_dir())? {
+            let is_kept_result = entry.file_name().to_str().is_some_and(|name| {
+                name.strip_suffix(".tmp")
+                    .unwrap_or(name)
+                    .strip_suffix(".json")
+                    .is_some_and(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            });
+            if !is_kept_result {
+                continue;
+            }
+            let removed = match cutoff {
+                Some(cutoff) => entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .map(|modified| DateTime::<Utc>::from(modified) <= cutoff),
+                None => Ok(true),
+            }
+            .and_then(|expired| {
+                if expired {
+                    fs::remove_file(entry.path())
+                } else {
+                    Ok(())
+                }
+            });
+            match removed {
+                // Another purge was faster.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
             }
         }
         Ok(())
@@ -503,6 +525,21 @@ impl Store {
         validate_observation_input(&input)?;
         let redaction = RedactionPolicy::default();
         let (redacted_extra, _) = redaction.apply_persistence(&Value::Object(input.extra));
+        let mut selection = input.selection;
+        for scope in &mut selection.scopes {
+            *scope = redaction.redact_text(scope).0;
+        }
+        let comparison_family = input.comparison_family.map(|family| {
+            let (safe, count) = redaction.redact_text(&family);
+            if count > 0 {
+                // Families that differ only in a secret now look the same.
+                selection.exhaustive = false;
+                selection
+                    .extra
+                    .remove(crate::SELECTION_EXCLUDES_SKIPPED_TESTS);
+            }
+            safe
+        });
         let mut record = ObservationRecord {
             schema: OBSERVATION_SCHEMA.to_string(),
             observation_id: format!("obs_{}", Uuid::new_v4().simple()),
@@ -511,8 +548,8 @@ impl Store {
             invocation_fingerprint: input.invocation_fingerprint,
             source_id: input.source_id,
             operation: input.operation,
-            comparison_family: input.comparison_family,
-            selection: input.selection,
+            comparison_family,
+            selection,
             captured_at: input.captured_at.unwrap_or_else(|| format_time(Utc::now())),
             duration_ms: input.duration_ms,
             status: input.status,
@@ -1407,8 +1444,11 @@ impl Store {
         }
         write.commit().map_err(CoreError::storage)?;
         drop(db);
-        self.purge_unsaved(None)?;
-        self.erased(summary)
+        // A file that cannot be removed must not keep the database from being
+        // erased, and must not be reported as removed either.
+        let unsaved = self.purge_unsaved(None);
+        let summary = self.erased(summary)?;
+        unsaved.map(|()| summary)
     }
 
     /// Finish an explicit purge: erase what it removed from the file.
@@ -1420,9 +1460,10 @@ impl Store {
     }
 
     pub fn purge_expired(&self, now: DateTime<Utc>) -> Result<PurgeSummary> {
-        self.purge_unsaved(now.checked_sub_signed(chrono::TimeDelta::days(1)))?;
+        let unsaved = self.purge_unsaved(now.checked_sub_signed(chrono::TimeDelta::days(1)));
         let summary = self.remove_expired(now)?;
-        self.erased(summary)
+        let summary = self.erased(summary)?;
+        unsaved.map(|()| summary)
     }
 
     fn remove_expired(&self, now: DateTime<Utc>) -> Result<PurgeSummary> {
@@ -2150,7 +2191,38 @@ fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The regular files directly inside `dir` that a cleanup may consider. A
+/// store can come from somewhere else (`./.prog` in a cloned repository), so
+/// a linked directory or file is never followed: it yields nothing. Callers
+/// must still check that a name is one prog gives.
+pub fn own_files(dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
+    if !fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir()) {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push(entry);
+        }
+    }
+    Ok(files)
+}
+
+/// Fail when `path` is a symbolic link. Opening it would create or change a
+/// file outside the store.
+fn refuse_link(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink()) {
+        return Err(CoreError::storage(format!(
+            "{} is a symbolic link, which prog does not follow; remove it, or point --dir at the real store",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn open_database_with_retry(path: &Path) -> Result<Database> {
+    refuse_link(path)?;
     open_store_handle_with_retry(|| Database::create(path))
 }
 
@@ -2226,6 +2298,7 @@ impl ProfileLock {
 
     fn acquire(path: &Path) -> Result<Self> {
         for _ in 0..Self::ATTEMPTS {
+            refuse_link(path)?;
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -2340,6 +2413,21 @@ mod tests {
             let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&path), 0o600);
             assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+
+        // Nothing is written through a link that leads out of the store.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let unsaved = store.unsaved_dir();
+            let aside = dir.path().join("aside");
+            fs::rename(&unsaved, &aside).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &unsaved).unwrap();
+            let error = store.put_payload(&payload).unwrap_err();
+            assert_eq!(error.envelope().error.saved_to, None);
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+            fs::remove_file(&unsaved).unwrap();
+            fs::rename(&aside, &unsaved).unwrap();
         }
 
         // Metadata-only captures have nothing they may write to disk.

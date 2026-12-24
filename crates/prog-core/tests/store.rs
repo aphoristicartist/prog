@@ -1079,3 +1079,126 @@ fn add_operation(current: Option<SourceProfile>, id: &str) -> SourceProfile {
     }
     profile
 }
+
+/// A store can come from somewhere else (`./.prog` in a cloned repository), so
+/// a link in it must never make prog write or delete outside it.
+#[cfg(unix)]
+mod links {
+    use std::{fs, os::unix::fs::symlink, path::Path};
+
+    use chrono::{TimeDelta, Utc};
+    use prog_core::{SourceProfile, Store};
+
+    /// The names prog gives to results it keeps outside the database.
+    fn kept_name(digit: char) -> String {
+        format!("{}.json", digit.to_string().repeat(64))
+    }
+
+    fn victims(dir: &Path) -> Vec<String> {
+        let names = vec!["notes.txt".to_string(), kept_name('a')];
+        for name in &names {
+            fs::write(dir.join(name), "keep me").unwrap();
+        }
+        names
+    }
+
+    #[test]
+    fn purge_does_not_follow_a_linked_directory() {
+        let outside = tempfile::tempdir().unwrap();
+        let names = victims(outside.path());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        symlink(outside.path(), dir.path().join("cache/unsaved")).unwrap();
+        store
+            .purge_expired(Utc::now() + TimeDelta::days(30))
+            .unwrap();
+        store.purge_all().unwrap();
+        for name in names {
+            assert!(outside.path().join(&name).exists(), "{name} was deleted");
+        }
+    }
+
+    #[test]
+    fn purge_removes_only_results_that_prog_kept() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("target"), "keep me").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let unsaved = dir.path().join("cache/unsaved");
+        fs::create_dir(&unsaved).unwrap();
+        victims(&unsaved);
+        fs::write(unsaved.join(format!("{}.tmp", kept_name('b'))), "half").unwrap();
+        fs::create_dir(unsaved.join(kept_name('c'))).unwrap();
+        symlink(outside.path().join("target"), unsaved.join(kept_name('d'))).unwrap();
+        store.purge_all().unwrap();
+        assert!(unsaved.join("notes.txt").exists());
+        assert!(!unsaved.join(kept_name('a')).exists());
+        assert!(!unsaved.join(format!("{}.tmp", kept_name('b'))).exists());
+        assert!(unsaved.join(kept_name('c')).is_dir());
+        assert_eq!(fs::read(outside.path().join("target")).unwrap(), b"keep me");
+    }
+
+    /// An entry that cannot be read must not stop the database from being
+    /// erased.
+    #[test]
+    fn purge_erases_the_database_when_kept_results_cannot_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        fs::write(dir.path().join("cache/unsaved"), "not a directory").unwrap();
+        store.purge_all().unwrap();
+    }
+
+    #[test]
+    fn a_linked_database_file_is_refused_and_its_target_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        let empty = outside.path().join("empty");
+        fs::write(&empty, "").unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o644)).unwrap();
+        for target in [empty.clone(), outside.path().join("missing")] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("cache")).unwrap();
+            symlink(&target, dir.path().join("cache/data.redb")).unwrap();
+            let Err(error) = Store::open(dir.path()) else {
+                panic!("a link was followed");
+            };
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+        }
+        assert_eq!(fs::read(&empty).unwrap(), b"");
+        let mode = fs::metadata(&empty).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert!(!outside.path().join("missing").exists());
+    }
+
+    #[test]
+    fn a_linked_store_directory_is_used_but_a_linked_part_of_it_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        for part in ["cache", "profiles", "logs"] {
+            let dir = tempfile::tempdir().unwrap();
+            symlink(outside.path(), dir.path().join(part)).unwrap();
+            let Err(error) = Store::open(dir.path()) else {
+                panic!("a link was followed");
+            };
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{part}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        symlink(outside.path(), dir.path().join("store")).unwrap();
+        Store::open(dir.path().join("store")).unwrap();
+        assert!(outside.path().join("cache/data.redb").exists());
+    }
+
+    #[test]
+    fn a_linked_profile_lock_creates_nothing_outside_the_store() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("missing");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        symlink(&target, dir.path().join("profiles/demo.lock")).unwrap();
+        let profile: SourceProfile =
+            serde_json::from_str(include_str!("fixtures/cli_source_profile.json")).unwrap();
+        let result = store.update_profile("demo", |_| profile.clone());
+        assert!(result.is_err());
+        assert!(!target.exists());
+    }
+}

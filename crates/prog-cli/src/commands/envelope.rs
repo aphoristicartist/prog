@@ -196,18 +196,26 @@ pub(crate) fn source_kind_provider(kind: prog_core::SourceKind) -> String {
     .to_string()
 }
 
+/// The selection a caller declares. Scopes that differ only in a secret look
+/// the same once it is redacted, so such a selection proves no absence.
 pub(crate) fn selection_coverage(scopes: &[String], exhaustive: bool) -> SelectionCoverage {
+    let redaction = RedactionPolicy::default();
+    let mut hidden = 0;
     let scopes = scopes
         .iter()
         .map(|scope| scope.trim())
         .filter(|scope| !scope.is_empty())
-        .map(ToOwned::to_owned)
+        .map(|scope| {
+            let (scope, count) = redaction.redact_text(scope);
+            hidden += count;
+            scope
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     SelectionCoverage {
         scopes,
-        exhaustive,
+        exhaustive: exhaustive && hidden == 0,
         extra: Extra::new(),
     }
 }

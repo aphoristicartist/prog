@@ -53,7 +53,11 @@ pub(crate) fn append(store_dir: &Path, host: &str, event: &str, fields: Value) {
     }
     let now = Utc::now();
     let path = dir.join(format!("{:04}-{:02}.jsonl", now.year(), now.month()));
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() >= MAX_LOG_FILE_BYTES) {
+    // A linked directory or file could lead out of the store.
+    if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink())
+        || fs::symlink_metadata(&path)
+            .is_ok_and(|meta| !meta.is_file() || meta.len() >= MAX_LOG_FILE_BYTES)
+    {
         return;
     }
     let mut entry = Map::new();
@@ -79,10 +83,10 @@ pub(crate) fn append(store_dir: &Path, host: &str, event: &str, fields: Value) {
 
 /// Remove month files older than the retention window.
 fn prune(dir: &Path, current_month_index: i32) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = prog_core::own_files(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         let name = entry.file_name();
         let Some(index) = name.to_str().and_then(month_index) else {
             continue;
@@ -188,11 +192,11 @@ fn log_stores(args: &HarnessLogArgs) -> Result<Vec<PathBuf>> {
 }
 
 fn read_entries(dir: &Path, since: chrono::DateTime<Utc>) -> Vec<Value> {
-    let Ok(files) = fs::read_dir(dir) else {
+    let Ok(files) = prog_core::own_files(dir) else {
         return Vec::new();
     };
     let mut entries = Vec::new();
-    for file in files.flatten() {
+    for file in files {
         if file.file_name().to_str().and_then(month_index).is_none() {
             continue;
         }
@@ -375,6 +379,34 @@ mod tests {
             .collect::<Vec<_>>();
         left.sort();
         assert_eq!(left, ["2026-09.jsonl", "2026-11.jsonl", "keep.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_never_written_or_pruned_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let old = outside.path().join("2001-01.jsonl");
+        fs::write(&old, "keep me").unwrap();
+
+        let store = tempfile::tempdir().unwrap();
+        symlink(outside.path(), store.path().join(HARNESS_LOG_DIR)).unwrap();
+        append(store.path(), "claude-code", "stop", json!({}));
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+        prune(&store.path().join(HARNESS_LOG_DIR), 2026 * 12);
+        assert_eq!(fs::read(&old).unwrap(), b"keep me");
+
+        let store = tempfile::tempdir().unwrap();
+        let dir = store.path().join(HARNESS_LOG_DIR);
+        fs::create_dir(&dir).unwrap();
+        // This month and the next, in case the month ends during the test.
+        let now = Utc::now();
+        for time in [now, now + Duration::days(1)] {
+            let name = format!("{:04}-{:02}.jsonl", time.year(), time.month());
+            let _ = symlink(&old, dir.join(name));
+        }
+        append(store.path(), "claude-code", "stop", json!({}));
+        assert_eq!(fs::read(&old).unwrap(), b"keep me");
     }
 
     #[test]
