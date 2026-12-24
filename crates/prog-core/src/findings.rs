@@ -12,9 +12,9 @@ use crate::{
     Extra, Finding, FindingCommandHints, INSPECT_SCHEMA, InspectResponse, LineRange,
     RedactionState, Result, SourceSpan, SourceSpanExactness,
     absence::{
-        affirms, counts_failures, is_absent_value, is_failure_setting_key, is_metric_key,
-        is_negated, is_passing_test_line, names_a_facility, states_absence_after,
-        states_zero_after,
+        affirms, counts_failures, is_absent_value, is_failed_test_line, is_failure_setting_key,
+        is_metric_key, is_negated, is_passing_test_line, names_a_facility, states_absence_after,
+        states_zero_after, window_before,
     },
     pointer,
     report::incomplete_report,
@@ -355,6 +355,7 @@ pub fn scan_findings(payload: &Value, options: &FindingOptions) -> Result<Findin
 
     let mut scanner = Scanner::new(options);
     scanner.passing_case_lines = junit_passing_case_lines(payload);
+    scanner.is_junit_report = payload.as_object().is_some_and(is_junit_report);
     scanner.run_signals(scoped, scope_path);
     // Whether a value is part of a SARIF log shows only at its root.
     match payload.as_object().and_then(sarif_runs) {
@@ -1441,6 +1442,7 @@ struct Scanner<'a, 'o> {
     gaps: ScanGaps,
     /// See [`junit_passing_case_lines`].
     passing_case_lines: HashMap<usize, bool>,
+    is_junit_report: bool,
 }
 
 impl<'a, 'o> Scanner<'a, 'o> {
@@ -1452,6 +1454,7 @@ impl<'a, 'o> Scanner<'a, 'o> {
             visited: 0,
             gaps: ScanGaps::default(),
             passing_case_lines: HashMap::new(),
+            is_junit_report: false,
         }
     }
 
@@ -1646,7 +1649,10 @@ impl<'a, 'o> Scanner<'a, 'o> {
                     source: "generic.object.severity",
                 },
             );
+        } else if let Some(signal) = outcome_signal(map, path) {
+            self.push(path, Evidence::Value(value), signal);
         }
+        let names_a_passed_test = is_passed_jest_assertion(map);
         let windows_are_copies = keeps_full_text(map);
         let run_payload = map.get("format").and_then(Value::as_str) == Some("run");
         for (key, child) in map {
@@ -1665,6 +1671,12 @@ impl<'a, 'o> Scanner<'a, 'o> {
             // `warnings` already; the program did not print them.
             if key == "warnings"
                 && map.get("schema").and_then(Value::as_str) == Some("prog.coding_provider")
+            {
+                continue;
+            }
+            // What a test is called says nothing about its result.
+            if names_a_passed_test
+                && matches!(key.as_str(), "title" | "fullName" | "ancestorTitles")
             {
                 continue;
             }
@@ -1758,7 +1770,10 @@ impl<'a, 'o> Scanner<'a, 'o> {
                 return;
             }
         }
-        if is_name_path(path) && !text.contains(char::is_whitespace) {
+        if is_name_path(path)
+            && (!text.contains(char::is_whitespace)
+                || (self.is_junit_report && path.starts_with("/testcases/")))
+        {
             // The name of a test or file says what it is about, not what
             // happened to it: `returns_error_when_login_failed`.
             return;
@@ -2158,9 +2173,81 @@ fn object_reports_failure(map: &Map<String, Value>) -> bool {
         .is_some_and(|value| {
             matches!(
                 value.as_str(),
-                "error" | "failed" | "failure" | "critical" | "fatal"
+                "error" | "err" | "failed" | "failure" | "critical" | "fatal"
             )
         })
+}
+
+/// A failure that an object states in the fixed form of a known format: a
+/// numeric log level, a test event, or the outcome of a request or CI job.
+fn outcome_signal(map: &Map<String, Value>, path: &str) -> Option<Signal> {
+    let text = |key: &str| map.get(key).and_then(Value::as_str);
+    let number = |key: &str| map.get(key).and_then(Value::as_u64);
+    let log = |is_fatal: bool, reason: &'static str| Signal {
+        kind: if is_fatal { "log_fatal" } else { "log_error" },
+        confidence: if is_fatal { 0.82 } else { 0.72 },
+        reason,
+        title: if is_fatal { "log fatal" } else { "log error" },
+        severity: Some(if is_fatal { "fatal" } else { "error" }),
+        source: "generic.object.level",
+    };
+    // pino and bunyan. Other documents have numeric levels too.
+    let is_log_record = text("msg").is_some()
+        || (map.contains_key("time") && (map.contains_key("pid") || map.contains_key("hostname")));
+    if let Some(level @ (50 | 60)) = number("level")
+        && is_log_record
+    {
+        return Some(log(
+            level == 60,
+            "log record has the numeric level 50 (error) or 60 (fatal)",
+        ));
+    }
+    // OpenTelemetry: 17 to 20 are ERROR, 21 to 24 are FATAL. A severity text
+    // next to the number is reported at its own path.
+    if let Some(severity @ 17..=24) = number("severityNumber").or(number("severity_number"))
+        && !["severityText", "severity_text"]
+            .iter()
+            .any(|key| text(key).is_some_and(|level| string_signal(level).is_some()))
+    {
+        return Some(log(
+            severity > 20,
+            "OpenTelemetry severity number is 17 (error) or higher",
+        ));
+    }
+    if text("Action") == Some("fail") && (text("Package").is_some() || text("Test").is_some()) {
+        return Some(Signal {
+            kind: "test_failure",
+            confidence: 0.8,
+            reason: "go test event reports a failed test or package",
+            title: "failed test",
+            severity: Some("error"),
+            source: "generic.object.outcome",
+        });
+    }
+    let is_unsuccessful = ["success", "ok"]
+        .iter()
+        .any(|key| map.get(*key) == Some(&Value::Bool(false)));
+    // prog reports the exit of its own command as `nonzero_exit`, and a field
+    // that names the error is the better evidence.
+    let is_reported_elsewhere = path.ends_with("/command")
+        || map.iter().any(|(key, child)| {
+            key_signal(key, child).is_some_and(|signal| signal.severity == Some("error"))
+        });
+    (text("conclusion") == Some("failure") || (is_unsuccessful && !is_reported_elsewhere))
+        .then_some(Signal {
+            kind: "diagnostic",
+            confidence: 0.66,
+            reason: "object states that the operation did not succeed",
+            title: "unsuccessful result",
+            severity: Some("error"),
+            source: "generic.object.outcome",
+        })
+}
+
+/// An entry of `assertionResults` in Jest's or Vitest's JSON report.
+fn is_passed_jest_assertion(map: &Map<String, Value>) -> bool {
+    map.get("status").and_then(Value::as_str) == Some("passed")
+        && (map.contains_key("ancestorTitles") || map.contains_key("fullName"))
 }
 
 fn key_signal(key: &str, value: &Value) -> Option<Signal> {
@@ -2309,6 +2396,15 @@ fn string_signal(text: &str) -> Option<Signal> {
             confidence: 0.74,
             reason: "string references a failing test",
             title: "failing test",
+            severity: Some("error"),
+            source: "generic.string_pattern",
+        })
+    } else if text.lines().any(is_failed_test_line) {
+        Some(Signal {
+            kind: "test_failure",
+            confidence: 0.8,
+            reason: "string contains the result line of a failed test",
+            title: "failed test",
             severity: Some("error"),
             source: "generic.string_pattern",
         })
@@ -2617,7 +2713,7 @@ fn is_name_path(path: &str) -> bool {
 /// label's occurrences, not the text's numbers, so large logs stay linear.
 fn has_positive_counted_label(normalized: &str, label: &str) -> bool {
     normalized.match_indices(label).any(|(position, _)| {
-        normalized[..position]
+        window_before(&normalized[..position])
             .split_whitespace()
             .next_back()
             .and_then(|word| word.parse::<u64>().ok())
@@ -2641,7 +2737,7 @@ fn contains_failure_word(text: &str) -> bool {
         let (before, after) = (&lower[..position], &lower[position + term.len()..]);
         !before.ends_with(joins)
             && !after.starts_with(joins)
-            && !is_negated(&last_chars(before, 160).replace(['_', '-'], " "))
+            && !is_negated(&window_before(before).replace(['_', '-'], " "))
             && !states_absence_after(after)
     })
 }
@@ -2755,11 +2851,12 @@ fn names_an_error_type(text: &str) -> bool {
             .rev()
             .find(|(_, character)| !character.is_alphanumeric() && !matches!(character, '.' | '_'))
             .map_or(0, |(index, character)| index + character.len_utf8());
-        let after = text[position + term.len() - 1..].to_ascii_lowercase();
+        // Only a zero matters here, so the case of the text does not.
+        let after = &text[position + term.len() - 1..];
         before.ends_with(|character: char| character.is_ascii_lowercase())
             && before[start..].contains(|character: char| character.is_ascii_uppercase())
-            && !is_negated(&last_chars(&before[..start], 160).to_ascii_lowercase())
-            && !states_zero_after(&after)
+            && !is_negated(&window_before(&before[..start]).to_ascii_lowercase())
+            && !states_zero_after(after)
     })
 }
 
@@ -2771,17 +2868,6 @@ fn is_build_tool_failure(normalized: &str) -> bool {
             || line.starts_with("npm error ")
             || (line.contains("make") && line.contains(": *** ") && !line.contains("(ignored)"))
     })
-}
-
-/// The end of `text`. Negation looks at a few words, and copying everything
-/// before each match would make long texts quadratic.
-fn last_chars(text: &str, count: usize) -> &str {
-    let start = text
-        .char_indices()
-        .rev()
-        .nth(count)
-        .map_or(0, |(index, _)| index);
-    &text[start..]
 }
 
 /// `text` without the lines that report a passing test.
@@ -2819,9 +2905,9 @@ fn contains_warning(normalized: &str) -> bool {
 
 fn has_explicit_log_error_line(text: &str) -> bool {
     has_explicit_log_line(text, &["error"], &["ERROR"])
-        || text
-            .lines()
-            .any(|line| structured_level(line).is_some_and(|level| level == "error"))
+        || text.lines().any(|line| {
+            structured_level(line).is_some_and(|level| matches!(level.as_str(), "error" | "err"))
+        })
 }
 
 /// A CRITICAL level, a structured fatal level, or a process that crashed.
@@ -2907,18 +2993,21 @@ fn has_explicit_log_line(text: &str, words: &[&str], tokens: &[&str]) -> bool {
 /// whitespace-separated token: `[ERROR]` and `ERROR:`, but not `ERROR_COUNT`.
 /// Markup around it does not belong to the token: `<system-err>FATAL: …`.
 fn is_level_token(line: &str, position: usize, length: usize) -> bool {
-    let before = line[..position]
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or_default();
+    let (before, after) = (&line[..position], &line[position + length..]);
     let follows_markup = before.ends_with("<![CDATA[")
         || (before.ends_with('>') && !before.ends_with("->") && !before.ends_with("=>"));
-    let after = line[position + length..]
-        .split(|character: char| character.is_whitespace() || character == '<')
-        .next()
-        .unwrap_or_default();
-    (follows_markup || !before.contains(|character: char| character.is_ascii_alphabetic()))
-        && !after.contains(|character: char| character.is_ascii_alphabetic())
+    // Both scans stop at the first letter, so a line without spaces is read once
+    // and not once for each level in it.
+    let continues_a_word = before
+        .chars()
+        .rev()
+        .take_while(|character| !character.is_whitespace())
+        .any(|character| character.is_ascii_alphabetic());
+    let is_continued = after
+        .chars()
+        .take_while(|character| !character.is_whitespace() && *character != '<')
+        .any(|character| character.is_ascii_alphabetic());
+    (follows_markup || !continues_a_word) && !is_continued
 }
 
 /// True when `label` (`"passing"`/`"failing"`) is preceded by a decimal count,

@@ -62,12 +62,19 @@ artifact acquisition stage. Expanded recipe argv records these limits.
 
 `prog observe` selects one parser from a deterministic parser/indexer registry.
 The current registry recognizes JSON, SARIF, NDJSON, JUnit XML, basic HTML,
-unified diff, and bounded text fallback artifacts.
+unified diff, tables (CSV, TSV, Markdown, aligned columns), and bounded text
+fallback artifacts.
 
 Without `--mime`, the format comes from the extension where that is
 unambiguous (`.ndjson`, `.jsonl`, `.sarif`, `.diff`, `.patch`), else from the
 content: a JSON document, two or more JSON lines, or an XML prologue. `--mime`
-always wins.
+always wins. A UTF-8 byte order mark is ignored, and colour codes do not make
+output binary.
+
+Without `--mime`, text is read as a table only when every row has as many cells
+as the header. Anything else, such as a log with commas in its messages, stays
+text. With `--mime text/csv`, `text/tab-separated-values`, or `text/markdown`, a
+row that does not fit keeps all its cells, and a warning says so.
 
 The selected parser is reported under `observation.parser`:
 
@@ -177,7 +184,9 @@ A case that failed first and passed on a retry carries `flaky: true`.
 when the totals it declares disagree with the cases it lists.
 
 Diffs list `files` with their `hunks`, with or without `diff --git` lines;
-`old_path` and `new_path` come from the `---` and `+++` lines.
+`old_path` and `new_path` come from the `---` and `+++` lines. When a hunk does not
+have as many lines as its header states, the diff was cut off or edited: a
+warning names the line, and `lossy` is `true`.
 
 ## Text
 

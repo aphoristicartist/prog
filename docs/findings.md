@@ -91,17 +91,17 @@ diagnostic is never double-counted as a generic compile error.
 | `rust_panic` | string / failure_sections | `panicked at` |
 | `python_traceback` | failure_sections | `Traceback (most recent call last)` inside a run failure section |
 | `stack_trace` | string | a traceback marker in arbitrary text |
-| `test_failure` | string / failure_sections / field | `AssertionError` / `assertion failed`, or a `failure` field |
+| `test_failure` | string / failure_sections / field / object | `AssertionError` / `assertion failed`, a `failure` field, Go's `--- FAIL:` line or `"Action": "fail"` event, or a TAP `not ok` line without `# TODO` or `# SKIP` |
 | `test_name` | string / failure_sections | a failing test: pytest nodeid with `FAILED`, cargo result line (`test foo ... FAILED`), `1 failing` |
 | `test_reference` | string | names a test without evidence that it failed; severity `info` |
-| `log_fatal` | string | a FATAL, PANIC, or CRITICAL log line, a structured `level=fatal`, or a crash marker (segmentation fault, core dumped, kernel panic, a fatal signal) |
-| `log_error` | string | an ERROR log line or a structured level (`level=error`, `"severity": "ERROR"`) |
+| `log_fatal` | string / object | a FATAL, PANIC, or CRITICAL log line, a structured `level=fatal`, or a crash marker (segmentation fault, core dumped, kernel panic, a fatal signal), or a numeric level: 60 in pino and bunyan records, `severityNumber` 21 and above in OpenTelemetry |
+| `log_error` | string / object | an ERROR log line, a structured level (`level=error`, `"severity": "ERROR"`), or a numeric level: 50 in pino and bunyan records, `severityNumber` 17 to 20 in OpenTelemetry |
 | `error_metric` | field | a nonzero error count or rate; severity `info`, because a rate alone does not show a failure |
 | `exception` | string / failure_sections / field | generic exception marker or field, or a typed error such as `ValueError: …` |
 | `stderr_error` | string / failure_sections | generic `error:` / `failed` text, a nonzero count (`2 errors`, `failures: 3`), or a failed `make` or `npm` step |
 | `diff_hunk` | string / field | unified-diff markers (`diff --git`, `@@ ... @@`, `+++ `/`--- ` headers); severity `None` — diffs are evidence to review, not errors |
 | `generic_error_field` | field | an `error`/`errors` field |
-| `diagnostic` | object severity / field | object `severity`/`level`/`status` is `error`/`failed`/`failure`/`critical`/`fatal`, or a `diagnostic` field |
+| `diagnostic` | object severity / field | object `severity`/`level`/`status` is `error`/`err`/`failed`/`failure`/`critical`/`fatal`, `success` or `ok` is `false` and no field names the error, a GitHub `conclusion` is `failure`, or a `diagnostic` field |
 | `warning` | string / field | `warning:` text or a `warning` field |
 
 ### What is not a finding
@@ -113,7 +113,8 @@ diagnostic is never double-counted as a generic compile error.
   `java.lang.RuntimeException: null`, `tests passed but teardown failed`.
 - **Names.** A passing test called `reports_error_when_login_failed`, an `error
   handler`, and settings such as `on_failure` or `continue-on-error` contain
-  failure words without reporting a failure.
+  failure words without reporting a failure. The names in a JUnit report, and
+  those of passed tests in Jest's JSON report, are never findings.
 - **prog's own notes.** Parser advice under `/provider/warnings` is already in
   the response's `warnings`.
 

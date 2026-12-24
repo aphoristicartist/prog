@@ -91,8 +91,8 @@ use commands::{
     route::route_command,
     run::{RunProcessStatus, child_exit_code, redact_run_argv, run_command},
     select::{
-        collection_search_root, coverage_cursor, envelope_covered_extra, select_cursor,
-        visible_items,
+        collection_search_root, coverage_cursor, envelope_covered_extra, record_select_event,
+        select_cursor, visible_items,
     },
     session::{
         bound_readiness_report, bound_session_trail, declare_recipe_obligation, readiness_report,
@@ -178,6 +178,18 @@ impl InvocationContext {
         self.disclosure
             .effective_bytes
             .saturating_sub(BUDGET_METADATA_RESERVE_BYTES)
+    }
+
+    /// State an envelope that is too large in terms of the whole response,
+    /// which is what `--budget-bytes` limits.
+    pub(crate) fn with_response_overhead(&self, error: CoreError) -> CoreError {
+        match error {
+            CoreError::BudgetTooSmall { minimum_bytes, .. } => CoreError::BudgetTooSmall {
+                requested_bytes: self.disclosure.effective_bytes,
+                minimum_bytes: minimum_bytes + BUDGET_METADATA_RESERVE_BYTES,
+            },
+            error => error,
+        }
     }
 
     /// Apply a profile-owned disclosure ceiling only when no higher-precedence
@@ -578,8 +590,9 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         }
         Command::Select(args) => {
             let store = open_store(&cli.dir, ctx)?;
-            let response = select_cursor(&store, args, ctx)?;
+            let (response, result) = select_cursor(&store, args, ctx)?;
             write_success(&response, cli.pretty, ctx)?;
+            record_select_event(&store, &args.cursor, &response.path, &result);
             Ok(ExitCode::SUCCESS)
         }
         Command::Coverage(args) => {
@@ -1067,21 +1080,23 @@ fn halve_to_zero(value: usize) -> usize {
 }
 
 fn write_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> ExitCode {
-    let rendered = serde_json::to_value(error.envelope())
-        .map_err(CoreError::from)
-        .and_then(|value| render_budgeted_json(value, pretty, ctx));
-    match rendered {
+    match render_error(error, pretty, ctx) {
         Ok(json) => {
             let _ = print_response(&json);
             ExitCode::FAILURE
         }
-        Err(_) => {
+        Err(error) => {
             let budget = ctx.disclosure.clone();
+            let minimum = match error {
+                CoreError::BudgetTooSmall { minimum_bytes, .. } => minimum_bytes,
+                _ => MIN_DISCLOSURE_BUDGET_BYTES,
+            }
+            .max(MIN_DISCLOSURE_BUDGET_BYTES);
             let fallback = json!({
                 "error": {
                     "kind": "budget_too_small",
                     "message": format!("response cannot fit in {} bytes", budget.effective_bytes),
-                    "hint": format!("Raise --budget-bytes to at least {MIN_DISCLOSURE_BUDGET_BYTES}."),
+                    "hint": format!("Raise --budget-bytes to at least {minimum}."),
                     "retryable": false
                 }
             });
@@ -1092,6 +1107,28 @@ fn write_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> Exit
             ExitCode::FAILURE
         }
     }
+}
+
+/// An error that fits the budget. Errors quote the input that caused them, so a
+/// long one is cut: what went wrong matters more than the whole quote.
+fn render_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> Result<String> {
+    let mut value = serde_json::to_value(error.envelope())?;
+    let mut rendered = render_budgeted_json(value.clone(), pretty, ctx);
+    for limit in [2_000, 400, 100] {
+        if rendered.is_ok() {
+            break;
+        }
+        for field in ["message", "hint"] {
+            if let Some(Value::String(text)) = value["error"].get_mut(field)
+                && let Some((cut, _)) = text.char_indices().nth(limit)
+            {
+                text.truncate(cut);
+                text.push_str("...");
+            }
+        }
+        rendered = render_budgeted_json(value.clone(), pretty, ctx);
+    }
+    rendered
 }
 
 fn render_budgeted_json(mut value: Value, pretty: bool, ctx: &InvocationContext) -> Result<String> {

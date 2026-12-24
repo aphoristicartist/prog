@@ -358,7 +358,7 @@ fn detect_sarif_observation(bytes: &[u8], mime: &str) -> Option<ParserMatch> {
     if !normalized_mime.contains("sarif") && !normalized_mime.contains("json") {
         return None;
     }
-    let value = serde_json::from_slice::<Value>(bytes).ok()?;
+    let value = serde_json::from_slice::<Value>(without_bom(bytes)).ok()?;
     if value.get("runs").and_then(Value::as_array).is_some()
         && value.get("version").and_then(Value::as_str).is_some()
     {
@@ -411,10 +411,11 @@ fn parse_json_observation(
     mime: &str,
     matched: ParserMatch,
 ) -> Result<NormalizedObservation> {
-    let payload = serde_json::from_slice(bytes).map_err(|error| CoreError::BadArgs {
-        operation: "observe".to_string(),
-        reason: format!("input with mime '{mime}' must be valid JSON: {error}"),
-    })?;
+    let payload =
+        serde_json::from_slice(without_bom(bytes)).map_err(|error| CoreError::BadArgs {
+            operation: "observe".to_string(),
+            reason: format!("input with mime '{mime}' must be valid JSON: {error}"),
+        })?;
     Ok(NormalizedObservation {
         kind: "json".to_string(),
         payload,
@@ -437,7 +438,7 @@ fn parse_ndjson_observation(
     _mime: &str,
     matched: ParserMatch,
 ) -> Result<NormalizedObservation> {
-    let text = std::str::from_utf8(bytes).map_err(|error| CoreError::BadArgs {
+    let text = std::str::from_utf8(without_bom(bytes)).map_err(|error| CoreError::BadArgs {
         operation: "observe".to_string(),
         reason: format!("NDJSON input must be valid UTF-8: {error}"),
     })?;
@@ -594,8 +595,17 @@ fn parse_diff_observation(
 ) -> Result<NormalizedObservation> {
     let (text, mut warnings, utf8_valid) = decode_text(bytes);
     let mut payload = text_payload(&text, bytes.len(), utf8_valid, "unified_diff");
-    let files = markup::parse_diff_files(&text);
+    let markup::ParsedDiff {
+        files,
+        miscounted_hunks,
+    } = markup::parse_diff_files(&text);
     let unparsed = files.is_empty() && !text.trim().is_empty();
+    if let Some(line) = miscounted_hunks.first() {
+        warnings.push(format!(
+            "{} hunk(s) do not have as many lines as their header states, first at line {line}; the diff was cut off or edited, so changes may be missing",
+            miscounted_hunks.len()
+        ));
+    }
     if unparsed {
         warnings.push("no file headers were recognized in this diff; read /lines".to_string());
     }
@@ -607,7 +617,7 @@ fn parse_diff_observation(
             id: "unified_diff",
             label: "Unified diff",
             confidence: matched.confidence,
-            lossy: unparsed,
+            lossy: unparsed || !miscounted_hunks.is_empty(),
             fallback: false,
             reason: matched.reason,
             path_semantics: "json pointer over diff files and /lines",
@@ -665,8 +675,13 @@ fn parse_table_observation(
     });
     if table.lossy {
         warnings.push(format!(
-            "table parsed as {} with a lossy structural assumption; cells are original strings",
-            table.format.id()
+            "table parsed as {}, but {}; cells are original strings",
+            table.format.id(),
+            if table.format == prog_core::table::TableFormat::Aligned {
+                "its columns are a guess from the spacing"
+            } else {
+                "some rows do not fit the header, or a quote is not closed: missing cells are empty and extra cells are kept"
+            }
         ));
     }
     Ok(NormalizedObservation {
@@ -769,7 +784,13 @@ fn parser_metadata(parser: &ObservationParserInfo) -> Value {
     })
 }
 
+/// A byte order mark says how a file is encoded; it is not content.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
 fn decode_text(bytes: &[u8]) -> (String, Vec<String>, bool) {
+    let bytes = without_bom(bytes);
     match std::str::from_utf8(bytes) {
         Ok(text) => (text.to_string(), Vec::new(), true),
         Err(_) => (
@@ -814,10 +835,7 @@ pub(crate) fn sniff_mime_from_bytes(bytes: &[u8]) -> &'static str {
         .iter()
         .position(|byte| !byte.is_ascii_whitespace())
         .unwrap_or(bytes.len());
-    // A byte order mark is not content.
-    let body = bytes[start..]
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(&bytes[start..]);
+    let body = without_bom(&bytes[start..]);
     match body.first() {
         Some(b'{' | b'[') if starts_with_two_json_lines(body) => "application/x-ndjson",
         Some(b'{' | b'[') => "application/json",
@@ -853,9 +871,10 @@ fn is_binaryish(bytes: &[u8]) -> bool {
     if bytes.contains(&0) {
         return true;
     }
+    // Escape bytes colour the output of test runners.
     let suspicious = bytes
         .iter()
-        .filter(|byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t'))
+        .filter(|byte| byte.is_ascii_control() && !matches!(byte, b'\n' | b'\r' | b'\t' | b'\x1b'))
         .count();
     suspicious.saturating_mul(10) > bytes.len()
 }

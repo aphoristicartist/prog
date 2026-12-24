@@ -103,6 +103,7 @@ pub fn search_payload_with_lens(
         too_deep_at: None,
         matched: 0,
         found: Vec::new(),
+        scalars: EqualScalars::new(payload, options),
     };
     traversal.visit(target, scope_path, None, 0);
     traversal.keep_best();
@@ -144,6 +145,18 @@ pub fn search_payload_with_lens(
         });
     }
     let mut warnings = gaps;
+    if traversal.matched == 0
+        && let Some(EqualScalars {
+            query,
+            count,
+            first: Some(path),
+            ..
+        }) = &traversal.scalars
+    {
+        warnings.push(format!(
+            "search reads text, keys, and paths; {count} number or boolean value(s) equal '{query}', first at '{path}'; `prog select --where` compares such values"
+        ));
+    }
     if traversal.matched > hits.len() {
         warnings.push(matches_left_out(hits.len(), traversal.matched));
     }
@@ -311,6 +324,54 @@ struct SearchTraversal<'a> {
     /// Every match, including the ones not kept in `found`.
     matched: usize,
     found: Vec<Found<'a>>,
+    scalars: Option<EqualScalars>,
+}
+
+/// Numbers and booleans that equal the query. They are not matches, but an
+/// empty result must not read as if the value were absent.
+#[derive(Debug)]
+struct EqualScalars {
+    query: String,
+    /// Whether the payload is a capture that prog wrapped. Its line numbers and
+    /// counts are prog's own; the tool's values are below these paths.
+    is_wrapped: bool,
+    count: usize,
+    first: Option<String>,
+}
+
+impl EqualScalars {
+    fn new(payload: &Value, options: &SearchOptions) -> Option<Self> {
+        let query = options.query.as_deref()?.trim();
+        let is_scalar = matches!(
+            serde_json::from_str(&query.to_ascii_lowercase()),
+            Ok(Value::Number(_) | Value::Bool(_))
+        );
+        (is_scalar && !options.regex).then(|| Self {
+            query: query.to_string(),
+            is_wrapped: payload.get("format").is_some_and(Value::is_string)
+                && ["byte_count", "command", "stdout"]
+                    .iter()
+                    .any(|key| payload.get(*key).is_some()),
+            count: 0,
+            first: None,
+        })
+    }
+
+    fn visit(&mut self, value: &Value, path: &str) {
+        let equals = match value {
+            Value::Number(number) => number.to_string().eq_ignore_ascii_case(&self.query),
+            Value::Bool(value) => value.to_string().eq_ignore_ascii_case(&self.query),
+            _ => false,
+        };
+        let is_captured = !self.is_wrapped
+            || ["/records/", "/stdout/json", "/stderr/json"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+        if equals && is_captured {
+            self.count += 1;
+            self.first.get_or_insert_with(|| path.to_string());
+        }
+    }
 }
 
 impl<'a> SearchTraversal<'a> {
@@ -331,6 +392,9 @@ impl<'a> SearchTraversal<'a> {
         }
         if !self.count(path) {
             return;
+        }
+        if let Some(scalars) = &mut self.scalars {
+            scalars.visit(value, path);
         }
         let semantic = self.semantic.remove(path).unwrap_or_default();
         match &self.kind {

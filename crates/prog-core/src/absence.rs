@@ -85,6 +85,29 @@ const FACILITIES: &[&str] = &[
     "pages",
 ];
 
+/// How much text around a failure term these rules read. Minified output is one
+/// line without a space, and reading all of it for each term would make large
+/// captures quadratic.
+const WINDOW: usize = 256;
+
+/// The end of `text`, up to [`WINDOW`] bytes.
+pub(crate) fn window_before(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(WINDOW);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// The beginning of `text`, up to [`WINDOW`] bytes.
+pub(crate) fn window_after(text: &str) -> &str {
+    let mut end = text.len().min(WINDOW);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Whether the text after `error` names a part of the program. `error: handler
 /// crashed` has a separator and is a message.
 pub(crate) fn names_a_facility(after: &str) -> bool {
@@ -105,15 +128,19 @@ const ABSENT_WORDS: &[&str] = &[
 pub(crate) fn affirms(text: &str, term: &str) -> bool {
     text.match_indices(term).any(|(position, _)| {
         let is_word = |character: char| character.is_alphanumeric() || character == '.';
-        let start = text[..position]
-            .char_indices()
-            .rev()
-            .find(|(_, character)| !is_word(*character))
-            .map_or(0, |(index, character)| index + character.len_utf8());
-        let after_term = &text[position + term.len()..];
-        let end = after_term
-            .find(|character: char| !character.is_alphanumeric())
-            .map_or(text.len(), |offset| position + term.len() + offset);
+        let before = window_before(&text[..position]);
+        let start = position - before.len()
+            + before
+                .char_indices()
+                .rev()
+                .find(|(_, character)| !is_word(*character))
+                .map_or(0, |(index, character)| index + character.len_utf8());
+        let after_term = window_after(&text[position + term.len()..]);
+        let end = position
+            + term.len()
+            + after_term
+                .find(|character: char| !character.is_alphanumeric())
+                .unwrap_or(after_term.len());
         let after = &text[end..];
         // `NullPointerException: null` is an exception without a message. Only
         // a count can say that a named type did not occur.
@@ -126,7 +153,7 @@ pub(crate) fn affirms(text: &str, term: &str) -> bool {
         !text[position..end].starts_with("exceptional")
             && !is_absent
             && !(is_negated(&text[..start])
-                && !after
+                && !window_after(after)
                     .split_whitespace()
                     .next()
                     .is_some_and(|word| HANDLERS.contains(&word)))
@@ -148,7 +175,7 @@ pub(crate) fn reports_term(text: &str, term: &str) -> bool {
 
 /// Whether the words before a failure term negate it.
 pub(crate) fn is_negated(before: &str) -> bool {
-    let mut words = before.split_whitespace().rev();
+    let mut words = window_before(before).split_whitespace().rev();
     // The failure term belongs to the same clause, so only adjacent words count.
     for _ in 0..4 {
         let Some(word) = words.next() else {
@@ -182,7 +209,8 @@ fn zero_is_a_count(word: Option<&str>) -> bool {
 /// Whether the text right after a failure term gives it an absent value:
 /// `failed=0`, `exceptions: 0`, `error: none`.
 pub(crate) fn states_absence_after(after: &str) -> bool {
-    let rest = after.trim_start_matches([' ', '\t']);
+    let window = window_after(after);
+    let rest = window.trim_start_matches([' ', '\t']);
     let (separator, rest) = match rest.chars().next() {
         Some(separator @ ('=' | ':')) => (Some(separator), &rest[1..]),
         _ => (None, rest),
@@ -199,6 +227,10 @@ pub(crate) fn states_absence_after(after: &str) -> bool {
     // lists (`failed: 0 passed: 5`). Prose that goes on is a message about a
     // failure: `error: none of the files matched`, `error: 0 replicas ready`.
     let rest = rest[value.len()..].trim_start_matches(['.', '"', '\'', ' ', '\t']);
+    if rest.is_empty() && window.len() < after.len() {
+        // The value goes on where the window ends, so it is not known.
+        return false;
+    }
     let ends_here = rest
         .chars()
         .next()
@@ -225,14 +257,15 @@ pub(crate) fn states_zero_after(after: &str) -> bool {
 pub(crate) fn counts_failures(text: &str) -> bool {
     let is_count = |word: &str| {
         word.starts_with(|character: char| matches!(character, '1'..='9'))
+            && !word.ends_with(',')
             && word
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || byte == b',')
     };
     ["error", "failure"].iter().any(|term| {
         text.match_indices(term).any(|(position, _)| {
-            let before = &text[..position];
-            let after = &text[position + term.len()..];
+            let before = window_before(&text[..position]);
+            let after = window_after(&text[position + term.len()..]);
             let (is_plural, after) = match after.strip_prefix('s') {
                 Some(after) => (true, after),
                 None => (false, after),
@@ -299,8 +332,8 @@ fn is_absent_text(text: &str) -> bool {
         })
 }
 
-/// Whether one line reports a test that passed. Test names often contain
-/// failure words (`handles_failed_login ... ok`).
+/// Whether one line reports a test that passed or whose failure is expected.
+/// Test names often contain failure words (`handles_failed_login ... ok`).
 pub(crate) fn is_passing_test_line(text: &str) -> bool {
     let line = text.trim();
     !line.contains('\n')
@@ -311,6 +344,7 @@ pub(crate) fn is_passing_test_line(text: &str) -> bool {
             || line.starts_with("\u{221a} ")
             || line.starts_with("\u{2714} ")
             || is_passing_tap_line(line)
+            || (is_failing_tap_line(line) && has_tap_directive(line))
             || (line.contains("::")
                 && line
                     .split_whitespace()
@@ -323,6 +357,40 @@ fn is_passing_tap_line(line: &str) -> bool {
     line.strip_prefix("ok ")
         .map(|rest| rest.trim_start_matches(|character: char| character.is_ascii_digit()))
         .is_some_and(|rest| rest.starts_with(" - ") && !line.starts_with("ok  "))
+}
+
+/// Whether one line is how a test runner reports a failed test: Go's
+/// `--- FAIL: TestX`, or `not ok 2 - adds` in the Test Anything Protocol.
+pub(crate) fn is_failed_test_line(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("--- FAIL: ") || (is_failing_tap_line(line) && !has_tap_directive(line))
+}
+
+/// `not ok`, `not ok 2`, `not ok 2 - adds`, `not ok - adds`; not `not ok to merge`.
+fn is_failing_tap_line(line: &str) -> bool {
+    line.strip_prefix("not ok").is_some_and(|rest| {
+        let unnumbered = rest
+            .trim_start()
+            .trim_start_matches(|character: char| character.is_ascii_digit());
+        let has_number = unnumbered.len() < rest.trim_start().len();
+        rest.is_empty()
+            || (rest.starts_with(' ')
+                && (unnumbered.trim().is_empty()
+                    || unnumbered.starts_with("- ")
+                    || (has_number && unnumbered.starts_with(' '))))
+    })
+}
+
+/// `# TODO …` and `# SKIP …` mark a test whose failure does not count. `\#` is
+/// part of the description.
+fn has_tap_directive(line: &str) -> bool {
+    line.match_indices('#').any(|(position, _)| {
+        let word = window_after(&line[position + 1..]).trim_start();
+        !line[..position].ends_with('\\')
+            && word
+                .get(..4)
+                .is_some_and(|word| matches!(word.to_ascii_lowercase().as_str(), "todo" | "skip"))
+    })
 }
 
 /// Whether a numeric field measures or limits failures (`error_rate`,

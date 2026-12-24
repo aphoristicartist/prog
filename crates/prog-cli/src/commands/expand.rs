@@ -169,7 +169,8 @@ pub(crate) fn expand_cursor(
     let cursor = Some(args.cursor.clone());
     let budget = ctx.max_envelope_bytes();
     let mut envelope = match page {
-        Some(page) => envelope_for_page(store, input, cursor, &selected, page, budget)?,
+        Some(page) => envelope_for_page(store, input, cursor, &selected, page, budget)
+            .map_err(|error| ctx.with_response_overhead(error))?,
         None => envelope_for_payload(store, input, cursor, budget)?,
     };
     if !unknown_fields.is_empty()

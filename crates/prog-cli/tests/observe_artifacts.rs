@@ -7,7 +7,11 @@ use serde_json::Value;
 
 mod support;
 
-use support::{prog, stdout};
+use support::{
+    prog,
+    project::{Project, cursor, list, warnings},
+    stdout,
+};
 
 fn observe(name: &str, contents: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
@@ -311,4 +315,185 @@ fn test_logs_with_dashes_are_not_diffs() {
         "=== RUN   TestAdd\n    a_test.go:9: got 3\n--- FAIL: TestAdd (0.00s)\nFAIL\n",
     );
     assert_ne!(observed["parser"]["id"], "unified_diff", "{observed:#}");
+}
+
+/// A diff cut off inside a hunk, or edited by hand, must not hide what follows.
+#[test]
+fn a_hunk_shorter_than_its_header_says_ends_where_the_next_part_starts() {
+    let next = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
+    let plain = "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
+    let first =
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,9 +1,9 @@\n one\n-two\n+2\n";
+    for (name, text, headers, hunks) in [
+        (
+            "git",
+            format!("{first}{next}"),
+            vec!["a/a.txt b/a.txt", "a/b.txt b/b.txt"],
+            1,
+        ),
+        (
+            "plain",
+            format!("{first}{plain}"),
+            vec!["a/a.txt b/a.txt", "a/b.txt b/b.txt"],
+            1,
+        ),
+        (
+            "hunk",
+            format!("{first}@@ -20 +20 @@\n-x\n+y\n"),
+            vec!["a/a.txt b/a.txt"],
+            2,
+        ),
+        ("end", first.to_string(), vec!["a/a.txt b/a.txt"], 1),
+    ] {
+        let observed = observe("cut.diff", &text);
+        let files = observed["data"]["files"].as_array().unwrap();
+        let found = files
+            .iter()
+            .map(|file| file["header"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(found, headers, "{name}: {observed:#}");
+        let first_hunks = files[0]["hunks"].as_array().unwrap();
+        assert_eq!(first_hunks.len(), hunks, "{name}: {first_hunks:#?}");
+        assert_eq!(first_hunks[0]["lines"].as_array().unwrap().len(), 3);
+        assert_eq!(observed["parser"]["lossy"], true, "{name}");
+        assert!(
+            observed["warnings"].to_string().contains("line 4"),
+            "{name}: {}",
+            observed["warnings"]
+        );
+    }
+
+    let whole = observe("whole.diff", next);
+    assert_eq!(whole["parser"]["lossy"], false);
+    assert_eq!(whole["warnings"], serde_json::json!([]));
+
+    // Lines beyond the stated counts are changes too.
+    let longer = observe("longer.diff", &format!("{next}+z\n{plain}"));
+    let files = longer["data"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{files:#?}");
+    assert_eq!(files[0]["hunks"][0]["lines"][2], "+z");
+    assert_eq!(longer["parser"]["lossy"], true);
+    // The signature of a mailed patch is not a change.
+    let mailed = observe("mail.patch", &format!("{next}-- \n2.39.0\n"));
+    assert_eq!(mailed["parser"]["lossy"], false, "{mailed:#}");
+    assert_eq!(
+        mailed["data"]["files"][0]["hunks"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn logs_with_commas_and_tabs_keep_every_word() {
+    for (name, text, needle) in [
+        (
+            "py.log",
+            "2026-01-01 12:00:00,123 INFO start\n2026-01-01 12:00:01,456 ERROR db failed, host=db1, reason=connection refused\n",
+            "456 ERROR db failed, host=db1, reason=connection refused",
+        ),
+        (
+            "tabs.log",
+            "step\tname\nfoo\tbar\tERROR: something broke\n",
+            "ERROR: something broke",
+        ),
+        (
+            "table.md",
+            "| id | name |\n|---|---|\n| 1 | ada |\nERROR: the runner crashed\n",
+            "ERROR: the runner crashed",
+        ),
+    ] {
+        let project = Project::new();
+        let envelope = project.observe(name, text, &[]);
+        assert_eq!(
+            envelope["observation"]["parser"]["id"], "text_fallback",
+            "{envelope:#}"
+        );
+        assert!(!list(&envelope, "findings").is_empty(), "{envelope:#}");
+        let found = project.output(&["search", cursor(&envelope), needle]);
+        assert_eq!(found["matched"], 1, "{name}: {found:#}");
+    }
+
+    let project = Project::new();
+    let declared = project.observe(
+        "wide.csv",
+        "a,b\n1,2,ERROR: something broke\n3\n",
+        &["--mime", "text/csv"],
+    );
+    assert_eq!(declared["observation"]["parser"]["id"], "table");
+    assert_eq!(declared["observation"]["parser"]["lossy"], true);
+    assert!(
+        warnings(&declared).contains("extra cells are kept"),
+        "{declared:#}"
+    );
+    let found = project.output(&["search", cursor(&declared), "something broke"]);
+    assert_eq!(found["hits"][0]["path"], "/rows/0/2", "{found:#}");
+}
+
+/// Windows tools start UTF-8 files with a byte order mark.
+#[test]
+fn a_byte_order_mark_is_not_content() {
+    for (name, text, parser, path) in [
+        ("a.json", "\u{feff}{\"error\":\"boom\"}", "json", "/error"),
+        (
+            "a.ndjson",
+            "\u{feff}{\"error\":\"boom\"}\n{\"ok\":true}\n",
+            "ndjson",
+            "/records/0/error",
+        ),
+        (
+            "a.log",
+            "\u{feff}{\"error\":\"boom\"}\n{\"ok\":true}\n",
+            "ndjson",
+            "/records/0/error",
+        ),
+        (
+            "a.sarif",
+            "\u{feff}{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"x\"}},\"results\":[{\"level\":\"error\",\"message\":{\"text\":\"m\"}}]}]}",
+            "sarif",
+            "/runs/0/results/0",
+        ),
+        (
+            "a.txt",
+            "\u{feff}error: boom\nready\n",
+            "text_fallback",
+            "/lines/0/text",
+        ),
+    ] {
+        let project = Project::new();
+        let envelope = project.observe(name, text, &[]);
+        assert_eq!(
+            envelope["observation"]["parser"]["id"], parser,
+            "{envelope:#}"
+        );
+        assert_eq!(
+            envelope["findings"][0]["path"], path,
+            "{name}: {envelope:#}"
+        );
+        assert_eq!(envelope["warnings"], serde_json::json!([]), "{name}");
+    }
+    let project = Project::new();
+    for printed in ["\u{feff}{\"a\":1}", "\u{feff}{\"a\":1}\n{\"a\":2}\n"] {
+        let envelope = project.run_printing(printed);
+        let found = project.output(&["paths", cursor(&envelope), "--prefix", "/stdout/json"]);
+        assert!(!list(&found, "paths").is_empty(), "{found:#}");
+    }
+    let text = observe("a.txt", "\u{feff}ready\n");
+    assert_eq!(text["data"]["lines"][0]["text"], "ready");
+    assert_eq!(text["data"]["byte_count"], 9);
+}
+
+#[test]
+fn coloured_output_is_text() {
+    let coloured = "\u{1b}[31m\u{1b}[1mFAILED\u{1b}[0m\u{1b}[39m\n\u{1b}[32mok\u{1b}[0m\n";
+    let observed = observe("test.log", coloured);
+    assert_eq!(observed["parser"]["id"], "text_fallback", "{observed:#}");
+
+    let project = Project::new();
+    for binary in ["\u{0}\u{1}\u{2}abc", "\u{1}\u{2}\u{3}\u{4}abc"] {
+        let file = project.write("data.bin", binary);
+        let output = prog(&["observe", "--file", &file]);
+        assert!(!output.status.success(), "{}", stdout(&output));
+    }
 }

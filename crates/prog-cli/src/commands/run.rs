@@ -780,7 +780,9 @@ fn parse_structured_stdout(
     if capture.truncated || !matches!(status, RunProcessStatus::Exited { .. }) {
         return None;
     }
-    let text = std::str::from_utf8(&capture.bytes).ok()?.trim();
+    let text = std::str::from_utf8(&capture.bytes).ok()?;
+    // A byte order mark is not content.
+    let text = text.trim_start_matches('\u{feff}').trim();
     if !text.starts_with(['{', '[']) {
         return None;
     }

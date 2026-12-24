@@ -22,6 +22,10 @@ pub struct LensProjection {
     pub next_actions: Vec<NextAction>,
 }
 
+/// Each field is read from every record of the view, so their number decides
+/// how long a large payload takes.
+const MAX_VIEW_FIELDS: usize = 256;
+
 pub fn validate_lens_manifest(manifest: &LensManifest) -> Result<()> {
     if manifest.schema != LENS_MANIFEST_SCHEMA {
         return Err(lens_error(
@@ -46,6 +50,15 @@ pub fn validate_lens_manifest(manifest: &LensManifest) -> Result<()> {
     }
     if let Some(root) = &manifest.view.root {
         validate_pointer(root, false, manifest, "view.root")?;
+    }
+    if manifest.view.fields.len() > MAX_VIEW_FIELDS {
+        return Err(lens_error(
+            manifest,
+            format!(
+                "view.fields allows at most {MAX_VIEW_FIELDS} fields, got {}",
+                manifest.view.fields.len()
+            ),
+        ));
     }
     for (name, selector) in &manifest.view.fields {
         if name.trim().is_empty() {

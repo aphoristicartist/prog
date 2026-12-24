@@ -825,23 +825,29 @@ impl EnvelopeBuilder {
         if let Some(page) = fits {
             return Ok(page);
         }
-        // Not even one unit fits in full. Show it coarsened, and say so.
-        let mut last = None;
+        // Not even one unit fits in full. Show it coarsened, and say so. A page
+        // that shows nothing of it would lead through every offset for nothing.
+        let mut envelope = self.page_envelope(selected, &policy, requested, most.min(1), total);
+        let mut minimum_bytes = finalize_envelope_bytes(&mut envelope)?;
         for _ in 0..16 {
-            let mut envelope = self.page_envelope(selected, &policy, requested, 1, total);
-            if let Some(fitted) = self.fitted(&mut envelope, max_envelope_bytes)? {
-                return Ok(fitted);
-            }
-            last = Some(envelope);
             let next = shrink_policy(&policy);
             if next == policy {
                 break;
             }
             policy = next;
+            let mut envelope = self.page_envelope(selected, &policy, requested, most.min(1), total);
+            if !shows_part_of_a_unit(&envelope.data_preview, selected, requested.offset) {
+                break;
+            }
+            if let Some(fitted) = self.fitted(&mut envelope, max_envelope_bytes)? {
+                return Ok(fitted);
+            }
+            minimum_bytes = minimum_bytes.min(finalize_envelope_bytes(&mut envelope)?);
         }
-        let mut envelope = last.expect("page loop always builds at least once");
-        compact_envelope_to_budget(&mut envelope, max_envelope_bytes)?;
-        Ok(envelope)
+        Err(CoreError::BudgetTooSmall {
+            requested_bytes: max_envelope_bytes,
+            minimum_bytes,
+        })
     }
 
     fn page(
@@ -909,6 +915,24 @@ impl EnvelopeBuilder {
             ));
         }
         envelope
+    }
+}
+
+/// Whether a coarsened one-unit page still shows some of that unit, and not
+/// only a placeholder such as `«object: 5 fields»`.
+fn shows_part_of_a_unit(preview: &Value, selected: &Value, offset: usize) -> bool {
+    let is_shown = |preview: &Value, unit: Option<&Value>| {
+        !(preview.is_string() && unit.is_some_and(|unit| unit.is_array() || unit.is_object()))
+    };
+    match (preview, selected) {
+        (Value::Array(shown), Value::Array(units)) => shown
+            .first()
+            .is_some_and(|first| is_shown(first, units.get(offset))),
+        (Value::Object(shown), Value::Object(units)) => shown
+            .iter()
+            .next()
+            .is_some_and(|(key, first)| is_shown(first, units.get(key))),
+        _ => false,
     }
 }
 

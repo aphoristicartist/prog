@@ -60,6 +60,8 @@ pub(crate) fn parse_structured(bytes: &[u8], truncated: bool) -> Option<Value> {
     if truncated {
         return None;
     }
+    // A byte order mark is not content.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     if let Ok(value) = serde_json::from_slice(bytes) {
         return Some(value);
     }
@@ -93,6 +95,14 @@ mod tests {
             assert_eq!(tail.len(), count.saturating_sub(10).min(10));
             assert_eq!(value["utf8_valid"], true);
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_turn_json_into_text() {
+        let document = parse_structured("\u{feff}{\"a\":1}".as_bytes(), false);
+        assert_eq!(document, Some(json!({"a": 1})));
+        let lines = parse_structured("\u{feff}{\"a\":1}\n{\"a\":2}\n".as_bytes(), false);
+        assert_eq!(lines, Some(json!([{"a": 1}, {"a": 2}])));
     }
 
     #[test]

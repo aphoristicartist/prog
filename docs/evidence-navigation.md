@@ -26,6 +26,8 @@ is the structural form for JSON types and semantic kinds such as `error`,
 rest. A search examines up to 1,000,000 values; if it stops there, or skips
 values nested more than 64 levels deep, `warnings` names the first path that was
 not searched. Partial results also carry `node_budget` omission metadata.
+Numbers and booleans are not searched. When nothing matches but some of them
+equal the query, a warning names the first one; `prog select --where` finds them.
 
 `evidence` emits a compact citation-oriented block with a stable `EvidenceRef`,
 bounded excerpt, parser line/byte ranges when known, safe source command,

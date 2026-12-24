@@ -41,8 +41,9 @@ pub struct ParsedTable {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
     /// True when parsing made a lossy structural assumption (e.g. an aligned
-    /// table with ragged rows, or a row whose cell count differs from the
-    /// header). Cells are still the original strings.
+    /// table, an unclosed quote, or a row whose cell count differs from the
+    /// header). Such a row keeps every cell, so it can be longer than
+    /// `columns`; missing cells are empty.
     pub lossy: bool,
     pub confidence: f64,
 }
@@ -67,7 +68,9 @@ pub struct TableDetection {
 
 /// Detect the most likely table format in `text`, given an optional `mime`
 /// hint. Returns `None` when the text does not look like a table (fewer than
-/// two columns or fewer than two rows after parsing).
+/// two columns or fewer than two rows after parsing). Without a hint, a row
+/// that does not fit the header means that the text is something else, such as
+/// a log with commas in it.
 pub fn detect_table(text: &str, mime: &str) -> Option<TableDetection> {
     let mime = mime.to_ascii_lowercase();
     let nonempty_lines = text.lines().filter(|line| !line.trim().is_empty()).count();
@@ -97,6 +100,7 @@ pub fn detect_table(text: &str, mime: &str) -> Option<TableDetection> {
     // GitHub-flavored markdown table: header row + separator row of dashes.
     if looks_like_markdown_table(text)
         && let Some(table) = parse_markdown(text)
+        && (!table.lossy || mime.contains("markdown"))
     {
         return Some(detection(
             TableFormat::Markdown,
@@ -108,34 +112,16 @@ pub fn detect_table(text: &str, mime: &str) -> Option<TableDetection> {
 
     // Comma- or tab-delimited content with a consistent column count.
     if nonempty_lines >= 2 {
-        if let Some(table) = parse_delimited(text, ',') {
-            let first_line_commas = text
-                .lines()
-                .next()
-                .map(|l| l.matches(',').count())
-                .unwrap_or(0);
-            if first_line_commas >= 1 && !table.columns.is_empty() {
-                return Some(detection(
-                    TableFormat::Csv,
-                    0.7,
-                    table.lossy,
-                    "comma-delimited rows with a consistent shape",
-                ));
-            }
-        }
-        if let Some(table) = parse_delimited(text, '\t') {
-            let first_line_tabs = text
-                .lines()
-                .next()
-                .map(|l| l.matches('\t').count())
-                .unwrap_or(0);
-            if first_line_tabs >= 1 && !table.columns.is_empty() {
-                return Some(detection(
-                    TableFormat::Tsv,
-                    0.7,
-                    table.lossy,
-                    "tab-delimited rows with a consistent shape",
-                ));
+        let first_line = text.lines().next().unwrap_or_default();
+        for (delimiter, reason) in [
+            (',', "comma-delimited rows with a consistent shape"),
+            ('\t', "tab-delimited rows with a consistent shape"),
+        ] {
+            if first_line.contains(delimiter)
+                && !(delimiter == ',' && is_log_line_with_commas(first_line))
+                && parse_delimited(text, delimiter).is_some_and(|table| !table.lossy)
+            {
+                return Some(detection(delimited_format(delimiter), 0.7, false, reason));
             }
         }
     }
@@ -186,7 +172,7 @@ fn parse_delimited(text: &str, delimiter: char) -> Option<ParsedTable> {
     // Excel and many CSV exporters emit a leading UTF-8 BOM; strip it so the
     // first header cell is not corrupted.
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let records = read_delimited(text, delimiter);
+    let (records, unclosed_quote) = read_delimited(text, delimiter);
     let header = records.first()?;
     if header.len() < 2 {
         return None;
@@ -194,17 +180,13 @@ fn parse_delimited(text: &str, delimiter: char) -> Option<ParsedTable> {
     let columns = header.clone();
     let width = columns.len();
     let mut rows = Vec::new();
-    let mut lossy = false;
+    let mut lossy = unclosed_quote;
     for record in records.iter().skip(1) {
         if record.len() == 1 && record[0].trim().is_empty() {
             continue;
         }
-        if record.len() != width {
-            lossy = true;
-        }
-        let mut row = record.clone();
-        row.resize(width, String::new());
-        rows.push(row);
+        lossy |= record.len() != width;
+        rows.push(padded(record.clone(), width));
     }
     if rows.is_empty() {
         return None;
@@ -226,7 +208,62 @@ fn delimited_format(delimiter: char) -> TableFormat {
     }
 }
 
-fn read_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
+/// Fill a short row with empty cells. A long one keeps its extra cells.
+fn padded(mut row: Vec<String>, width: usize) -> Vec<String> {
+    if row.len() < width {
+        row.resize(width, String::new());
+    }
+    row
+}
+
+/// Whether the first line of comma-separated text is a log line: its first
+/// cell is a time with the fraction after the comma, as Python writes it
+/// (`2026-01-01 12:00:00,123 INFO ready`), or a message with a level.
+fn is_log_line_with_commas(line: &str) -> bool {
+    let (cell, rest) = line.split_once(',').unwrap_or((line, ""));
+    let ends_in_seconds = cell
+        .rsplit_once(' ')
+        .map_or(cell, |(_, time)| time)
+        .trim_start_matches(['[', '('])
+        .split(':')
+        .filter(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .count()
+        == 3;
+    let has_fraction = rest.len() >= 3 && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit);
+    (ends_in_seconds && has_fraction)
+        || (cell.split_whitespace().nth(1).is_some()
+            && cell.split_whitespace().take(4).any(is_log_level))
+}
+
+/// Whether one of the first words of a line is a time or a level, as in logs
+/// and not in table headers.
+fn is_log_line(line: &str) -> bool {
+    line.split_whitespace()
+        .take(3)
+        .any(|word| starts_with_time(word) || is_log_level(word))
+}
+
+fn is_log_level(word: &str) -> bool {
+    matches!(
+        word.trim_matches(|character: char| !character.is_ascii_alphanumeric()),
+        "TRACE" | "DEBUG" | "INFO" | "NOTICE" | "WARN" | "WARNING" | "ERROR" | "CRITICAL" | "FATAL"
+    )
+}
+
+/// `2026-01-01…`, `[2026/01/01…`, `12:00…`.
+fn starts_with_time(word: &str) -> bool {
+    let word = word.trim_start_matches(['[', '(']).as_bytes();
+    let digits = word.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    word.get(digits + 1).is_some_and(u8::is_ascii_digit)
+        && match word.get(digits) {
+            Some(b':') => matches!(digits, 1 | 2),
+            Some(b'-' | b'/') => matches!(digits, 2 | 4),
+            _ => false,
+        }
+}
+
+/// The records of delimited text, and whether it ends inside a quoted cell.
+fn read_delimited(text: &str, delimiter: char) -> (Vec<Vec<String>>, bool) {
     let mut records: Vec<Vec<String>> = Vec::new();
     let mut record: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -248,7 +285,8 @@ fn read_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
             continue;
         }
         match ch {
-            '"' => in_quotes = true,
+            // A quote inside a cell (`5" pipe`) belongs to its text.
+            '"' if field.trim().is_empty() => in_quotes = true,
             ch if ch == delimiter => {
                 record.push(std::mem::take(&mut field));
             }
@@ -265,7 +303,7 @@ fn read_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
         record.push(field);
         records.push(record);
     }
-    records
+    (records, in_quotes)
 }
 
 fn looks_like_markdown_table(text: &str) -> bool {
@@ -305,15 +343,10 @@ fn parse_markdown(text: &str) -> Option<ParsedTable> {
     let mut rows = Vec::new();
     let mut lossy = false;
     for line in lines {
-        if !line.contains('|') {
-            continue;
-        }
-        let mut cells = split_markdown_cells(line);
-        if cells.len() != width {
-            lossy = true;
-        }
-        cells.resize(width, String::new());
-        rows.push(cells);
+        // A line without a cell border has one cell, so it is kept and marked.
+        let cells = split_markdown_cells(line);
+        lossy |= cells.len() != width;
+        rows.push(padded(cells, width));
     }
     if rows.is_empty() {
         return None;
@@ -346,7 +379,7 @@ fn split_markdown_cells(line: &str) -> Vec<String> {
 fn parse_aligned(text: &str) -> Option<ParsedTable> {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let header_line = lines.next()?;
-    if !has_aligned_gaps(header_line) {
+    if !has_aligned_gaps(header_line) || is_log_line(header_line) {
         return None;
     }
     let header_tokens = split_aligned_tokens(header_line);

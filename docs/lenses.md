@@ -103,6 +103,7 @@ The public contract is exposed through `prog meta LensManifest`.
   each item under the root. A `*` segment collects values from arrays or
   objects. Columns that share a wildcard stay aligned: a missing value is an
   explicit `null`, so entry N of every column describes the same record.
+- A lens may name at most 256 `view.fields`.
 - When the payload has nothing at `view.root`, the whole document is shown and a
   warning says that the lens view and its finding rules did not apply. A clean
   report is therefore readable instead of an error.

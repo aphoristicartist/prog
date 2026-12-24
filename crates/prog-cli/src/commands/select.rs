@@ -35,7 +35,7 @@ pub(crate) fn select_cursor(
     store: &Store,
     args: &SelectArgs,
     ctx: &InvocationContext,
-) -> Result<SelectResponse> {
+) -> Result<(SelectResponse, prog_core::SelectResult)> {
     let context = cursor_context(store, &args.cursor, args.path.as_deref().unwrap_or(""))?;
     let path = match &args.path {
         Some(_) => context.target_path.clone(),
@@ -79,19 +79,21 @@ pub(crate) fn select_cursor(
         };
         let result = prog_core::select_rows(context.payload.as_value(), &path, &request)?;
         let mut response = select_response(args, &context, &path, &fields, result.clone());
-        if limit < args.limit && !response.rows.is_empty() {
+        if limit < args.limit
+            && !response.rows.is_empty()
+            && let Some(next) = response.next_offset
+        {
             response.warnings.push(format!(
                 "returned {} of the {} requested record(s) to fit the response budget; continue with --offset {}",
                 response.rows.len(),
                 args.limit,
-                response.next_offset.unwrap_or(response.offset + response.rows.len() as u64)
+                next
             ));
         }
         let bytes = serde_json::to_vec(&response)?.len();
         let fits = bytes <= ctx.max_envelope_bytes();
         if fits || (limit == 1 && string_chars <= 16) {
-            record_select_event(store, &args.cursor, &path, &result);
-            return Ok(response);
+            return Ok((response, result));
         }
         if limit > 1 {
             limit = (limit / 2).max(1);
@@ -158,7 +160,14 @@ fn compares_with_doubled_equals(filter: &str) -> bool {
     })
 }
 
-fn record_select_event(store: &Store, cursor: &str, path: &str, result: &prog_core::SelectResult) {
+/// Remember which records a response returned. Call it once the response was
+/// sent: one that did not fit its budget returned nothing.
+pub(crate) fn record_select_event(
+    store: &Store,
+    cursor: &str,
+    path: &str,
+    result: &prog_core::SelectResult,
+) {
     let indices = result
         .returned
         .iter()

@@ -649,18 +649,37 @@ struct Hunk {
     /// Old and new lines still owed by the hunk header; `None` when the
     /// header states no counts (combined diffs).
     remaining: Option<(usize, usize)>,
+    /// Whether changed lines follow the ones the header announces.
+    is_longer: bool,
+}
+
+impl Hunk {
+    fn contradicts_its_header(&self) -> bool {
+        self.is_longer || self.remaining.is_some_and(|counts| counts != (0, 0))
+    }
+}
+
+pub(crate) struct ParsedDiff {
+    pub(crate) files: Vec<Value>,
+    /// First lines of the hunks that have fewer or more lines than their header
+    /// states: the diff was cut off or edited.
+    pub(crate) miscounted_hunks: Vec<usize>,
 }
 
 /// Files and hunks of a unified diff, with or without `diff --git` lines.
 /// Hunk line counts decide where a hunk ends, so a deleted line that starts
 /// with `-- ` is never taken for a file header.
-pub(crate) fn parse_diff_files(text: &str) -> Vec<Value> {
+pub(crate) fn parse_diff_files(text: &str) -> ParsedDiff {
     let mut files = Vec::new();
     let mut file: Option<DiffFile> = None;
     let mut hunk: Option<Hunk> = None;
+    let mut miscounted_hunks = Vec::new();
     let all = text.lines().collect::<Vec<_>>();
-    let close = |file: &mut Option<DiffFile>, hunk: &mut Option<Hunk>, end: usize| {
+    let mut close = |file: &mut Option<DiffFile>, hunk: &mut Option<Hunk>, end: usize| {
         if let (Some(file), Some(hunk)) = (file.as_mut(), hunk.take()) {
+            if hunk.contradicts_its_header() {
+                miscounted_hunks.push(hunk.line_start);
+            }
             file.fields.insert("line_end".to_string(), json!(end));
             file.hunks.push(json!({
                 "header": hunk.header,
@@ -674,8 +693,12 @@ pub(crate) fn parse_diff_files(text: &str) -> Vec<Value> {
         let number = index + 1;
         if let Some(open) = hunk.as_mut() {
             let content = match open.remaining {
-                Some((0, 0)) => line.starts_with('\\'),
-                Some(_) => true,
+                Some((0, 0)) => {
+                    let is_extra = is_extra_hunk_line(&all[index..]);
+                    open.is_longer |= is_extra;
+                    is_extra || line.starts_with('\\')
+                }
+                Some(remaining) => !starts_next_diff_part(&all[index..], remaining),
                 None => !line.starts_with("diff --") && !line.starts_with("@@"),
             };
             if content {
@@ -727,12 +750,40 @@ pub(crate) fn parse_diff_files(text: &str) -> Vec<Value> {
                 line_start: number,
                 lines: Vec::new(),
                 remaining: hunk_counts(line),
+                is_longer: false,
             });
         }
     }
     close(&mut file, &mut hunk, all.len().max(1));
     files.extend(file.map(DiffFile::finish));
-    files
+    ParsedDiff {
+        files,
+        miscounted_hunks,
+    }
+}
+
+/// Whether the first of `lines` still reads as a hunk line although the hunk has
+/// all the lines its header states. `-- ` starts the signature of a mailed patch.
+fn is_extra_hunk_line(lines: &[&str]) -> bool {
+    let line = lines[0];
+    let starts_file =
+        line.starts_with("--- ") && lines.get(1).is_some_and(|next| next.starts_with("+++ "));
+    line.starts_with(['+', '-', ' ']) && !starts_file && line.trim_end() != "--"
+}
+
+/// Whether the first of `lines` cannot belong to a hunk that still expects
+/// `remaining` old and new lines. Hunk lines start with a space, `+`, `-`, or
+/// `\`, so `diff --git` and `@@` never do. A `---`/`+++` pair can be changed
+/// lines, except when a hunk header follows and this hunk needs more than them.
+fn starts_next_diff_part(lines: &[&str], remaining: (usize, usize)) -> bool {
+    let starts = |index: usize, prefix: &str| {
+        lines
+            .get(index)
+            .is_some_and(|line: &&str| line.starts_with(prefix))
+    };
+    starts(0, "diff --")
+        || starts(0, "@@ ")
+        || (starts(0, "--- ") && starts(1, "+++ ") && starts(2, "@@ ") && remaining != (1, 1))
 }
 
 /// The path of a `---`/`+++` line, without the timestamp `diff -u` appends.
@@ -865,7 +916,8 @@ mod tests {
     fn git_diffs_keep_one_entry_per_file() {
         let files = parse_diff_files(
             "diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n@@ -1,2 +1,1 @@ fn\n a\n-b\n\\ No newline at end of file\ndiff --git a/bin b/bin\nBinary files a/bin and b/bin differ\n",
-        );
+        )
+        .files;
         assert_eq!(files.len(), 2);
         assert_eq!(files[0]["header"], "a/x b/x");
         assert_eq!(files[0]["new_path"], "b/x");

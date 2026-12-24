@@ -78,7 +78,8 @@ asked for. The same cursor always returns the same bytes.
   long string, `--limit` is its character count. When the slice does not fit the
   budget, prog returns as much as fits plus `next_offset`; continue with
   `--offset <next_offset>`. This pages arrays, objects, and long strings to the
-  end without loss. `prog search` previews show the window around the match and
+  end without loss. When not even part of one item fits, the answer is a
+  `budget_too_small` error that names the budget it needs. `prog search` previews show the window around the match and
   `matched` is the true number of matches.
 - Capture the same command, file, or call again and the envelope's
   `changes_since.records` lists records added, removed, and changed (with

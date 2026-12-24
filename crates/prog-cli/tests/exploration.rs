@@ -6,7 +6,11 @@ use serde_json::{Value, json};
 
 mod support;
 
-use support::project::{Project, cursor, kinds, list, warnings};
+use support::{
+    prog,
+    project::{Project, cursor, kinds, list, warnings},
+    stdout,
+};
 
 fn numbered_lines(count: usize) -> String {
     (1..=count)
@@ -493,4 +497,214 @@ fn path_filters_apply_before_the_limit() {
         .collect::<Vec<_>>();
     assert_eq!(paths, ["/items/300/needle", "/items/300/needle/deep"]);
     assert!(!warnings(&listed).contains("--limit"), "{listed:#}");
+}
+
+/// The number of bytes a `budget_too_small` error asks for.
+fn required_bytes(error: &Value) -> usize {
+    assert_eq!(error["error"]["kind"], "budget_too_small", "{error:#}");
+    let hint = error["error"]["hint"].as_str().unwrap();
+    hint.trim_end_matches('.')
+        .rsplit(' ')
+        .next()
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or_else(|| panic!("{hint}"))
+}
+
+/// A page with nothing on it would send the reader through every offset for no
+/// data. Either a page shows part of the value, or it says what it needs.
+#[test]
+fn an_expanded_page_shows_something_or_names_the_budget_it_needs() {
+    let project = Project::new();
+    let payload = json!({
+        "records": (0..40).map(|id| json!({"id": id, "name": format!("n{id}")})).collect::<Vec<_>>(),
+        "numbers": (0..200).collect::<Vec<_>>(),
+        "fields": (0..40).map(|id| (format!("k{id}"), json!(id))).collect::<serde_json::Map<_, _>>(),
+        "text": "word ".repeat(400),
+    });
+    let envelope = project.observe("n.json", &payload.to_string(), &[]);
+    let expand = |path: &str, format: &str, budget: usize| {
+        let output = prog(&[
+            "--dir",
+            project.path().to_str().unwrap(),
+            "--format",
+            format,
+            "--budget-bytes",
+            &budget.to_string(),
+            "expand",
+            cursor(&envelope),
+            "--path",
+            path,
+            "--limit",
+            "30",
+        ]);
+        assert!(output.stdout.len() <= budget, "{path} at {budget}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), value)
+    };
+    let shown = |value: &Value| {
+        let data = value.get("data_preview").unwrap_or(&value["data"]);
+        match data {
+            Value::Array(items) => items.len(),
+            Value::Object(fields) => fields.len(),
+            Value::String(text) if text.starts_with("word") => text.len(),
+            _ => 0,
+        }
+    };
+    let coverage = |project: &Project| {
+        project.output(&["coverage", cursor(&envelope), "--path", "/records"])["returned"].clone()
+    };
+    let before = coverage(&project);
+    for path in ["/records", "/numbers", "/fields", "/text"] {
+        for format in ["full", "compact"] {
+            let mut needed = 0;
+            for budget in [2_300, 2_800, 3_200, 3_600] {
+                let (success, value) = expand(path, format, budget);
+                if success {
+                    assert!(shown(&value) > 1, "{path} {format} at {budget}: {value:#}");
+                } else {
+                    let required = required_bytes(&value);
+                    assert!(required > budget, "{path} {format} at {budget}: {value:#}");
+                    needed = required;
+                }
+            }
+            if needed > 0 {
+                let (success, value) = expand(path, format, needed);
+                assert!(success && shown(&value) > 0, "{path} {format}: {value:#}");
+            }
+        }
+        if path == "/records" && !expand(path, "full", 2_300).0 {
+            let after = coverage(&project);
+            assert!(after.as_u64() >= before.as_u64());
+        }
+    }
+}
+
+#[test]
+fn a_response_that_was_not_sent_does_not_count_as_returned() {
+    let project = Project::new();
+    let records = (0..40)
+        .map(|id| json!({"id": id, "fields": (0..60).map(|n| (format!("{}{n}", "long_name_".repeat(12)), json!(n))).collect::<serde_json::Map<_, _>>()}))
+        .collect::<Vec<_>>();
+    let envelope = project.observe("n.json", &json!({ "records": records }).to_string(), &[]);
+    let returned = || {
+        project.output(&["coverage", cursor(&envelope), "--path", "/records"])["returned"].clone()
+    };
+    let before = returned();
+    for command in ["select", "expand"] {
+        let output = prog(&[
+            "--dir",
+            project.path().to_str().unwrap(),
+            "--budget-bytes",
+            "2300",
+            command,
+            cursor(&envelope),
+            "--path",
+            "/records",
+            "--offset",
+            "20",
+            "--limit",
+            "10",
+        ]);
+        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(required_bytes(&error) > 2_300, "{command}: {error:#}");
+        assert_eq!(returned(), before, "{command}");
+    }
+}
+
+#[test]
+fn select_says_continue_only_when_records_remain() {
+    let project = Project::new();
+    let records = (0..12)
+        .map(|id| {
+            let mut record = json!({"id": id});
+            for field in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                record[field] = json!("z".repeat(3_000));
+            }
+            record
+        })
+        .collect::<Vec<_>>();
+    let envelope = project.observe("n.json", &json!(records).to_string(), &[]);
+    for budget in ["1500", "3000", "16384"] {
+        let mut offset = 0;
+        let mut seen = Vec::new();
+        loop {
+            let page = project.output(&[
+                "--budget-bytes",
+                budget,
+                "select",
+                cursor(&envelope),
+                "--offset",
+                &offset.to_string(),
+                "--limit",
+                "50",
+            ]);
+            seen.extend(
+                list(&page, "rows")
+                    .iter()
+                    .map(|row| row["value"]["id"].clone()),
+            );
+            let next = page["next_offset"].as_u64();
+            assert_eq!(
+                warnings(&page).contains("continue with --offset"),
+                next.is_some(),
+                "{budget}: {}",
+                page["warnings"]
+            );
+            match next {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(seen, (0..12).map(|id| json!(id)).collect::<Vec<_>>());
+    }
+}
+
+/// An error quotes the input that caused it. A long quote is cut; the reader
+/// still learns what went wrong, and no hint asks for a budget already given.
+#[test]
+fn a_long_error_is_shortened_instead_of_replaced_by_a_budget_hint() {
+    let project = Project::new();
+    let data = project.write("n.json", "{}");
+    let lens = json!({
+        "schema": "prog.lens_manifest", "id": "long", "match": {"source_id": "observe"},
+        "view": {"root": "/items"},
+        "omit": [{"path": "/a".repeat(100_000), "reason": "large_string", "expandable": true}]
+    });
+    std::fs::create_dir(project.path().join("lenses")).unwrap();
+    project.write("lenses/long.json", &lens.to_string());
+    let failing = |budget: usize| {
+        let output = prog(&[
+            "--dir",
+            project.path().to_str().unwrap(),
+            "--lens-dir",
+            project.path().join("lenses").to_str().unwrap(),
+            "--budget-bytes",
+            &budget.to_string(),
+            "observe",
+            "--file",
+            &data,
+            "--lens",
+            "long",
+        ]);
+        assert!(!output.status.success());
+        assert!(
+            output.stdout.len() <= budget.max(512),
+            "{}",
+            stdout(&output)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let error = failing(16_384);
+    assert_eq!(error["error"]["kind"], "bad_args", "{error:#}");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("lens"), "{message}");
+    assert!(message.ends_with("..."), "{message}");
+    for budget in [512, 600, 700, 900, 1_500] {
+        let error = failing(budget);
+        if error["error"]["kind"] == "budget_too_small" {
+            assert!(required_bytes(&error) > budget, "{budget}: {error:#}");
+        } else {
+            assert_eq!(error["error"]["kind"], "bad_args", "{error:#}");
+        }
+    }
 }

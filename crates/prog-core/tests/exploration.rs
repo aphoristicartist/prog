@@ -768,6 +768,8 @@ fn failures_that_look_like_statements_of_absence_are_reported() {
         "errors: 12",
         "failures: 3",
         "Finished with 2 errors, 0 warnings",
+        "found 1,234 errors",
+        "[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0",
         "1 error generated.",
         "make: *** [all] Error 2",
         "make[1]: *** [Makefile:4: test] Error 1",
@@ -786,6 +788,9 @@ fn failures_that_look_like_statements_of_absence_are_reported() {
         "NullPointerException: 0",
         "errors: 0",
         "Finished with 0 errors, 0 warnings",
+        // The comma ends another count.
+        "[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0",
+        "Passed: 12, errors: 0",
         "phase 1 errors are listed in the manual",
         "stop after 5 errors",
         "2 errors fixed",
@@ -932,4 +937,238 @@ fn a_report_that_ends_inside_a_test_proves_no_absence() {
     let mut between = report("passed");
     between["report"] = json!({"incomplete": "ends before its last element is closed"});
     assert!(!finding_derivation_is_complete(&between));
+}
+
+/// Minified output is one line without a space. Judging each word there must
+/// not read the whole line again.
+#[test]
+fn long_lines_without_spaces_are_judged_in_linear_time() {
+    let scan = |unit: &str, bytes: usize| {
+        let payload = json!([unit.repeat(bytes / unit.len())]);
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                scan_findings(&payload, &options(None, 5)).unwrap();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    for unit in [
+        "{\"level\":\"INFO\",\"code\":\"ERROR_CODE\"},",
+        "{\"code\":\"NON_FATAL\"},",
+        "{\"code\":\"CRITICALITY\"},",
+        ".exceptional",
+        "{\"code\":\"exceptions:0\"},",
+        "{\"error\":null,\"failure\":0},",
+        "errors:0;",
+        "failing",
+        "{\"failed\":0},",
+        "xwarning:0,",
+        "lastError:0,",
+        "aError:0,",
+        "sigsegv=0,no-sigsegv",
+        "level=level",
+        "\u{e9}error:",
+    ] {
+        let small = scan(unit, 16 * 1024);
+        let large = scan(unit, 16 * 16 * 1024);
+        // Linear work takes 16 times as long and quadratic work 256 times.
+        assert!(
+            large < std::time::Duration::from_millis(250) || large < small * 80,
+            "{unit}: 16 KiB took {small:?}, 256 KiB took {large:?}"
+        );
+    }
+}
+
+#[test]
+fn structured_failures_are_found_and_their_healthy_counterparts_are_not() {
+    let severe = |payload: &Value| {
+        ranked_findings(payload, &options(None, 20))
+            .unwrap()
+            .into_iter()
+            .filter(|finding| matches!(finding.severity.as_deref(), Some("error" | "fatal")))
+            .map(|finding| (finding.kind, finding.path))
+            .collect::<Vec<_>>()
+    };
+    for (failing, kind) in [
+        (
+            json!({"level": 50, "time": 1, "pid": 1, "msg": "db is down"}),
+            "log_error",
+        ),
+        (json!({"level": 50, "time": 1, "pid": 1}), "log_error"),
+        (
+            json!({"level": 60, "time": 1, "msg": "exiting"}),
+            "log_fatal",
+        ),
+        (json!({"level": "err", "msg": "db is down"}), "diagnostic"),
+        (
+            json!({"Action": "fail", "Package": "p", "Test": "TestA", "Elapsed": 0}),
+            "test_failure",
+        ),
+        (
+            json!({"Action": "output", "Package": "p", "Output": "--- FAIL: TestA (0.00s)\n"}),
+            "test_failure",
+        ),
+        (json!({"success": false, "message": "denied"}), "diagnostic"),
+        (json!({"ok": false, "code": 500}), "diagnostic"),
+        (
+            json!({"id": 1, "status": "completed", "conclusion": "failure"}),
+            "diagnostic",
+        ),
+        (
+            json!({"severityNumber": 17, "body": {"stringValue": "db is down"}}),
+            "log_error",
+        ),
+        (
+            json!({"severityNumber": 21, "body": {"stringValue": "db is down"}}),
+            "log_fatal",
+        ),
+    ] {
+        let found = severe(&json!([failing]));
+        assert_eq!(found.len(), 1, "{failing}: {found:?}");
+        assert_eq!(found[0].0, kind, "{failing}");
+    }
+    for (failing, kind) in [
+        ("--- FAIL: TestA (0.00s)", "test_failure"),
+        ("    --- FAIL: TestA/sub (0.00s)", "test_failure"),
+        ("not ok 2 - adds numbers", "test_failure"),
+        ("not ok 2", "test_failure"),
+        ("not ok - adds numbers", "test_failure"),
+        ("    not ok 1 - a subtest", "test_failure"),
+        ("not ok 3 - prints \\# TODO in the title", "test_failure"),
+        ("not ok 3 - closes #12 todo list", "test_failure"),
+        ("{\"level\":\"err\",\"msg\":\"db is down\"}", "log_error"),
+    ] {
+        for payload in [json!([failing]), json!({"text": failing})] {
+            let found = severe(&payload);
+            assert_eq!(found.len(), 1, "{failing}: {found:?}");
+            assert_eq!(found[0].0, kind, "{failing}");
+        }
+    }
+
+    for healthy in [
+        json!({"level": 30, "time": 1, "pid": 1, "msg": "listening"}),
+        json!({"level": 40, "time": 1, "pid": 1, "msg": "slow"}),
+        json!({"name": "hero", "level": 50}),
+        json!({"level": 60, "xp": 12, "time": 3}),
+        json!({"level": "info", "msg": "ready"}),
+        json!({"Action": "pass", "Package": "p", "Test": "TestA"}),
+        json!({"Action": "skip", "Package": "p", "Test": "TestA"}),
+        json!({"Action": "output", "Package": "p", "Output": "--- PASS: TestA (0.00s)\n"}),
+        json!({"Action": "fail", "Description": "what a rule does"}),
+        json!({"success": true, "ok": true}),
+        json!({"success": null}),
+        json!({"conclusion": "success"}),
+        json!({"conclusion": "skipped"}),
+        json!({"conclusion": null, "status": "in_progress"}),
+        json!({"severityNumber": 9, "body": {"stringValue": "ready"}}),
+        json!({"severityNumber": 16}),
+        json!({"text": "--- PASS: TestA (0.00s)"}),
+        json!({"text": "--- SKIP: TestA (0.00s)"}),
+        json!({"text": "ok 1 - adds numbers"}),
+        json!({"text": "not ok 2 - the upload failed # TODO not written yet"}),
+        json!({"text": "not ok 2 - the upload failed # skip no network"}),
+        json!({"text": "ok 3 - the upload failed # SKIP no network"}),
+        json!({"text": "it is not ok to do this"}),
+        json!({"text": "not okay 2"}),
+        json!({"text": "not ok to merge"}),
+    ] {
+        assert_eq!(severe(&json!([healthy])), [], "{healthy}");
+    }
+}
+
+/// `prog run` reports its own command's exit in one finding, and a response
+/// that names its error needs no second one for `ok: false`.
+#[test]
+fn an_unsuccessful_result_is_not_reported_twice() {
+    let run = json!({
+        "format": "run", "command": {"argv": ["x"], "success": false, "exit_code": 1},
+        "stdout": {"format": "text", "text": ""}
+    });
+    assert_eq!(kinds(&run), ["nonzero_exit"]);
+    assert_eq!(
+        kinds(&json!({"ok": false, "error": "channel_not_found"})),
+        ["generic_error_field"]
+    );
+    assert_eq!(
+        kinds(&json!({"severityText": "ERROR", "severityNumber": 17})),
+        ["log_error"]
+    );
+}
+
+#[test]
+fn the_names_of_tests_say_nothing_about_their_result() {
+    let name = "shows an error: when the request failed";
+    let report = |status: &str| {
+        json!({
+            "format": "junit_xml", "line_count": 1, "head": [], "tail": [],
+            "lines": [{"number": 1, "text": "<testcase/>"}],
+            "testcases": [{
+                "name": name, "classname": "Error: page", "file": "a failed upload.js",
+                "status": status, "failure": null, "error": null,
+                "line_start": 1, "line_end": 1
+            }]
+        })
+    };
+    let paths = |payload: &Value| {
+        ranked_findings(payload, &options(Some("error"), 20))
+            .unwrap()
+            .into_iter()
+            .map(|finding| finding.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&report("passed")), Vec::<String>::new());
+    let failed = paths(&report("failed"));
+    assert!(
+        failed.contains(&"/testcases/0".to_string())
+            && !failed.iter().any(|path| path.ends_with("name")),
+        "{failed:?}"
+    );
+
+    let jest = |status: &str, messages: Value| {
+        json!({"testResults": [{"assertionResults": [{
+            "ancestorTitles": ["Error: page"], "title": name, "fullName": format!("Error: page {name}"),
+            "status": status, "failureMessages": messages
+        }]}]})
+    };
+    assert_eq!(paths(&jest("passed", json!([]))), Vec::<String>::new());
+    assert!(!paths(&jest("failed", json!(["expected 1 to be 2"]))).is_empty());
+    // Outside a report, a title is what the document says.
+    assert_eq!(
+        paths(&json!({"status": "passed", "title": "ERROR disk is full"})),
+        ["/title"]
+    );
+}
+
+#[test]
+fn a_search_without_hits_names_numbers_and_booleans_that_equal_the_term() {
+    let records = json!({"rows": [{"id": 7}, {"id": 404, "ok": true}, {"id": 404}]});
+    let warnings = |payload: &Value, query: &str| search(payload, query, 5).warnings;
+    let number = warnings(&records, "404").join(" ");
+    assert!(
+        number.contains("2 number") && number.contains("/rows/1/id"),
+        "{number}"
+    );
+    let boolean = warnings(&records, "TRUE").join(" ");
+    assert!(boolean.contains("/rows/1/ok"), "{boolean}");
+    assert_eq!(warnings(&records, "405"), Vec::<String>::new());
+    // A hit is an answer.
+    let mixed = json!({"text": "status 404", "code": 404});
+    assert_eq!(warnings(&mixed, "404"), Vec::<String>::new());
+    // Line numbers and counts of a captured text are prog's own.
+    let text = json!({
+        "format": "text", "line_count": 404, "byte_count": 404, "head": [], "tail": [],
+        "lines": [{"number": 404, "text": "ready"}]
+    });
+    assert_eq!(warnings(&text, "404"), Vec::<String>::new());
+    let ndjson = json!({
+        "format": "ndjson", "records": [{"status": 404}], "record_count": 1,
+        "line_count": 404, "byte_count": 404
+    });
+    let found = warnings(&ndjson, "404").join(" ");
+    assert!(
+        found.contains("1 number") && found.contains("/records/0/status"),
+        "{found}"
+    );
 }

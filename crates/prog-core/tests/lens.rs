@@ -617,3 +617,25 @@ fn goal_reorders_same_kind_findings_without_demoting_stronger_evidence() {
         "pool goal should surface the pool line before the auth line: {pool:?}"
     );
 }
+
+#[test]
+fn a_lens_with_too_many_view_fields_is_refused() {
+    let manifest = |count: usize| -> prog_core::LensManifest {
+        let fields = (0..count)
+            .map(|index| (format!("f{index}"), serde_json::json!("/a")))
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::from_value(serde_json::json!({
+            "schema": "prog.lens_manifest", "id": "wide", "match": {"source_id": "observe"},
+            "view": {"root": "/items", "fields": fields}
+        }))
+        .unwrap()
+    };
+    assert!(prog_core::validate_lens_manifest(&manifest(256)).is_ok());
+    let error = prog_core::validate_lens_manifest(&manifest(257))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("view.fields") && error.contains("at most 256") && error.contains("257"),
+        "{error}"
+    );
+}
