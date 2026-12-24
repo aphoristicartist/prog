@@ -708,6 +708,30 @@ fn aws_secret_key_needs_aws_context_and_mixed_case() {
     assert_eq!(count, 0);
 }
 
+/// A folder named after AWS made a build path of just the right length a key.
+#[test]
+fn a_build_path_is_not_an_aws_secret_key() {
+    for folder in ["tmpXawsYZ", "tmpaWs3RG", "tmpAsia42"] {
+        let built = format!("{folder}/target/debug/deps/libinstalled");
+        assert_eq!(built.len(), 40);
+        let line = format!(
+            r#""filenames":["/tmp/.{built}_fixture-1f.rlib","/tmp/.{built}_fixture-1f.rmeta"]"#
+        );
+        assert_eq!(redact_sensitive_text(&line), (line.clone(), 0));
+    }
+    // One or two words between slashes can occur in a random key.
+    for secret in [
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "wJalrXUtnFE/deps/K7MDENG/bPxRfiCYEXAMPLE",
+        "wJalrXUtn/debug/deps/K7MDENGbPxRfiCYEXAM",
+    ] {
+        assert_eq!(secret.len(), 40);
+        let (redacted, count) = redact_sensitive_text(&format!("aws configured with {secret}"));
+        assert!(!redacted.contains(secret), "{redacted}");
+        assert_eq!(count, 1);
+    }
+}
+
 #[test]
 fn vendor_tokens_in_json_values_never_reach_the_store() {
     for (rule, token) in fake_vendor_tokens() {
