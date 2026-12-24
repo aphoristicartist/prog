@@ -5,7 +5,7 @@ use std::{
     io,
     pin::Pin,
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncRead, BufReader, ReadBuf},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
 };
 
 use super::{
@@ -38,14 +39,29 @@ const EXIT_GRACE: Duration = Duration::from_secs(3);
 /// status and last diagnostics are normally available at once.
 const CRASH_GRACE: Duration = Duration::from_millis(250);
 
-type ExitSlot = Arc<Mutex<Option<ExitStatus>>>;
+/// The server process. The transport and `ServerProcess` share it, because a
+/// server can die before the transport ever reads from it.
+struct ServerChild {
+    child: Child,
+    /// prog ended it, so its exit status says nothing about the server.
+    killed: bool,
+}
 
-/// What outlives the transport: diagnostics, the process group, and the exit
-/// status.
+impl ServerChild {
+    async fn exited(&mut self, wait: Duration) -> Option<ExitStatus> {
+        tokio::time::timeout(wait, self.child.wait())
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
+/// What outlives the transport: diagnostics, the process group, and the
+/// process itself.
 pub(super) struct ServerProcess {
     stderr: Option<StderrDrain>,
     group: OwnedProcessGroup,
-    exit: ExitSlot,
+    child: Arc<Mutex<ServerChild>>,
 }
 
 pub(super) fn spawn(
@@ -77,19 +93,21 @@ pub(super) fn spawn(
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(transport_error("server pipes are unavailable".to_string()));
     };
-    let exit = ExitSlot::default();
+    let child = Arc::new(Mutex::new(ServerChild {
+        child,
+        killed: false,
+    }));
     let limit = source.max_message_bytes.max(1);
     Ok((
         StdioTransport {
-            child,
+            child: Arc::clone(&child),
             pipes: AsyncRwTransport::new(TaskFieldReader::new(stdout, limit), stdin)
                 .with_max_line_length(limit),
-            exit: Arc::clone(&exit),
         },
         ServerProcess {
             stderr,
             group,
-            exit,
+            child,
         },
     ))
 }
@@ -126,11 +144,19 @@ impl ServerProcess {
             Some(stderr) => stderr.finish(CRASH_GRACE, StderrStopReason::Timeout).await,
             None => Capture::default(),
         };
+        // Ask before terminating the group, or the status would be prog's own.
+        let exit = tokio::time::timeout(CRASH_GRACE * 2, async {
+            let mut server = self.child.lock().await;
+            if server.killed {
+                return None;
+            }
+            server.exited(CRASH_GRACE).await
+        })
+        .await
+        .ok()
+        .flatten();
         self.group.terminate();
-        let exit = self
-            .exit
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let exit = exit
             .map(|status| format!("; the server process ended with {status}"))
             .unwrap_or_default();
         let stderr = excerpt(&capture)
@@ -141,21 +167,8 @@ impl ServerProcess {
 }
 
 pub(super) struct StdioTransport {
-    child: Child,
+    child: Arc<Mutex<ServerChild>>,
     pipes: AsyncRwTransport<RoleClient, TaskFieldReader<ChildStdout>, ChildStdin>,
-    exit: ExitSlot,
-}
-
-impl StdioTransport {
-    async fn reap(&mut self, wait: Duration) -> bool {
-        match tokio::time::timeout(wait, self.child.wait()).await {
-            Ok(Ok(status)) => {
-                *self.exit.lock().unwrap_or_else(|error| error.into_inner()) = Some(status);
-                true
-            }
-            _ => false,
-        }
-    }
 }
 
 impl Transport<RoleClient> for StdioTransport {
@@ -169,17 +182,15 @@ impl Transport<RoleClient> for StdioTransport {
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
-        let message = self.pipes.receive().await;
-        if message.is_none() {
-            self.reap(CRASH_GRACE).await;
-        }
-        message
+        self.pipes.receive().await
     }
 
     async fn close(&mut self) -> io::Result<()> {
         let closed = self.pipes.close().await;
-        if !self.reap(EXIT_GRACE).await {
-            self.child.kill().await?;
+        let mut server = self.child.lock().await;
+        if server.exited(EXIT_GRACE).await.is_none() {
+            server.killed = true;
+            server.child.kill().await?;
         }
         closed
     }
@@ -273,6 +284,23 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_server_that_died_before_the_first_message_still_names_its_exit_status() {
+        let source: McpSource = serde_json::from_value(json!({
+            "id": "early",
+            "command": "sh",
+            "args": ["-c", "echo no config >&2; exit 7"],
+        }))
+        .unwrap();
+        let context = ExecutionContext::inherit(None).unwrap();
+        let (transport, mut process) = spawn(&source, "discover", &context).unwrap();
+        // A write to a dead server fails, and then nothing is ever read.
+        drop(transport);
+        let message = process.describe_failure("broken pipe").await;
+        assert!(message.contains("exit status: 7"), "{message}");
+        assert!(message.contains("no config"), "{message}");
+    }
 
     async fn read(input: &[u8], limit: usize) -> Vec<u8> {
         let mut output = Vec::new();

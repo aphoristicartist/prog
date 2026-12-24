@@ -113,8 +113,9 @@ fn open_terminal_like(fd: RawFd) -> Option<(OwnedFd, OwnedFd)> {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            &mut settings,
-            &mut size,
+            // `*mut` on macOS and `*const` on Linux; a raw pointer fits both.
+            &raw mut settings,
+            &raw mut size,
         ) != 0
         {
             return None;
