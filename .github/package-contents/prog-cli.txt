@@ -49,12 +49,15 @@ src/commands/hints.rs
 src/commands/hook.rs
 src/commands/init.rs
 src/commands/lenses.rs
+src/commands/markup.rs
 src/commands/mcp_task.rs
 src/commands/meta.rs
 src/commands/mod.rs
 src/commands/navigation.rs
 src/commands/observe.rs
 src/commands/observe_input.rs
+src/commands/open_failures.rs
+src/commands/passthrough.rs
 src/commands/paths.rs
 src/commands/profiles.rs
 src/commands/receipt.rs
@@ -63,6 +66,7 @@ src/commands/route.rs
 src/commands/run.rs
 src/commands/select.rs
 src/commands/session.rs
+src/commands/shell_words.rs
 src/commands/shim.rs
 src/commands/source.rs
 src/commands/status.rs
@@ -71,3 +75,4 @@ src/commands/verification.rs
 src/main.rs
 src/obligation.rs
 src/reports.rs
+src/storage_guard.rs

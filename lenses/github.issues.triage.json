@@ -55,6 +55,7 @@
       "fixtures/github-issues.json"
     ],
     "negative": [
+      "fixtures/passing/github.issues.triage.json",
       "fixtures/counterexamples/text-log-normalized.json"
     ]
   }

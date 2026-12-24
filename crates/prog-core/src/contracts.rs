@@ -38,7 +38,8 @@ pub enum ReceiptVerdict {
     Failing,
     /// A previous comparable run failed and its failures are provably gone.
     Fixed,
-    /// A previous comparable run failed; this clean run cannot prove why.
+    /// A previous comparable run failed and this clean run cannot prove why, or
+    /// a test binary in this run never finished its report.
     NotProven,
     /// Succeeded with no failing comparable predecessor.
     Clean,
@@ -1025,8 +1026,10 @@ pub struct LensManifest {
 /// Declarative, data-only finding provider used by a lens manifest.
 ///
 /// `path` may contain `*` wildcard segments. A rule emits findings only for
-/// paths that actually exist in the persisted redacted payload. Optional
-/// `contains_any` terms further restrict matches without executing lens code.
+/// paths that hold a non-empty value in the persisted redacted payload.
+/// Optional `contains_any` terms further restrict matches without executing
+/// lens code. They are compared with string values, never with field names, and
+/// a value that states the term's absence (`0 failed`) does not match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct LensFindingRule {
@@ -1040,6 +1043,10 @@ pub struct LensFindingRule {
     pub severity: Option<String>,
     #[serde(default)]
     pub contains_any: Vec<String>,
+    /// JSON pointers, relative to the matched value, that `contains_any` is
+    /// limited to. They may contain `*` segments. Empty means the whole value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contains_in: Vec<String>,
     /// Data-only selectors for cross-observation identity. Keys are
     /// `subject`, `diagnostic_type`, `message_template`, and `file`; values
     /// are JSON pointers relative to the matched finding value.
@@ -1227,6 +1234,10 @@ pub struct CacheInfo {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub age_seconds: Option<u64>,
+    /// Age from which the cache policy recommends a refresh, before the entry
+    /// expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_after_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

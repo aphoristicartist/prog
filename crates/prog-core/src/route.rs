@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::coding_provider::node_test::is_test_run as is_node_test_run;
 use crate::{Extra, ROUTE_SCHEMA, RouteAssessment, RouteGuidance, RoutePolicy};
 
 /// Classify an argv vector without executing, parsing a shell string, or
@@ -120,9 +121,61 @@ pub fn is_verification_command(argv: &[String]) -> bool {
                     })
         }
         "playwright" => first == Some("test"),
+        "node" | "nodejs" => is_node_test_run(program, &argv[1..]),
         "dotnet" => first.is_some_and(|arg| matches!(arg, "test" | "build")),
         _ => false,
     }
+}
+
+/// Whether argv starts a program or a package script of the user's own
+/// (`cargo run`, `npm run dev`, `uv run app.py`), rather than a test, build,
+/// type-check, or lint run.
+pub fn is_program_run(argv: &[String]) -> bool {
+    let Some(program) = argv.first().and_then(|value| program_name(value)) else {
+        return false;
+    };
+    if argv.get(1).map(String::as_str) != Some("run") {
+        return false;
+    }
+    match program {
+        "cargo" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => !argv[2..]
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(|script| is_verification_script(script)),
+        "uv" => !is_verification_command(argv),
+        _ => false,
+    }
+}
+
+/// Whether a package script's name says that it tests, builds, or lints. One
+/// that watches (`test:watch`) never ends and is used from the keyboard.
+fn is_verification_script(name: &str) -> bool {
+    let has = |words: &[&str]| {
+        name.split([':', '-', '_', '.'])
+            .any(|word| words.contains(&word))
+    };
+    !has(&["watch"])
+        && has(&[
+            "test",
+            "tests",
+            "e2e",
+            "spec",
+            "unit",
+            "integration",
+            "build",
+            "compile",
+            "bundle",
+            "lint",
+            "check",
+            "typecheck",
+            "types",
+            "tsc",
+            "ci",
+            "verify",
+            "validate",
+            "coverage",
+        ])
 }
 
 fn program_name(value: &str) -> Option<&str> {
@@ -211,6 +264,10 @@ fn noisy_command(program: &str, args: &[String]) -> bool {
         }
         "npx" | "bunx" | "pnpx" => launches_test_runner(args),
         "playwright" => first == Some("test"),
+        // Only Node's own test runner; a watching one never ends.
+        "node" | "nodejs" => {
+            is_node_test_run(program, args) && !args.iter().any(|arg| arg == "--watch")
+        }
         "uv" => first == Some("run"),
         "ruff" => first == Some("check"),
         "biome" => first.is_some_and(|arg| matches!(arg, "check" | "ci" | "lint")),
@@ -316,6 +373,39 @@ mod tests {
     }
 
     #[test]
+    fn program_runs_are_told_from_test_build_and_lint_runs() {
+        for command in [
+            &["cargo", "run", "--release"][..],
+            &["npm", "run", "dev"],
+            &["npm", "run", "--silent", "start"],
+            &["pnpm", "run", "test:watch"],
+            &["bun", "run", "server.ts"],
+            &["yarn", "run"],
+            &["uv", "run", "app.py"],
+            &["uv", "run", "python", "-m", "http.server"],
+        ] {
+            assert!(is_program_run(&argv(command)), "{command:?}");
+        }
+        for command in [
+            &["cargo", "test"][..],
+            &["cargo", "test", "run"],
+            &["npm", "test"],
+            &["npm", "run", "test"],
+            &["npm", "run", "test:unit"],
+            &["pnpm", "run", "build"],
+            &["yarn", "run", "--silent", "type-check"],
+            &["uv", "run", "pytest", "-q"],
+            &["uv", "run", "python", "-m", "unittest"],
+            &["uv", "run", "ruff", "check"],
+            &["npm", "audit"],
+            &["vitest", "run"],
+            &["go", "run", "."],
+        ] {
+            assert!(!is_program_run(&argv(command)), "{command:?}");
+        }
+    }
+
+    #[test]
     fn route_table_is_conservative_and_never_substitutes_argv() {
         let cases = [
             (argv(&["pytest", "-q"]), RouteGuidance::Progressive),
@@ -338,6 +428,11 @@ mod tests {
             // matches only, so unknown commands stay unknown.
             (argv(&["vitest", "run"]), RouteGuidance::Progressive),
             (argv(&["playwright", "test"]), RouteGuidance::Progressive),
+            (argv(&["node", "--test"]), RouteGuidance::Progressive),
+            (
+                argv(&["node", "--import", "tsx", "--test", "a.test.ts"]),
+                RouteGuidance::Progressive,
+            ),
             (argv(&["deno", "test"]), RouteGuidance::Progressive),
             (argv(&["uv", "run", "pytest"]), RouteGuidance::Progressive),
             (argv(&["ruff", "check", "."]), RouteGuidance::Progressive),
@@ -421,6 +516,12 @@ mod tests {
             (argv(&["terraform", "validate"]), RouteGuidance::Unknown),
             (argv(&["gh", "run", "list"]), RouteGuidance::Unknown),
             (argv(&["gh", "issue", "list"]), RouteGuidance::Unknown),
+            (argv(&["node", "--test", "--watch"]), RouteGuidance::Unknown),
+            (argv(&["node", "server.js"]), RouteGuidance::Unknown),
+            (
+                argv(&["node", "server.js", "--test"]),
+                RouteGuidance::Unknown,
+            ),
             (argv(&["tsc", "--version"]), RouteGuidance::Raw),
             (argv(&["trivy", "--version"]), RouteGuidance::Raw),
             (argv(&["semgrep", "--version"]), RouteGuidance::Raw),

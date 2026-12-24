@@ -1,0 +1,131 @@
+{
+ "combined": [
+  {
+   "index": 0,
+   "stream": "stderr",
+   "text": "   Compiling error-chain v0.1.0\n    Finished `test` profile",
+   "byte_count": 60
+  },
+  {
+   "index": 1,
+   "stream": "stdout",
+   "text": "running 2 tests\ntest reports_error_when_login_failed ... ok\ntest panics_on_failure - should panic ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored",
+   "byte_count": 153
+  }
+ ],
+ "command": {
+  "capture_id": "passing_cargo-test",
+  "argv": [
+   "cargo",
+   "test"
+  ],
+  "argv_count": 2,
+  "cwd": "/work/repo",
+  "started_at": "2026-07-06T12:00:00.000Z",
+  "ended_at": "2026-07-06T12:00:00.000Z",
+  "duration_ms": 100,
+  "success": true,
+  "exit_code": 0,
+  "signal": null,
+  "timed_out": false,
+  "cancelled": false,
+  "spawn_error": null,
+  "out": null
+ },
+ "failure_sections": [],
+ "format": "run",
+ "provider": {
+  "schema": "prog.coding_provider",
+  "provider": "cargo_rustc.v1",
+  "input_format": "cargo_libtest_text",
+  "match_confidence": 0.9,
+  "complete": true,
+  "selection": {
+   "scopes": [
+    "cargo:test:default"
+   ],
+   "exhaustive": true
+  },
+  "limits": {
+   "max_input_bytes": 1048576,
+   "max_lines": 10000,
+   "max_items": 512,
+   "max_output_bytes": 1048576,
+   "input_bytes": 211,
+   "lines_examined": 7,
+   "items_emitted": 2,
+   "output_bytes": 457,
+   "bound_hit": false
+  },
+  "normalized": {
+   "diagnostics": [],
+   "tests": [
+    {
+     "node_id": "panics_on_failure - should panic",
+     "status": "passed",
+     "evidence_stream": "stdout",
+     "evidence_line": 3
+    },
+    {
+     "node_id": "reports_error_when_login_failed",
+     "status": "passed",
+     "evidence_stream": "stdout",
+     "evidence_line": 2
+    }
+   ],
+   "structured_seen": false,
+   "test_summary_seen": true,
+   "counts": {
+    "passed": 2,
+    "failed": 0,
+    "error": 0,
+    "skipped": 0,
+    "xfailed": 0,
+    "xpassed": 0,
+    "executed": 2
+   },
+   "test_failure_seen": false,
+   "exact_harness": false,
+   "no_fail_fast": false,
+   "harnesses": {
+    "started": 0,
+    "reports": 1,
+    "finished": 1,
+    "unfinished": []
+   },
+   "names_every_test_that_ran": false
+  },
+  "warnings": []
+ },
+ "stderr": {
+  "format": "text",
+  "text": "   Compiling error-chain v0.1.0\n    Finished `test` profile",
+  "head": [
+   "   Compiling error-chain v0.1.0",
+   "    Finished `test` profile"
+  ],
+  "tail": [],
+  "line_count": 2,
+  "byte_count": 60,
+  "captured_bytes": 60,
+  "truncated": false,
+  "utf8_valid": true
+ },
+ "stdout": {
+  "format": "text",
+  "text": "running 2 tests\ntest reports_error_when_login_failed ... ok\ntest panics_on_failure - should panic ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored",
+  "head": [
+   "running 2 tests",
+   "test reports_error_when_login_failed ... ok",
+   "test panics_on_failure - should panic ... ok",
+   "",
+   "test result: ok. 2 passed; 0 failed; 0 ignored"
+  ],
+  "tail": [],
+  "line_count": 5,
+  "byte_count": 153,
+  "captured_bytes": 153,
+  "truncated": false,
+  "utf8_valid": true
+ }
+}

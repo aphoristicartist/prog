@@ -3,14 +3,14 @@
     ".agents/prog-hooks/README.md": "f613750a0806f504413606254242883e6bd46c0f6a86221d3764bf50b36e0137",
     ".agents/prog-hooks/manifest.json": "9a5f25e3ffeb3ea20dd576a6f7eab7ec3807a01f69e3cb52c6e87d5b7d783ea7",
     ".agents/prog-hooks/prog-run.sh": "dda88721af931763f8df7ea555e039efcea2abc6ab31dabea8946aacad0478cb",
-    ".agents/prog-hooks/uninstall.sh": "79dabdeca624b5d7bd7edf7d72ae3461034d8b81ce9af28fb2cd5a06886ab65a",
+    ".agents/prog-hooks/uninstall.sh": "71981007c37ed8590029de10195b047fe633708579203cc4ab836ddcc04f585e",
     ".agents/skills/prog/SKILL.md": "9a092adb69213b5c7f24f2c7f968ac840cc826ce312f6bd523608675530b9b2a"
   },
   "codex": {
     ".codex/prog-hooks/README.md": "5e1886f4439e9812d40aad9fead55e221a80a7fb4fed338e9b1e28c1f1570d86",
     ".codex/prog-hooks/manifest.json": "a09733cc9c0722f459a7d52b2f2a9d61d5a24b1d48ff27836b5e67775bcaa535",
     ".codex/prog-hooks/prog-run.sh": "3df50f3639cda9bdfeadf13f730cdfec303876ef945b41c66912392a637b73ab",
-    ".codex/prog-hooks/uninstall.sh": "bf07f8cc38335093c81e0781b782b646df4d270afb41b361baae43213011526f",
+    ".codex/prog-hooks/uninstall.sh": "f83cd171f5de5abe99146679c685b549158d7315cd2da6330c89731a99808319",
     ".agents/skills/prog/SKILL.md": "9a092adb69213b5c7f24f2c7f968ac840cc826ce312f6bd523608675530b9b2a"
   },
   "claude-code": {

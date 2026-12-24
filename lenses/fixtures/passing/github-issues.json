@@ -1,0 +1,63 @@
+{
+ "combined": [
+  {
+   "index": 0,
+   "stream": "stdout",
+   "text": "[{\"number\": 1, \"title\": \"Improve error messages\", \"state\": \"OPEN\"}]",
+   "byte_count": 68
+  }
+ ],
+ "command": {
+  "capture_id": "passing_github-issues",
+  "argv": [
+   "gh",
+   "test"
+  ],
+  "argv_count": 2,
+  "cwd": "/work/repo",
+  "started_at": "2026-07-06T12:00:00.000Z",
+  "ended_at": "2026-07-06T12:00:00.000Z",
+  "duration_ms": 100,
+  "success": true,
+  "exit_code": 0,
+  "signal": null,
+  "timed_out": false,
+  "cancelled": false,
+  "spawn_error": null,
+  "out": null
+ },
+ "failure_sections": [],
+ "format": "run",
+ "provider": null,
+ "stderr": {
+  "format": "text",
+  "text": "",
+  "head": [],
+  "tail": [],
+  "line_count": 0,
+  "byte_count": 0,
+  "captured_bytes": 0,
+  "truncated": false,
+  "utf8_valid": true
+ },
+ "stdout": {
+  "format": "json",
+  "text": "[{\"number\": 1, \"title\": \"Improve error messages\", \"state\": \"OPEN\"}]",
+  "head": [
+   "[{\"number\": 1, \"title\": \"Improve error messages\", \"state\": \"OPEN\"}]"
+  ],
+  "tail": [],
+  "line_count": 1,
+  "byte_count": 68,
+  "captured_bytes": 68,
+  "truncated": false,
+  "utf8_valid": true,
+  "json": [
+   {
+    "number": 1,
+    "title": "Improve error messages",
+    "state": "OPEN"
+   }
+  ]
+ }
+}

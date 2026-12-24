@@ -1,0 +1,20 @@
+{
+ "error": null,
+ "id": "resp_1",
+ "object": "response",
+ "output": [
+  {
+   "type": "message",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "The type error was caused by a missing code path."
+    }
+   ]
+  }
+ ],
+ "status": "completed",
+ "usage": {
+  "input_tokens": "[REDACTED:secret_field]"
+ }
+}

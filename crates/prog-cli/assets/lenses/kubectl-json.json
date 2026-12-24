@@ -5,9 +5,9 @@
   "view": {"root": "/items", "limit": 20, "depth": 5, "fields": {"name": "/metadata/name", "namespace": "/metadata/namespace", "phase": "/status/phase", "reason": "/status/reason", "conditions": "/status/conditions", "containers": "/status/containerStatuses"}},
   "omit": [{"path": "/items/*/metadata/managedFields", "reason": "deep_object", "detail": "managed fields remain cursor-expandable", "expandable": true}],
   "findings": [
-    {"kind": "kubernetes_failure", "path": "/items/*/status", "confidence": 0.94, "reason": "Kubernetes resource status contains a failure or unhealthy condition", "title": "unhealthy Kubernetes resource", "severity": "error", "contains_any": ["failed", "error", "crashloopbackoff", "imagepullbackoff", "unschedulable"]}
+    {"kind": "kubernetes_failure", "path": "/items/*/status", "confidence": 0.94, "reason": "Kubernetes status has a phase or reason that names a failure", "title": "unhealthy Kubernetes resource", "severity": "error", "contains_any": ["failed", "error", "lost", "crashloopbackoff", "backofflimitexceeded", "deadlineexceeded", "imagepullbackoff", "errimage", "invalidimagename", "oomkilled", "evicted", "unschedulable", "minimumreplicasunavailable", "kubeletnotready", "nodestatusunknown", "kubelethasdiskpressure", "kubelethasinsufficient"], "contains_in": ["/phase", "/reason", "/conditions/*/reason", "/containerStatuses/*/state/*/reason", "/initContainerStatuses/*/state/*/reason"]}
   ],
   "next_actions": [{"kind": "evidence", "path": "/items/{index}/status", "reason": "cite the selected resource status"}],
   "invariants": ["resource_names_and_statuses_come_from_payload", "managed_fields_remain_expandable", "redaction_precedes_lens_projection"],
-  "fixtures": {"positive": ["fixtures/kubectl-pods.json"], "negative": ["fixtures/counterexamples/text-log-normalized.json"]}
+  "fixtures": {"positive": ["fixtures/kubectl-pods.json"], "negative": ["fixtures/passing/kubectl-json.json", "fixtures/counterexamples/text-log-normalized.json"]}
 }

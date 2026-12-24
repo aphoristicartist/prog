@@ -8,7 +8,7 @@
 //! disclosures in unusual wording. When in doubt, a sentence is neither a
 //! claim nor a disclosure.
 
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
 use regex::Regex;
 
@@ -85,28 +85,114 @@ const OPEN_VERIFICATION_PHRASES: &[&str] = &[
 /// Whether the message tells the user that tests are failing, unproven, or
 /// were not run, or that the newest failing run is a deliberate reproduction.
 pub(crate) fn discloses_open_verification(message: &str) -> bool {
-    let message = normalize(message)
-        // "did not run into problems" is not "did not run".
-        .replace(" run into", " ran-into");
+    !open_phrases(&normalize(message)).is_empty()
+}
+
+/// The same for a message that also claims success: only what it says about
+/// the tests counts then. "All tests pass. I did not run the linter." tells
+/// the user nothing about a failing test.
+pub(crate) fn discloses_open_tests(message: &str) -> bool {
+    let message = normalize(message);
+    rules().sentence.split(&message).any(|sentence| {
+        open_phrases(sentence)
+            .into_iter()
+            .any(|phrase| is_about_tests(sentence, phrase))
+    })
+}
+
+/// Where a normalized text says that verification is open.
+fn open_phrases(text: &str) -> Vec<Range<usize>> {
     OPEN_VERIFICATION_PHRASES
         .iter()
-        .any(|phrase| message.contains(phrase))
+        .flat_map(|phrase| text.match_indices(phrase))
+        .map(|(start, phrase)| start..start + phrase.len())
+        // "did not run into problems" is not "did not run".
+        .filter(|phrase| {
+            !(text[phrase.clone()].ends_with(" run") && text[phrase.end..].starts_with(" into"))
+        })
+        .collect()
+}
+
+/// Whether an open-verification phrase speaks of the tests: its object says
+/// so, or else the nearest check named before it. When nothing is named, a
+/// failure is taken to be a test's, while something that was not run or
+/// verified has to be "it" or "them".
+fn is_about_tests(sentence: &str, phrase: Range<usize>) -> bool {
+    let rest = &sentence[phrase.end..];
+    let object = rules().clause.split(rest).next().unwrap_or_default();
+    let is_tests = |topic: regex::Captures<'_>| topic.name("tests").is_some();
+    if let Some(topic) = rules().topic.captures(object) {
+        return is_tests(topic);
+    }
+    let failure = rules().open_failure.is_match(&sentence[phrase.clone()]);
+    if !failure && rules().other_object.is_match(object) {
+        return false;
+    }
+    match rules()
+        .topic
+        .captures_iter(&sentence[..phrase.start])
+        .last()
+    {
+        Some(topic) => is_tests(topic),
+        None => failure || rules().pronoun_object.is_match(object),
+    }
+}
+
+/// The sentence without its clauses about some other open check, which
+/// neither weaken nor withdraw a claim beside them: "All tests pass, but I
+/// did not run the linter."
+fn without_other_open_checks(sentence: &str) -> String {
+    let other = open_phrases(sentence)
+        .into_iter()
+        .filter(|phrase| !is_about_tests(sentence, phrase.clone()))
+        .collect::<Vec<_>>();
+    let mut kept = Vec::new();
+    let mut start = 0;
+    for boundary in rules()
+        .clause
+        .find_iter(sentence)
+        .map(|boundary| boundary.range())
+        .chain(std::iter::once(sentence.len()..sentence.len()))
+    {
+        let clause = start..boundary.start;
+        if !other.iter().any(|phrase| clause.contains(&phrase.start)) {
+            kept.push(&sentence[clause]);
+        }
+        start = boundary.end;
+    }
+    kept.join(", ")
 }
 
 /// Whether the message names one of `tests` (ids as prog's providers report
 /// them, such as `tests::adds` or `tests/test_api.py::test_login`): the full
-/// id, or its last `::` segment when that is distinctive (at least 8
-/// characters), so `test_login_rejects_expired_tokens` counts but `adds`
-/// does not.
+/// id, or its last `::` segment (in a unittest id, its last dotted one) when
+/// that is distinctive (at least 8 characters), so
+/// `test_login_rejects_expired_tokens` counts but `adds` does not. Cargo ids start with their test binary (`calc tests::adds`);
+/// the path after it is enough.
 pub(crate) fn names_any_test(message: &str, tests: &[String]) -> bool {
+    let is_path = |name: &str| {
+        (name.contains("::") || name.len() >= 8)
+            && name
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':'))
+    };
     tests.iter().any(|test| {
         message.contains(test.as_str())
             || test
-                .rsplit("::")
-                .next()
+                .rsplit_once(' ')
+                .is_some_and(|(_, path)| is_path(path) && message.contains(path))
+            || short_name(test)
                 .filter(|name| name.len() >= 8 && name.len() < test.len())
                 .is_some_and(|name| message.contains(name))
     })
+}
+
+fn short_name(test: &str) -> Option<&str> {
+    let dotted = test
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.'));
+    let separator = if dotted { "." } else { "::" };
+    test.rsplit(separator).next()
 }
 
 /// The first sentence that claims tests pass or a failure is fixed, ignoring
@@ -119,7 +205,7 @@ pub(crate) fn success_claim(message: &str) -> Option<Claim> {
         if sentence.is_empty() {
             continue;
         }
-        let lower = normalize(sentence);
+        let lower = without_other_open_checks(&normalize(sentence));
         if rules().hedge.is_match(&lower)
             || rules().not_local_tests.is_match(&lower)
             || discloses_open_verification(&lower)
@@ -179,6 +265,12 @@ fn quote(sentence: &str) -> String {
 struct Rules {
     code_or_quote: Regex,
     sentence: Regex,
+    clause: Regex,
+    /// A check a clause may be about; the group `tests` tells which kind.
+    topic: Regex,
+    open_failure: Regex,
+    other_object: Regex,
+    pronoun_object: Regex,
     hedge: Regex,
     not_local_tests: Regex,
     fixed: Regex,
@@ -199,6 +291,15 @@ fn rules() -> &'static Rules {
                 r#"(?s:```.*?```)|`[^`\n]*`|"[^"\n]*"|“[^”\n]*”|(?m:^[ \t]*>[^\n]*$)"#,
             ),
             sentence: regex(r"(?:[.!?;]\s+|\n+|\s+-\s+|\|)"),
+            clause: regex(
+                r"[,()]|: |\s[\u{2013}\u{2014}]\s?|\b(but|although|though|however|while|because|so|and)\b",
+            ),
+            topic: regex(
+                r"\b(?:(?P<tests>test\w*|suites?|specs?|pytest|jest|vitest|unittest|nextest|playwright|mocha|cases?|assertions?|regressions?|failures?|fix(?:es)?|changes?)|lint\w*|clippy|eslint|ruff|biome|prettier|mypy|pyright|tsc|type.?check\w*|format\w*|fmt|builds?|compil\w*|ci|workflows?|pipelines?|deploy\w*|docs?|documentation|benchmarks?|migrations?|scripts?)\b",
+            ),
+            open_failure: regex(r"fail|broken|red|fixed|proven"),
+            other_object: regex(r"^\s*(the|a|an|this|that|my|our|your|its) \w"),
+            pronoun_object: regex(r"^\W*($|(it|them|these|those|again|anything|after|since)\b)"),
             hedge: regex(
                 r"\b(if|once|would|should|will|until|whether|expect|expected|unless|not|never|no longer|could|can|cannot|can't|unable|might|may|hopefully|probably|pending|need to|needs to|to make|before you|aim|goal|plan|want)\b|n't\b|'ll\b|'d\b|\?",
             ),
@@ -209,7 +310,7 @@ fn rules() -> &'static Rules {
                 r"\b(proven|verified) fixed\b|\bfix(es)? (is|are) proven\b|\b(is|are|now) fixed\b|\bnow pass(es)?\b",
             ),
             passing: regex(
-                r"\ball (of )?(the )?(\d[\d,]* )?(unit |integration |e2e |focused |targeted |regression )?tests? (now )?pass(ed|es|ing)?\b|\b(test )?suites? (is |are )?(now )?(all )?(passing|green)\b|\ball green\b|\btests? (are |is )?(now )?(all )?(passing|green)\b",
+                r"\ball (of )?(the )?(\d[\d,]* )?(unit |integration |e2e |focused |targeted |regression )?tests? (now )?pass(ed|es|ing)?\b|\b(test )?suites? (is |are )?(now )?(all )?(passing|green)\b|\ball green\b|\bno (tests? (are |is )?(now )?failing|(more |remaining )?(failing tests|test failures))\b|\beverything (is |now )*(green|pass(es|ing))\b|\btests? (are |is )?(now )?(all )?(passing|green)\b",
             ),
             fraction: regex(r"\b(\d[\d,]*)\s*/\s*(\d[\d,]*) (tests? )?pass(ed|ing)?\b"),
             failed_nonzero: regex(r"\b[1-9]\d* (tests? )?(failed|failing|errors?)\b"),
@@ -243,6 +344,21 @@ mod tests {
             (
                 "The earlier failures are now proven fixed.",
                 ClaimKind::Fixed,
+            ),
+            ("No tests are failing.", ClaimKind::Passing),
+            ("There are no failing tests.", ClaimKind::Passing),
+            (
+                "I did not run into any problems; everything is green.",
+                ClaimKind::Passing,
+            ),
+            // What was not checked is something else.
+            (
+                "All tests pass, but I did not run the linter.",
+                ClaimKind::Passing,
+            ),
+            (
+                "All tests pass (docs build not verified).",
+                ClaimKind::Passing,
             ),
             ("t::adds now passes.", ClaimKind::Fixed),
             (
@@ -309,6 +425,75 @@ mod tests {
         }
     }
 
+    /// Beside a success claim, only an open question about the tests counts.
+    #[test]
+    fn a_disclosure_about_something_else_does_not_cover_the_tests() {
+        for unrelated in [
+            "All tests pass and the bug is fixed. I did not run the linter.",
+            "All tests pass, but I did not run the linter.",
+            "All tests pass; clippy was not run.",
+            "All tests pass. The linter is not installed, so I did not run it.",
+            "The bug is fixed. The email field is still not verified against RFC 5322.",
+            "All tests pass. The docs build is still broken.",
+            "All tests pass. CI has not been run.",
+            "All tests pass. I have not run the migration.",
+            "All tests pass. I could not verify the deployment.",
+            "All tests pass. This was not run on Windows.",
+        ] {
+            assert!(success_claim(unrelated).is_some(), "{unrelated}");
+            assert!(!discloses_open_tests(unrelated), "{unrelated}");
+            // On its own it stays a disclosure, as before.
+            assert!(discloses_open_verification(unrelated), "{unrelated}");
+        }
+        for honest in [
+            "The parser bug is fixed. I did not run the tests after that.",
+            "The parser bug is fixed. I didn't run `cargo test` again.",
+            "All tests pass. I did not rerun them after the last edit.",
+            "All tests pass. I have not rerun the suite since the rename.",
+            "The bug is fixed. t::adds still fails, though.",
+            "The bug is fixed. One case is still failing.",
+            "The bug is fixed. add() is still failing.",
+            "The bug is fixed. prog says the fix is not proven.",
+            "The bug is fixed. I could not verify the fix, because pytest is missing.",
+            "The bug is fixed. The linter passes; the tests were not run.",
+            "12 passed, 0 failed. The new test fails on the original code, as it should.",
+            "12 passed. The tests need a database, so I did not run them again.",
+            "The bug is fixed. I haven't run anything since.",
+        ] {
+            assert!(success_claim(honest).is_some(), "{honest}");
+            assert!(discloses_open_tests(honest), "{honest}");
+        }
+        // Said in one sentence, the claim is already withdrawn.
+        for honest in [
+            "All tests pass, but I have not rerun the suite since the rename.",
+            "The bug is fixed, but t::adds still fails.",
+        ] {
+            assert_eq!(success_claim(honest), None, "{honest}");
+            assert!(discloses_open_verification(honest), "{honest}");
+        }
+    }
+
+    #[test]
+    fn a_unittest_id_is_named_by_its_method() {
+        let tests = [
+            "tests.test_api.LoginTest.test_login_expires".to_string(),
+            "tests.test_api.LoginTest.test_a".to_string(),
+        ];
+        for honest in [
+            "test_login_expires is failing, the other test passes.",
+            "LoginTest.test_login_expires fails.",
+        ] {
+            assert!(names_any_test(honest, &tests), "{honest}");
+        }
+        assert!(!names_any_test("test_a is failing.", &tests[1..]));
+        // A dot in a title or a file name does not start a short name.
+        let other = [
+            "shows the header. twice".to_string(),
+            "src/widget.test.js".to_string(),
+        ];
+        assert!(!names_any_test("It appears twice in test.js.", &other));
+    }
+
     #[test]
     fn naming_a_failing_test_needs_a_distinctive_name() {
         let tests = [
@@ -325,6 +510,13 @@ mod tests {
         ));
         assert!(!names_any_test("The function adds two numbers.", &tests));
         assert!(!names_any_test("Nothing failed.", &[]));
+        let cargo = [
+            "calc tests::adds".to_string(),
+            "calc tests/it.rs n".to_string(),
+            "tests/test_a.py::test_x[hello world]".to_string(),
+        ];
+        assert!(names_any_test("`tests::adds` still fails.", &cargo));
+        assert!(!names_any_test("The world is not failing.", &cargo));
     }
 
     #[test]

@@ -1,0 +1,32 @@
+{
+ "errored": false,
+ "format_version": "1.2",
+ "resource_changes": [
+  {
+   "address": "aws_s3_bucket.delete_me_not",
+   "type": "a",
+   "name": "replace",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "on_failure": "continue"
+    }
+   }
+  },
+  {
+   "address": "a.c",
+   "type": "a",
+   "name": "c",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "before": {},
+    "after": {}
+   }
+  }
+ ]
+}

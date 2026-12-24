@@ -75,8 +75,12 @@ asked for. The same cursor always returns the same bytes.
   so `prog evidence <cursor> --path <row path>/body` returns to it. A record
   whose filter field is redacted is counted as `unknown`, never as matching.
 - `prog expand <cursor> --path <pointer> --limit N` reveals one slice; for a
-  long string, `--limit` is its character count. `prog search` previews show
-  the window around the match.
+  long string, `--limit` is its character count. When the slice does not fit the
+  budget, prog returns as much as fits plus `next_offset`; continue with
+  `--offset <next_offset>`. This pages arrays, objects, and long strings to the
+  end without loss. When not even part of one item fits, the answer is a
+  `budget_too_small` error that names the budget it needs. `prog search` previews show the window around the match and
+  `matched` is the true number of matches.
 - Capture the same command, file, or call again and the envelope's
   `changes_since.records` lists records added, removed, and changed (with
   before and after values). `prog delta <old> <new> [--key id]` returns all of
@@ -118,7 +122,8 @@ A narrower rerun and a real fix produce the same absence.
 
 ## Long-Running MCP Tasks
 
-When an MCP tool returns a task reference instead of a result, use
+A source that is an MCP server can be a local command or a URL; both are called
+with `prog call`. When an MCP tool returns a task reference instead of a result, use
 `prog mcp-task start|get|result|cancel <source> ...`. Each step records its own
 observation, and an unreachable task is preserved as unavailable evidence rather
 than reported as an empty result.
@@ -129,6 +134,9 @@ than reported as an empty result.
 - For a new source, run
   `prog discover <source> --kind http|cli|mcp --seed <path-or-json>`.
 - Do not add `--probe` by default; probing is an explicit read-only decision.
+- Before claiming a paginated answer is complete, check that
+  `pagination.stop_reason` is `no_more`. Any other value means pages are left.
+- A call that failed is not reused: calling again reaches the source.
 - Use `--refresh` when staleness warnings appear and freshness matters.
 - Use `--yes` only after telling the user a mutation is about to happen.
 - Run `prog meta` or `prog meta <ContractName>` for contract details instead

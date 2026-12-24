@@ -5,14 +5,15 @@
 //! names passing tests there, even with `--verbose`. Text output still yields
 //! the summary counts and the failing tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
+use super::js_source::{Inverted, ReadSource, inverted_tests};
 use super::verification::Completion;
 use super::{
-    CodingProviderResult, InputLine, MAX_PROVIDER_ITEMS, NormalizedTest, bounded_text,
-    provider_result,
+    CodingProviderResult, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, REPEATED, bounded_text,
+    provider_result, repeated_title,
 };
 use crate::SelectionCoverage;
 
@@ -198,7 +199,7 @@ fn invocation(launch: &Launch<'_>) -> Invocation {
     }
 }
 
-pub(super) fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
@@ -220,6 +221,13 @@ pub(super) fn strip_ansi(text: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     Passed,
+    /// Passed because it was expected to fail: `test.failing`, `test.fails`.
+    XFailed,
+    /// Passed, but its file marks tests as expected to fail in a way that
+    /// leaves open which ones.
+    Unverified,
+    /// Passed only on a retry.
+    Flaky,
     Skipped,
     Failed,
     /// A test file that failed to load or run.
@@ -230,6 +238,9 @@ impl Status {
     fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "passed",
+            Self::XFailed => "xfailed",
+            Self::Unverified => "unverified",
+            Self::Flaky => "flaky",
             Self::Skipped => "skipped",
             Self::Failed => "failed",
             Self::Error => "error",
@@ -239,9 +250,12 @@ impl Status {
     fn rank(self) -> u8 {
         match self {
             Self::Passed => 0,
-            Self::Skipped => 1,
-            Self::Failed => 2,
-            Self::Error => 3,
+            Self::XFailed => 1,
+            Self::Unverified => 2,
+            Self::Flaky => 3,
+            Self::Skipped => 4,
+            Self::Failed => 5,
+            Self::Error => 6,
         }
     }
 }
@@ -256,31 +270,69 @@ struct Record {
 
 #[derive(Default)]
 struct Parsed {
-    records: BTreeMap<String, Record>,
+    /// Every result by the id of its test. Tests may share an id.
+    records: Vec<(String, Record)>,
     bound_hit: bool,
     malformed: bool,
 }
 
 impl Parsed {
     fn record(&mut self, id: String, record: Record) {
-        if let Some(existing) = self.records.get_mut(&id) {
-            if record.status.rank() > existing.status.rank() {
-                *existing = record;
-            }
-            return;
-        }
-        if self.records.len() >= MAX_PROVIDER_ITEMS {
+        if self.records.len() >= MAX_PROVIDER_TESTS {
             self.bound_hit = true;
             return;
         }
-        self.records.insert(id, record);
+        self.records.push((id, record));
     }
 
     fn count(&self, status: Status) -> u64 {
         self.records
-            .values()
-            .filter(|record| record.status == status)
+            .iter()
+            .filter(|(_, record)| record.status == status)
             .count() as u64
+    }
+
+    /// Jest prints its failures again in a closing summary, so in text one id
+    /// is one test.
+    fn merge_repeats(&mut self) {
+        let mut merged = BTreeMap::<String, Record>::new();
+        for (id, record) in std::mem::take(&mut self.records) {
+            match merged.get(&id) {
+                Some(known) if known.status.rank() >= record.status.rank() => {}
+                _ => {
+                    merged.insert(id, record);
+                }
+            }
+        }
+        self.records = merged.into_iter().collect();
+    }
+
+    /// A report lists each result once, so tests with one id are different
+    /// tests: `test.each` without a placeholder, or a file that runs in two
+    /// projects. `runs` counts how often each file ran.
+    fn number_repeats(&mut self, runs: &BTreeMap<String, usize>) {
+        let mut shared = BTreeMap::<String, usize>::new();
+        for (id, _) in &self.records {
+            *shared.entry(id.clone()).or_default() += 1;
+        }
+        for (id, _) in &mut self.records {
+            let count = runs.get(id).or_else(|| shared.get(id)).copied();
+            if let Some(count @ 2..) = count {
+                *id = repeated_title(id, count);
+            }
+        }
+        self.records
+            .sort_by(|(left, _), (right, _)| left.cmp(right));
+    }
+
+    /// Failures beyond the first of each id.
+    fn repeated_failures(&self) -> u64 {
+        let failing = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.status.rank() >= Status::Failed.rank())
+            .map(|(id, _)| id);
+        failing.clone().count() as u64 - failing.collect::<BTreeSet<_>>().len() as u64
     }
 }
 
@@ -368,19 +420,61 @@ fn relative<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
         .unwrap_or(path)
 }
 
-fn parse_report(report: &Value, cwd: Option<&str>) -> (Parsed, ReportFacts) {
+/// How much a `passed` assertion is worth. Jest counts attempts and marks
+/// `test.failing`; Vitest keeps the errors of failed attempts on a test that
+/// passed later, and leaves `test.fails` to its file (`inverted`).
+fn passed_status(assertion: &Value, title: &str, inverted: &mut dyn FnMut() -> Inverted) -> Status {
+    let non_empty = |key: &str| {
+        assertion
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    if assertion["invocations"].as_u64().is_some_and(|n| n > 1)
+        || non_empty("retryReasons")
+        || non_empty("failureMessages")
+    {
+        return Status::Flaky;
+    }
+    match assertion.get("failing").and_then(Value::as_bool) {
+        Some(true) => Status::XFailed,
+        Some(false) => Status::Passed,
+        None => match inverted() {
+            Inverted::Titles(titles) if titles.contains(title) => Status::XFailed,
+            Inverted::Titles(_) => Status::Passed,
+            Inverted::Unknown => Status::Unverified,
+        },
+    }
+}
+
+fn parse_report(
+    report: &Value,
+    cwd: Option<&str>,
+    read_source: ReadSource<'_>,
+) -> (Parsed, ReportFacts) {
     let mut parsed = Parsed::default();
+    let mut runs = BTreeMap::<String, usize>::new();
     let mut assertion_statuses = BTreeMap::new();
     let files = report["testResults"].as_array().expect("validated report");
-    if files.len() > MAX_PROVIDER_ITEMS {
+    if files.len() > MAX_PROVIDER_TESTS {
         parsed.bound_hit = true;
     }
-    for (file_index, file) in files.iter().enumerate().take(MAX_PROVIDER_ITEMS) {
+    for (file_index, file) in files.iter().enumerate().take(MAX_PROVIDER_TESTS) {
         let Some(name) = file.get("name").and_then(Value::as_str) else {
             parsed.malformed = true;
             continue;
         };
+        let mut source = None;
+        let path = name;
+        let mut inverted = || {
+            source
+                .get_or_insert_with(|| {
+                    read_source(path).map_or(Inverted::Unknown, |text| inverted_tests(&text))
+                })
+                .clone()
+        };
         let name = bounded_text(relative(name, cwd));
+        *runs.entry(name.clone()).or_default() += 1;
         let assertions = file
             .get("assertionResults")
             .and_then(Value::as_array)
@@ -415,7 +509,11 @@ fn parse_report(report: &Value, cwd: Option<&str>) -> (Parsed, ReportFacts) {
                 parsed.malformed = true;
                 continue;
             }
-            let message = (status == Status::Failed)
+            let status = match (status, titles.last()) {
+                (Status::Passed, Some(title)) => passed_status(assertion, title, &mut inverted),
+                _ => status,
+            };
+            let message = matches!(status, Status::Failed | Status::Flaky)
                 .then(|| {
                     assertion
                         .get("failureMessages")
@@ -457,6 +555,7 @@ fn parse_report(report: &Value, cwd: Option<&str>) -> (Parsed, ReportFacts) {
             );
         }
     }
+    parsed.number_repeats(&runs);
     let total = |key: &str| report.get(key).and_then(Value::as_u64);
     let facts = ReportFacts {
         success: report.get("success").and_then(Value::as_bool),
@@ -566,6 +665,7 @@ fn parse_text(lines: &[InputLine<'_>]) -> (Parsed, TextFacts) {
             }
         }
     }
+    parsed.merge_repeats();
     (parsed, facts)
 }
 
@@ -573,6 +673,7 @@ fn parse_text(lines: &[InputLine<'_>]) -> (Parsed, TextFacts) {
 pub(super) fn normalize(
     launch: &Launch<'_>,
     cwd: Option<&str>,
+    read_source: ReadSource<'_>,
     stdout: &str,
     lines: &[InputLine<'_>],
     input_bytes: usize,
@@ -588,7 +689,7 @@ pub(super) fn normalize(
     };
     let (parsed, completion, counts, input_format, summary_seen, runner) = match report {
         Report::One(report) => {
-            let (parsed, facts) = parse_report(&report, cwd);
+            let (parsed, facts) = parse_report(&report, cwd, read_source);
             let runner =
                 invocation
                     .runner
@@ -597,16 +698,19 @@ pub(super) fn normalize(
                     } else {
                         Runner::Vitest
                     });
-            let passed = parsed.count(Status::Passed);
+            let passed = parsed.count(Status::Passed)
+                + parsed.count(Status::Flaky)
+                + parsed.count(Status::Unverified);
             let failed = parsed.count(Status::Failed);
+            let xfailed = parsed.count(Status::XFailed);
             let counts = json!({
                 "passed": passed,
                 "failed": failed,
                 "error": parsed.count(Status::Error),
                 "skipped": parsed.count(Status::Skipped),
-                "xfailed": 0,
+                "xfailed": xfailed,
                 "xpassed": 0,
-                "executed": passed + failed
+                "executed": passed + failed + xfailed
             });
             let completion = report_completion(&parsed, &facts, exit_code);
             (
@@ -663,8 +767,8 @@ pub(super) fn normalize(
     let complete = capture_complete && !bound_hit && !parsed.malformed;
     let failing = parsed
         .records
-        .values()
-        .any(|record| record.status.rank() >= Status::Failed.rank());
+        .iter()
+        .any(|(_, record)| record.status.rank() >= Status::Failed.rank());
     let selection = SelectionCoverage {
         scopes: invocation.scopes.clone(),
         exhaustive: complete
@@ -710,6 +814,7 @@ pub(super) fn normalize(
         .iter()
         .map(|(id, record)| NormalizedTest {
             node_id: id.clone(),
+            harness: None,
             status: record.status.as_str().to_string(),
             message: record.message.clone(),
             evidence_stream: record.stream,
@@ -718,6 +823,26 @@ pub(super) fn normalize(
         })
         .collect::<Vec<_>>();
     let item_count = tests.len();
+    let mut normalized = json!({
+        "tests": tests,
+        "summary_seen": summary_seen,
+        "counts": counts,
+        "runner": runner.map(|runner| match runner {
+            Runner::Jest => "jest",
+            Runner::Vitest => "vitest",
+        }),
+        "filters": invocation.filters,
+        "bail": invocation.bail,
+        "targets": invocation.targets,
+        // #308: only a consistent JSON report lists every test that ran;
+        // text output names failures only.
+        "names_every_test_that_ran": input_format == "js_test_json_report"
+            && complete
+            && matches!(completion, Completion::Consistent | Completion::Skipped(_))
+    });
+    if let repeated @ 1.. = parsed.repeated_failures() {
+        normalized[REPEATED] = json!({"failures": repeated, "results": 0});
+    }
     let result = provider_result(
         "js_test.v1",
         input_format,
@@ -732,23 +857,7 @@ pub(super) fn normalize(
         lines.len(),
         item_count,
         bound_hit,
-        json!({
-            "tests": tests,
-            "summary_seen": summary_seen,
-            "counts": counts,
-            "runner": runner.map(|runner| match runner {
-                Runner::Jest => "jest",
-                Runner::Vitest => "vitest",
-            }),
-            "filters": invocation.filters,
-            "bail": invocation.bail,
-            "targets": invocation.targets,
-            // #308: only a consistent JSON report lists every test that ran;
-            // text output names failures only.
-            "names_every_test_that_ran": input_format == "js_test_json_report"
-                && complete
-                && matches!(completion, Completion::Consistent | Completion::Skipped(_))
-        }),
+        normalized,
         warnings,
     );
     Some((result, completion))
@@ -795,8 +904,13 @@ fn report_completion(parsed: &Parsed, facts: &ReportFacts, exit_code: Option<i32
     if parsed.count(Status::Error) > 0 || facts.runtime_error_suites > 0 {
         return Completion::Unproven("a test file failed to load or run, so its tests never ran");
     }
-    if parsed.count(Status::Passed) + parsed.count(Status::Failed) == 0 {
+    if statuses("passed") + statuses("failed") == 0 {
         return Completion::Unproven("Jest/Vitest ran no tests");
+    }
+    if parsed.count(Status::Flaky) > 0 {
+        return Completion::Unproven(
+            "a test passed only after a retry, which does not prove it fixed; rerun without retries to prove a fix",
+        );
     }
     if parsed.count(Status::Skipped) > 0 {
         return Completion::Skipped(SKIPPED);
@@ -900,7 +1014,7 @@ mod tests {
 
     #[test]
     fn jest_json_report_names_every_test_by_file_and_describe_path() {
-        let report = jest_report(
+        let mut report = jest_report(
             &[
                 (&["calc", "adds"], "failed"),
                 (&["calc", "zero"], "passed"),
@@ -909,6 +1023,9 @@ mod tests {
             ],
             false,
         );
+        // Jest writes this field; without it the test file has the answer.
+        let zero = "/testResults/0/assertionResults/1";
+        report.pointer_mut(zero).unwrap()["failing"] = json!(false);
         let stdout = format!("\n> app@1.0.0 test\n> jest --json\n\n{report}\n");
         let result = normalize_coding_output(
             &argv(&["npm", "test", "--", "--json"]),
@@ -1101,6 +1218,7 @@ mod tests {
             "",
             true,
             Some(0),
+            &|_| Some(String::new()),
         )
         .unwrap();
         assert!(result.selection.exhaustive, "{:?}", result.warnings);

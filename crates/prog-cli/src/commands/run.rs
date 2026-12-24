@@ -1,5 +1,6 @@
 //! Local command execution, capture, and failure analysis.
 
+use crate::commands::envelope::existing_view_root;
 use crate::*;
 use prog_adapters::process::{
     CaptureInterruption, ProcessCapture, capture_process, configure_capture_process,
@@ -7,9 +8,9 @@ use prog_adapters::process::{
 use prog_core::normalize_coding_output_in;
 
 pub(crate) struct RunProcessResult {
-    stdout: RunCapture,
-    stderr: RunCapture,
-    combined: Vec<RunChunk>,
+    pub(crate) stdout: RunCapture,
+    pub(crate) stderr: RunCapture,
+    pub(crate) combined: Vec<RunChunk>,
     pub(crate) status: RunProcessStatus,
 }
 
@@ -53,6 +54,24 @@ pub(crate) async fn run_command(
 }
 
 pub(crate) async fn run_command_with(
+    store: &Store,
+    lens_dir: Option<&Path>,
+    args: &RunArgs,
+    ctx: &mut InvocationContext,
+    spawn: RunSpawn,
+) -> Result<RunEnvelopeResult> {
+    // The caller already has the output and the exit code of a precaptured
+    // command, and must keep both whatever happens to the recording.
+    let is_recording = matches!(spawn, RunSpawn::Precaptured(_));
+    let run = capture_command(store, lens_dir, args, ctx, spawn);
+    if is_recording {
+        crate::storage_guard::guard_recording(run).await
+    } else {
+        run.await
+    }
+}
+
+async fn capture_command(
     store: &Store,
     lens_dir: Option<&Path>,
     args: &RunArgs,
@@ -106,11 +125,13 @@ pub(crate) async fn run_command_with(
         "started_at": started_at.to_rfc3339_opts(SecondsFormat::Nanos, true)
     });
     let cache_key = Store::cache_key("run", &operation, &cache_args)?;
+    // `pytest` and `pytest -v` are one invocation, so a verbose rerun can
+    // prove what the quiet run before it left open.
     let invocation_fingerprint = Store::cache_key(
         "run",
         &operation,
         &json!({
-            "argv": argv,
+            "argv": prog_core::comparison_argv(&argv),
             "cwd": cwd.to_string_lossy(),
         }),
     )?;
@@ -166,12 +187,15 @@ pub(crate) async fn run_command_with(
                 .count(),
         );
     let combined = redact_run_chunks(&run.combined);
-    let failure_sections = detect_run_failure_sections(&run.status, &stdout_text, &stderr_text);
+    // Colours hide the words parsers look for. The stored text keeps them.
+    let plain_stdout = prog_core::strip_terminal_escapes(&stdout_text.text);
+    let plain_stderr = prog_core::strip_terminal_escapes(&stderr_text.text);
+    let failure_sections = detect_run_failure_sections(&run.status, &plain_stdout, &plain_stderr);
     let provider = normalize_coding_output_in(
         cwd.to_str(),
         &args.command,
-        &stdout_text.text,
-        &stderr_text.text,
+        &plain_stdout,
+        &plain_stderr,
         matches!(run.status, RunProcessStatus::Exited { .. })
             && !run.stdout.truncated
             && !run.stderr.truncated,
@@ -179,6 +203,7 @@ pub(crate) async fn run_command_with(
             RunProcessStatus::Exited { code, .. } => code,
             _ => None,
         },
+        &|path| read_test_source(&cwd.join(path)),
     );
     // Structured output becomes navigable records. Test, build, and lint
     // output stays verification evidence, so verdicts never change.
@@ -204,7 +229,7 @@ pub(crate) async fn run_command_with(
         out: args.out.as_ref(),
         stdout_json,
     });
-    let redaction = RedactionPolicy::default();
+    let redaction = resolve_redaction(None);
     let redacted = RawPayload::new(payload).redact(&redaction);
     let policy_redactions = redacted.redacted_paths;
     let had_redactions = !policy_redactions.is_empty() || text_redactions > 0;
@@ -288,11 +313,11 @@ pub(crate) async fn run_command_with(
         selection_coverage(&args.selection_scopes, args.selection_exhaustive)
     };
     if let Some(provider) = &provider {
-        // Authored scope names cannot override evidence of incomplete selection.
-        selection.exhaustive &= provider.selection.exhaustive;
         // Runner-reported skips stay the only gap only when the author did
         // not declare a non-exhaustive selection of their own.
-        let declared_exhaustive = args.selection_scopes.is_empty() || args.selection_exhaustive;
+        let declared_exhaustive = args.selection_scopes.is_empty() || selection.exhaustive;
+        // Authored scope names cannot override evidence of incomplete selection.
+        selection.exhaustive &= provider.selection.exhaustive;
         if declared_exhaustive && provider.selection.excludes_only_skipped_tests() {
             selection.extra.insert(
                 prog_core::SELECTION_EXCLUDES_SKIPPED_TESTS.to_string(),
@@ -336,6 +361,7 @@ pub(crate) async fn run_command_with(
         prog_core::SourceValidity::ConfirmedUnchanged,
     )?;
     entry.observation_id = Some(observation_id.clone());
+    super::open_failures::note_open_failures(store, &observation_id);
     let cache_retained = store.put_entry(&cache_key, &entry)?;
     let cursor = cache_retained
         .then(|| {
@@ -343,7 +369,7 @@ pub(crate) async fn run_command_with(
                 &cache_key,
                 "run",
                 &operation,
-                &root_path,
+                existing_view_root(lens.as_ref(), redacted_payload.as_value(), &root_path)?,
                 ttl,
                 cursor_lens_extra(lens.as_ref()),
             )
@@ -397,6 +423,7 @@ pub(crate) async fn run_command_with(
                     ttl_seconds: None,
                     expires_at: None,
                     age_seconds: None,
+                    refresh_after_seconds: None,
                 }
             }),
             effects: Some(run_effects()),
@@ -534,7 +561,7 @@ async fn termination_signal() -> i32 {
 /// Pipe read boundaries depend on executor scheduling and are not evidence.
 /// Coalesce adjacent chunks from one stream so the persisted payload is stable
 /// when identical output happens to arrive as one read or several reads.
-fn coalesce_run_chunks(chunks: Vec<RunChunk>) -> Vec<RunChunk> {
+pub(crate) fn coalesce_run_chunks(chunks: Vec<RunChunk>) -> Vec<RunChunk> {
     let mut coalesced: Vec<RunChunk> = Vec::new();
     for chunk in chunks {
         if let Some(previous) = coalesced.last_mut()
@@ -559,17 +586,18 @@ fn capture_from_chunks(stream: &'static str, chunks: &[RunChunk]) -> RunCapture 
         total_bytes: bytes.len(),
         bytes,
         truncated: false,
+        gap: None,
     }
 }
 
 #[cfg(unix)]
-fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+pub(crate) fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal()
 }
 
 #[cfg(not(unix))]
-fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+pub(crate) fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
@@ -605,15 +633,17 @@ async fn read_run_stream<R: AsyncRead + Unpin>(
         bytes: output,
         total_bytes,
         truncated,
+        gap: None,
     })
 }
 
-fn empty_run_capture(stream: &'static str) -> RunCapture {
+pub(crate) fn empty_run_capture(stream: &'static str) -> RunCapture {
     RunCapture {
         stream,
         bytes: Vec::new(),
         total_bytes: 0,
         truncated: false,
+        gap: None,
     }
 }
 
@@ -644,7 +674,7 @@ fn redact_run_chunks(chunks: &[RunChunk]) -> Vec<Value> {
             .iter()
             .map(|&index| chunk_text[index].as_ref())
             .collect::<Vec<_>>();
-        let (redacted, _) = prog_core::redact_sensitive_text_fragments(&fragments);
+        let (redacted, _) = resolve_redaction(None).redact_text_fragments(&fragments);
         for (index, text) in indices.into_iter().zip(redacted) {
             redacted_chunks[index] = text.lines().collect::<Vec<_>>().join("\n");
         }
@@ -675,7 +705,7 @@ fn run_text_from_capture(capture: &RunCapture) -> RunText {
 fn redact_run_output_bytes(bytes: &[u8]) -> RunText {
     let utf8_valid = std::str::from_utf8(bytes).is_ok();
     let text = String::from_utf8_lossy(bytes);
-    let (text, redactions) = prog_core::redact_sensitive_text(&text);
+    let (text, redactions) = resolve_redaction(None).redact_text(&text);
     let lines = text.lines().map(str::to_string).collect::<Vec<_>>();
     let line_count = lines.len();
     let head = lines.iter().take(10).cloned().collect::<Vec<_>>();
@@ -768,7 +798,9 @@ fn parse_structured_stdout(
     if capture.truncated || !matches!(status, RunProcessStatus::Exited { .. }) {
         return None;
     }
-    let text = std::str::from_utf8(&capture.bytes).ok()?.trim();
+    let text = std::str::from_utf8(&capture.bytes).ok()?;
+    // A byte order mark is not content.
+    let text = text.trim_start_matches('\u{feff}').trim();
     if !text.starts_with(['{', '[']) {
         return None;
     }
@@ -801,20 +833,19 @@ fn run_stream_value(text: &RunText) -> Value {
 
 fn detect_run_failure_sections(
     status: &RunProcessStatus,
-    stdout: &RunText,
-    stderr: &RunText,
+    stdout: &str,
+    stderr: &str,
 ) -> Vec<RunFailureSection> {
     let allow_generic = !matches!(status, RunProcessStatus::Exited { success: true, .. });
     let mut sections = Vec::new();
-    collect_failure_sections("stderr", &stderr.text, allow_generic, &mut sections);
-    collect_failure_sections("stdout", &stdout.text, allow_generic, &mut sections);
+    collect_failure_sections("stderr", stderr, allow_generic, &mut sections);
+    collect_failure_sections("stdout", stdout, allow_generic, &mut sections);
     if sections.is_empty() {
         match status {
             RunProcessStatus::Exited { success: false, .. } => {
                 let lines = stderr
-                    .text
                     .lines()
-                    .chain(stdout.text.lines())
+                    .chain(stdout.lines())
                     .rev()
                     .take(8)
                     .map(str::to_string)
@@ -1487,17 +1518,28 @@ fn run_warnings(
         }
         RunProcessStatus::Exited { success: true, .. } => {}
     }
-    if stdout.truncated {
-        warnings.push(format!(
-            "{} exceeded max_stdout_bytes ({}); captured output was truncated",
-            stdout.stream, args.max_stdout_bytes
-        ));
-    }
-    if stderr.truncated {
-        warnings.push(format!(
-            "{} exceeded max_stderr_bytes ({}); captured diagnostics were truncated",
-            stderr.stream, args.max_stderr_bytes
-        ));
+    for (capture, limit, option, what) in [
+        (stdout, args.max_stdout_bytes, "max_stdout_bytes", "output"),
+        (
+            stderr,
+            args.max_stderr_bytes,
+            "max_stderr_bytes",
+            "diagnostics",
+        ),
+    ] {
+        if capture.truncated {
+            warnings.push(match &capture.gap {
+                None => format!(
+                    "{} exceeded {option} ({limit}); captured {what} was truncated",
+                    capture.stream
+                ),
+                Some(gap) => format!(
+                    "{} was not captured in full: {}",
+                    capture.stream,
+                    gap.reason()
+                ),
+            });
+        }
     }
     warnings
 }
@@ -1554,249 +1596,17 @@ fn run_effects() -> EffectSet {
 }
 
 pub(crate) fn redact_run_argv(argv: &[String]) -> Vec<String> {
-    let mut redact_next = false;
-    argv.iter()
-        .map(|arg| {
-            if redact_next {
-                redact_next = false;
-                return "[REDACTED:run_arg_secret]".to_string();
-            }
-            // Inline form first: `--access-token=JWT` or `--access-token:JWT`.
-            // Checking this before the bare-flag path ensures the secret value
-            // embedded in the same element is redacted rather than leaked.
-            if let Some(redacted) = redact_inline_secret(arg) {
-                return redacted;
-            }
-            // Bare flag form: `--access-token` marks the *next* element as the
-            // value to redact.
-            if is_sensitive_flag(arg) {
-                redact_next = true;
-                return arg.clone();
-            }
-            redact_observed_text(arg)
-        })
-        .collect()
+    resolve_redaction(None).redact_argv(argv)
 }
 
-fn is_sensitive_flag(arg: &str) -> bool {
-    let Some(trimmed) = arg.strip_prefix('-') else {
-        return false;
-    };
-    let trimmed = trimmed.trim_start_matches('-');
-    !trimmed.is_empty() && prog_core::is_sensitive_name(trimmed)
-}
-
-/// If `arg` is an inline `name<sep>value` whose name is sensitive, return the
-/// redacted form; otherwise `None`. Catches compound flag names like
-/// `--access-token=...` and `--passwd=...` that the bare-flag path would miss.
-fn redact_inline_secret(arg: &str) -> Option<String> {
-    for separator in ['=', ':'] {
-        if let Some((name, value)) = arg.split_once(separator)
-            && !value.is_empty()
-            && prog_core::is_sensitive_name(name.trim_start_matches('-'))
-        {
-            return Some(format!("{name}{separator}[REDACTED:run_arg_secret]"));
-        }
-    }
-    None
-}
-
-/// Environment marker set for children of a capturing shim, so a shimmed tool
-/// that invokes another shimmed tool passes straight through.
-pub(crate) const SHIM_ACTIVE_ENV: &str = "PROG_SHIM_ACTIVE";
-
-static PASSTHROUGH_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-extern "C" fn forward_signal_to_child(signal: libc::c_int) {
-    let child = PASSTHROUGH_CHILD.load(Ordering::SeqCst);
-    if child > 0 {
-        // SAFETY: kill(2) is async-signal-safe.
-        unsafe {
-            libc::kill(child, signal);
-        }
-    }
-}
-
-/// Whether file descriptors 1 and 2 refer to the same open file (the caller
-/// wrote `2>&1`, or both go to one pipe). The child then gets one shared pipe
-/// so stdout/stderr interleaving is exactly what it would have been.
-fn stdout_and_stderr_share_target() -> bool {
-    // SAFETY: fstat writes into a zeroed, correctly sized stat buffer.
-    unsafe {
-        let mut out: libc::stat = std::mem::zeroed();
-        let mut err: libc::stat = std::mem::zeroed();
-        libc::fstat(1, &mut out) == 0
-            && libc::fstat(2, &mut err) == 0
-            && out.st_dev == err.st_dev
-            && out.st_ino == err.st_ino
-    }
-}
-
-/// Run `program` with the exact authored arguments, relaying every byte to the
-/// destination it would have reached without prog, and keep a bounded copy.
-///
-/// Nothing is added to or removed from the relayed streams, the exit status is
-/// reported unchanged, and prog imposes no deadline (the harness owns it). If
-/// the downstream reader goes away (`| head`), that stream's pipe is closed so
-/// the child observes the same broken pipe it would have, and the capture is
-/// marked truncated rather than complete.
-pub(crate) fn capture_passthrough(
-    program: &Path,
-    arg0: &std::ffi::OsStr,
-    argv: &[String],
-    max_stdout_bytes: usize,
-    max_stderr_bytes: usize,
-) -> RunProcessResult {
-    use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
-
-    use std::os::unix::process::CommandExt;
-
-    let merged = stdout_and_stderr_share_target();
-    let mut command = std::process::Command::new(program);
-    // argv[0] is chosen by the caller (`shim_arg0`): multi-call proxies
-    // (rustup's `cargo`) dispatch on it, and Python finds its venv from it.
-    command
-        .arg0(arg0)
-        .args(&argv[1..])
-        .stdin(Stdio::inherit())
-        .env(SHIM_ACTIVE_ENV, "1");
-    let mut sources: Vec<(&'static str, Box<dyn Read + Send>, libc::c_int, usize)> = Vec::new();
-    let spawned = if merged {
-        std::io::pipe().and_then(|(reader, writer)| {
-            let second = writer.try_clone()?;
-            command.stdout(writer).stderr(second);
-            let child = command.spawn()?;
-            // Release the parent's copies of the write end, or the reader
-            // would never see end-of-file.
-            drop(command);
-            sources.push((
-                "stdout",
-                Box::new(reader),
-                1,
-                max_stdout_bytes.saturating_add(max_stderr_bytes),
-            ));
-            Ok(child)
-        })
-    } else {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        command.spawn().map(|mut child| {
-            if let Some(stdout) = child.stdout.take() {
-                sources.push(("stdout", Box::new(stdout), 1, max_stdout_bytes));
-            }
-            if let Some(stderr) = child.stderr.take() {
-                sources.push(("stderr", Box::new(stderr), 2, max_stderr_bytes));
-            }
-            child
-        })
-    };
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(error) => {
-            return RunProcessResult {
-                stdout: empty_run_capture("stdout"),
-                stderr: empty_run_capture("stderr"),
-                combined: Vec::new(),
-                status: RunProcessStatus::SpawnError(error.to_string()),
-            };
-        }
-    };
-    // Interactive interrupts reach the child through the shared process
-    // group; the shim waits for it like a shell does. Termination aimed at the
-    // shim itself is forwarded.
-    PASSTHROUGH_CHILD.store(child.id() as i32, Ordering::SeqCst);
-    // SAFETY: installing process-wide dispositions with valid handlers.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-        let handler = forward_signal_to_child as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        libc::signal(libc::SIGTERM, handler);
-        libc::signal(libc::SIGHUP, handler);
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel::<RunChunk>();
-    let relays = sources
-        .into_iter()
-        .map(|(stream, mut reader, fd, cap)| {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                // SAFETY: fd 1/2 stay open for the life of the process; the
-                // ManuallyDrop wrapper never closes them.
-                let mut sink =
-                    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
-                let mut kept = Vec::new();
-                let mut total_bytes = 0usize;
-                let mut truncated = false;
-                let mut buffer = vec![0u8; 64 * 1024];
-                loop {
-                    let read = match reader.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(read) => read,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            truncated = true;
-                            break;
-                        }
-                    };
-                    let chunk = &buffer[..read];
-                    if sink.write_all(chunk).is_err() {
-                        // Downstream closed: stop reading so the child sees
-                        // the broken pipe it would have seen directly.
-                        truncated = true;
-                        total_bytes = total_bytes.saturating_add(read);
-                        break;
-                    }
-                    total_bytes = total_bytes.saturating_add(read);
-                    let room = cap.saturating_sub(kept.len());
-                    if room > 0 {
-                        let stored = read.min(room);
-                        kept.extend_from_slice(&chunk[..stored]);
-                        let _ = tx.send(RunChunk {
-                            stream,
-                            bytes: chunk[..stored].to_vec(),
-                        });
-                    }
-                    if read > room {
-                        truncated = true;
-                    }
-                }
-                drop(reader);
-                RunCapture {
-                    stream,
-                    bytes: kept,
-                    total_bytes,
-                    truncated,
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    drop(tx);
-    let mut stdout = empty_run_capture("stdout");
-    let mut stderr = empty_run_capture("stderr");
-    for relay in relays {
-        if let Ok(capture) = relay.join() {
-            match capture.stream {
-                "stderr" => stderr = capture,
-                _ => stdout = capture,
-            }
-        }
-    }
-    let combined = coalesce_run_chunks(rx.into_iter().collect());
-    let status = match child.wait() {
-        Ok(status) => RunProcessStatus::Exited {
-            success: status.success(),
-            code: status.code(),
-            signal: exit_signal(&status),
-        },
-        Err(error) => RunProcessStatus::SpawnError(error.to_string()),
-    };
-    PASSTHROUGH_CHILD.store(0, Ordering::SeqCst);
-    RunProcessResult {
-        stdout,
-        stderr,
-        combined,
-        status,
-    }
+/// A test file named by a runner's report. Only a regular file of ordinary
+/// size is read, and only to look for expected-failure markers.
+pub(crate) fn read_test_source(path: &std::path::Path) -> Option<String> {
+    const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+    let metadata = std::fs::metadata(path).ok()?;
+    (metadata.is_file() && metadata.len() <= MAX_SOURCE_BYTES)
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
 }
 
 #[cfg(test)]

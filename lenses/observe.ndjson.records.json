@@ -54,6 +54,7 @@
       "fixtures/ndjson-records-normalized.json"
     ],
     "negative": [
+      "fixtures/passing/observe.ndjson.records.json",
       "fixtures/counterexamples/text-log-normalized.json"
     ]
   }

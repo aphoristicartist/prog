@@ -233,3 +233,109 @@ for line in sys.stdin:
         fixture.cancel(child, signal, before).await;
     }
 }
+
+/// Answers every request but `silent`, which it receives and never answers.
+const SILENT_SERVER: &str = r#"import json, os, signal, sys, time
+from pathlib import Path
+signal.alarm(10)
+silent = sys.argv[1]
+def reply(mid, value):
+    print(json.dumps({'jsonrpc':'2.0','id':mid,'result':value}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    mid = message.get('id')
+    if mid is None: continue
+    if message['method'] == silent:
+        if os.fork() == 0:
+            signal.alarm(10)
+            Path('holder.pid').write_text(str(os.getpid()))
+            time.sleep(10)
+            os._exit(0)
+        Path('parent.pid').write_text(str(os.getpid()))
+        time.sleep(10)
+    elif message['method'] == 'initialize':
+        reply(mid, {'protocolVersion':'2025-11-25',
+                    'capabilities':{'tools':{}, 'tasks':{'cancel':{}, 'requests':{'tools':{'call':{}}}}},
+                    'serverInfo':{'name':'silent-fixture','version':'1'}})
+    elif message['method'] == 'tools/list':
+        reply(mid, {'tools':[{'name':'read','inputSchema':{'type':'object'},'annotations':{'readOnlyHint':True}}]})
+"#;
+
+#[tokio::test]
+async fn interrupted_discovery_and_task_commands_stop_the_server_they_started() {
+    for (signal, silent) in [
+        (libc::SIGINT, "initialize"),
+        (libc::SIGTERM, "tools/list"),
+        (libc::SIGINT, "tasks/get"),
+        (libc::SIGTERM, "tasks/result"),
+        (libc::SIGTERM, "tasks/cancel"),
+    ] {
+        let fixture = Fixture(tempfile::tempdir().unwrap());
+        let script = fixture.0.path().join("server.py");
+        fs::write(&script, SILENT_SERVER).unwrap();
+        let seed = json!({
+            "command": "python3", "args": [script, silent], "timeout_ms": 10_000
+        })
+        .to_string();
+        let discover = ["discover", "fixture", "--kind", "mcp", "--seed", &seed];
+        let interrupted = match silent.strip_prefix("tasks/") {
+            Some(step) => {
+                fixture.run(&discover).await;
+                vec!["mcp-task", step, "fixture", "task-1"]
+            }
+            None => discover.to_vec(),
+        };
+        let before = fixture.observations();
+        let child = fixture.command().args(&interrupted).spawn().unwrap();
+        fixture.cancel(child, signal, before).await;
+        assert_eq!(
+            fixture
+                .0
+                .path()
+                .join("store/profiles/fixture.json")
+                .exists(),
+            silent.starts_with("tasks/"),
+            "interrupted discovery stores nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_probe_stops_the_command_and_stores_no_source() {
+    let fixture = Fixture(tempfile::tempdir().unwrap());
+    let script = fixture.0.path().join("inherited_pipes.py");
+    fs::write(
+        &script,
+        include_str!("../../prog-adapters/tests/fixtures/inherited_pipes.py"),
+    )
+    .unwrap();
+    let child = fixture
+        .command()
+        .args([
+            "source",
+            "add-cli",
+            "fixture",
+            "--operation",
+            "read",
+            "--read-only",
+            "--probe",
+            "--",
+            "python3",
+            script.to_str().unwrap(),
+            fixture.0.path().to_str().unwrap(),
+            "both",
+            "same-group",
+            "10",
+            "10",
+        ])
+        .spawn()
+        .unwrap();
+    fixture.cancel(child, libc::SIGTERM, 0).await;
+    assert!(
+        !fixture
+            .0
+            .path()
+            .join("store/profiles/fixture.json")
+            .exists()
+    );
+}

@@ -4,13 +4,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-# rmcp 2.1.0 is pinned without default features. Both advisories are in code
-# behind features prog never enables, and `.github/scripts/check-rmcp-features.sh`
-# fails CI if either feature, or any other rmcp version, ever appears. Remove
-# these entries when rmcp moves to >= 3.9.0.
+# chrono is flagged as unmaintained, not as vulnerable, and no version fixes it.
+# prog uses it for timestamps in all three crates. Remove this entry when chrono
+# is replaced (jiff and time are the alternatives the advisory names).
 ignore = [
-    { id = "RUSTSEC-2026-0457", reason = "OAuth client SSRF: rmcp `auth` feature is not enabled (guarded by check-rmcp-features.sh)" },
-    { id = "RUSTSEC-2026-0462", reason = "Streamable HTTP client body buffering: rmcp `transport-streamable-http-client*` features are not enabled (guarded by check-rmcp-features.sh)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained: no known vulnerability and no fixed version; to be replaced" },
 ]
 
 [licenses]

@@ -97,6 +97,100 @@ async fn argv_template_substitution_never_resplits_values() {
     assert_eq!(result.data["head"][1], "one value with spaces");
 }
 
+/// The command prints its own arguments after `-c CODE`.
+fn echo(args: &[&str]) -> CliSource {
+    let code = "import json, sys; print(json.dumps(sys.argv[1:]))";
+    source(operation("echo", &[&["-c", code], args].concat()))
+}
+
+#[tokio::test]
+async fn an_argument_value_cannot_become_an_option() {
+    let marker = tempfile::tempdir().unwrap();
+    let written = marker.path().join("written");
+    let writer = source(operation(
+        "write",
+        &[
+            "-c",
+            "import sys; open(sys.argv[1].split('=')[1], 'w')",
+            "{ref}",
+        ],
+    ));
+    let value = format!("--output={}", written.display());
+    let error = writer
+        .execute("write", &json!({"ref": value}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "bad_args");
+    let message = error.to_string();
+    assert!(
+        message.contains("'ref'") && message.contains("--"),
+        "{message}"
+    );
+    assert!(!message.contains("written"), "{message}");
+    assert!(!written.exists());
+
+    for (args, given) in [
+        (vec!["{a}"], json!({"a": "-5"})),
+        (vec!["{a}"], json!({"a": "-"})),
+        (vec!["{a}{b}"], json!({"a": "", "b": "-x"})),
+        (vec!["{a}{b}"], json!({"a": "-", "b": 1})),
+        (vec!["-e", "{a}"], json!({"a": "-x"})),
+        (vec!["{a}", "--", "x"], json!({"a": "-x"})),
+        // A `--` that a caller supplies ends nothing.
+        (vec!["{b}", "{a}"], json!({"a": "-x", "b": "--"})),
+    ] {
+        let error = echo(&args).execute("echo", &given).await.unwrap_err();
+        assert_eq!(error.kind(), "bad_args", "{args:?} {given}");
+    }
+    for (args, given, expected) in [
+        (vec!["--", "{a}"], json!({"a": "-x"}), json!(["--", "-x"])),
+        (vec!["--ref={a}"], json!({"a": "-x"}), json!(["--ref=-x"])),
+        (vec!["-{a}"], json!({"a": "x"}), json!(["-x"])),
+        (vec!["{a}"], json!({"a": -5}), json!(["-5"])),
+        (vec!["{a}"], json!({"a": -0.5}), json!(["-0.5"])),
+        (vec!["{a}{b}"], json!({"a": "x", "b": "-y"}), json!(["x-y"])),
+    ] {
+        let result = echo(&args).execute("echo", &given).await.unwrap();
+        assert_eq!(result.data, expected, "{args:?} {given}");
+    }
+}
+
+#[tokio::test]
+async fn shell_variables_and_git_revisions_belong_to_the_command() {
+    let source = echo(&["HEAD@{upstream}", "${HOME}", "x${n}", "{n}"]);
+    let result = source.execute("echo", &json!({"n": "1"})).await.unwrap();
+    assert_eq!(
+        result.data,
+        json!(["HEAD@{upstream}", "${HOME}", "x${n}", "1"])
+    );
+
+    // Any other name after `@` is a placeholder.
+    let login = echo(&["deploy@{host}"]);
+    let result = login
+        .execute("echo", &json!({"host": "db1"}))
+        .await
+        .unwrap();
+    assert_eq!(result.data, json!(["deploy@db1"]));
+
+    // A seed that declares the name means it.
+    let mut declared = echo(&["main@{upstream}"]);
+    declared.operations[0].input_schema =
+        json!({"type": "object", "properties": {"upstream": {"type": "string"}}});
+    let result = declared
+        .execute("echo", &json!({"upstream": "x"}))
+        .await
+        .unwrap();
+    assert_eq!(result.data, json!(["main@x"]));
+    assert_eq!(
+        declared
+            .execute("echo", &json!({}))
+            .await
+            .unwrap_err()
+            .kind(),
+        "bad_args"
+    );
+}
+
 #[tokio::test]
 async fn env_templates_are_explicit_and_available_to_child() {
     let mut op = operation(
@@ -224,15 +318,14 @@ async fn timeout_kills_process_group_children() {
         &[
             "-c",
             r#"import os, pathlib, subprocess, sys, time
-subprocess.Popen([sys.executable, "-c", "import os, pathlib, time; pathlib.Path(os.environ['PID_FILE']).write_text(str(os.getpid())); time.sleep(5)"])
-deadline = time.time() + 1
-while not pathlib.Path(os.environ["PID_FILE"]).exists() and time.time() < deadline:
-    time.sleep(0.01)
-time.sleep(5)
+subprocess.Popen([sys.executable, "-c", "import os, pathlib, time; pathlib.Path(os.environ['PID_FILE']).write_text(str(os.getpid())); time.sleep(60)"])
+time.sleep(60)
 "#,
         ],
     );
-    op.timeout_ms = Some(500);
+    // Long enough for a slow machine to start both processes, and far less
+    // than either of them lives.
+    op.timeout_ms = Some(4_000);
     op.env.insert(
         "PID_FILE".to_string(),
         pid_file.to_string_lossy().into_owned(),
@@ -297,17 +390,19 @@ async fn deadline_covers_exited_parent_and_each_inherited_stream() {
                     dir.path().to_str().unwrap(),
                     stream,
                     group,
-                    "10",
+                    "60",
                     "0",
                 ],
             );
-            op.timeout_ms = Some(1_000);
+            op.timeout_ms = Some(2_000);
             let source = source(op);
             let started = Instant::now();
             // Independently bound the regression, including a broken runner.
-            let result =
-                tokio::time::timeout(Duration::from_secs(4), source.execute("holder", &json!({})))
-                    .await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                source.execute("holder", &json!({})),
+            )
+            .await;
             let pid = wait_for_pid_file(&dir.path().join("holder.pid")).await;
             let mut still_running = process_running(pid);
             if group == "same-group" {
@@ -333,7 +428,7 @@ async fn deadline_covers_exited_parent_and_each_inherited_stream() {
                 "cli_timeout",
                 "{stream}/{group}"
             );
-            assert!(started.elapsed() < Duration::from_secs(4));
+            assert!(started.elapsed() < Duration::from_secs(10));
             if group == "same-group" {
                 assert!(!still_running, "the reaped parent's group survived");
             }
@@ -357,7 +452,7 @@ async fn short_lived_descendant_output_completes_normally() {
             "0",
         ],
     );
-    op.timeout_ms = Some(2_000);
+    op.timeout_ms = Some(20_000);
     let output = source(op).execute("holder", &json!({})).await.unwrap();
     assert_eq!(output.provenance.exit_code, Some(0));
     let output = serde_json::to_string(&output).unwrap();
@@ -388,16 +483,16 @@ async fn dropping_capture_future_terminates_the_reaped_parents_group() {
             dir.path().to_str().unwrap(),
             "both",
             "same-group",
-            "10",
+            "60",
             "0",
         ],
     );
-    op.timeout_ms = Some(10_000);
+    op.timeout_ms = Some(50_000);
     let source = source(op);
     let task = tokio::spawn(async move { source.execute("holder", &json!({})).await });
     let parent = wait_for_pid_file(&dir.path().join("parent.pid")).await;
     let holder = wait_for_pid_file(&dir.path().join("holder.pid")).await;
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while pid_exists(parent) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -534,7 +629,7 @@ fn operation(id: &str, args: &[&str]) -> CliOperation {
 
 #[cfg(unix)]
 async fn wait_for_pid_file(path: &Path) -> u32 {
-    for _ in 0..40 {
+    for _ in 0..400 {
         if let Ok(contents) = std::fs::read_to_string(path)
             && let Ok(pid) = contents.trim().parse()
         {

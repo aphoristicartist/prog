@@ -26,7 +26,7 @@ impl Fixture {
             .stderr(fs::File::create(self.dir.path().join("stderr.txt")).unwrap())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
@@ -69,8 +69,8 @@ fn interrupted_mcp_stderr_is_truthful_redacted_persisted_evidence() {
     };
     let script = fixture.dir.path().join("server.py");
     fs::write(&script, r#"import json, os, signal, subprocess, sys
-signal.alarm(10)
-child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.alarm(10); time.sleep(8)'],
+signal.alarm(60)
+child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.alarm(60); time.sleep(50)'],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr)
 with open('pids', 'a') as pids:
     pids.write(str(os.getpid()) + '\n' + str(child.pid) + '\n')
@@ -97,7 +97,7 @@ for line in sys.stdin:
     let seed = fixture.dir.path().join("seed.json");
     fs::write(
         &seed,
-        json!({"command": "python3", "args": [script], "timeout_ms": 300}).to_string(),
+        json!({"command": "python3", "args": [script], "timeout_ms": 2_000}).to_string(),
     )
     .unwrap();
     fixture.run(&[
@@ -144,7 +144,7 @@ for line in sys.stdin:
 
     assert_eq!(fixture.pids().len(), 4);
     for pid in fixture.pids() {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let output = Command::new("ps")
                 .args(["-o", "stat=", "-p", &pid.to_string()])

@@ -10,11 +10,16 @@ use serde_json::Value;
 use crate::{
     DeltaFindingStatus, Extra, ObservationDelta, ObservationRecord, Receipt, ReceiptVerdict,
     TestPopulation,
+    coding_provider::{UNPROVEN_RUN, script_may_hide_a_failure},
+    open_failures::failing_tests,
+    report::{case_counts, failing_report_item, incomplete_report, sarif_errors},
 };
 
 const MAX_ARGV_CHARS: usize = 48;
 const MAX_NAMED_TESTS: usize = 2;
 const MAX_DETAIL_CHARS: usize = 96;
+const UNREAD_SCRIPT: &str =
+    "prog could not read every result, and this script can hide a failing exit code";
 /// Hard ceiling; typical receipts are well under 300 bytes.
 pub const MAX_RECEIPT_BYTES: usize = 480;
 
@@ -37,10 +42,18 @@ pub struct ReceiptBaseline<'a> {
     pub earlier_failure: bool,
 }
 
-/// Whether a persisted run payload reports a failure: the command failed,
-/// timed out, or was cancelled, or a parsed test failed or errored.
+/// Whether a persisted payload reports a failure: the command failed, timed
+/// out, or was cancelled, a parsed test failed or errored, or a SARIF report
+/// holds an error.
 pub fn payload_reports_failure(payload: &Value) -> bool {
-    run_failed(payload) || !failing(TestPopulation::from_payload(payload).as_ref()).is_empty()
+    reports_failure(payload, TestPopulation::from_payload(payload).as_ref())
+}
+
+fn reports_failure(payload: &Value, tests: Option<&TestPopulation>) -> bool {
+    run_failed(payload)
+        || tests.is_some_and(|tests| tests.failing.is_some_and(|failing| failing > 0))
+        || !failing_tests(tests).is_empty()
+        || sarif_errors(payload).0 > 0
 }
 
 pub fn build_receipt(
@@ -49,10 +62,21 @@ pub fn build_receipt(
 ) -> Receipt {
     let payload = subject.payload;
     let tests = TestPopulation::from_payload(payload);
-    let failing_tests = failing(tests.as_ref());
-    let failing_now = run_failed(payload) || !failing_tests.is_empty();
+    let failing_tests = failing_tests(tests.as_ref());
+    let failing_now = reports_failure(payload, tests.as_ref());
+    let incomplete = incomplete_report(payload)
+        .or_else(|| {
+            let reason = payload.pointer("/provider/normalized")?.get(UNPROVEN_RUN)?;
+            reason.as_str()
+        })
+        .or_else(|| (!failing_now && hides_a_failure(payload)).then_some(UNREAD_SCRIPT));
 
-    let mut lines = vec![headline(payload, &failing_tests)];
+    let mut lines = vec![headline(
+        &subject.observation.operation,
+        payload,
+        tests.as_ref(),
+        &failing_tests,
+    )];
     if failing_now && let Some(detail) = first_failure(payload) {
         let label = match run_kind_of(payload) {
             Some(RunKind::Build | RunKind::Lint) => "first error",
@@ -63,6 +87,8 @@ pub fn build_receipt(
 
     let mut verdict = if failing_now {
         ReceiptVerdict::Failing
+    } else if !unfinished_harnesses(payload).is_empty() || incomplete.is_some() {
+        ReceiptVerdict::NotProven
     } else {
         ReceiptVerdict::Clean
     };
@@ -70,8 +96,16 @@ pub fn build_receipt(
     if let Some(baseline) = baseline {
         compared_with = Some(baseline.observation.observation_id.clone());
         let before = TestPopulation::from_payload(baseline.payload);
-        let failed_before = run_failed(baseline.payload) || !failing(before.as_ref()).is_empty();
-        if let Some(line) = comparison(baseline.delta, before.as_ref(), tests.as_ref()) {
+        let failed_before = reports_failure(baseline.payload, before.as_ref());
+        let fixed = !failing_now && failed_before && baseline.delta.assessment.can_prove_absence;
+        let line = comparison(baseline.delta, before.as_ref(), tests.as_ref()).or_else(|| {
+            // Neither tests nor findings tell what is gone: name the failure.
+            fixed.then(|| match first_failure(baseline.payload) {
+                Some(failure) => format!("vs previous run: fixed: {failure}"),
+                None => "vs previous run: fixed".to_string(),
+            })
+        });
+        if let Some(line) = line {
             lines.push(if baseline.earlier_failure {
                 line.replacen("vs previous run", "vs earlier failing run", 1)
             } else {
@@ -79,7 +113,7 @@ pub fn build_receipt(
             });
         }
         if !failing_now && failed_before {
-            verdict = if baseline.delta.assessment.can_prove_absence {
+            verdict = if fixed {
                 ReceiptVerdict::Fixed
             } else {
                 ReceiptVerdict::NotProven
@@ -87,11 +121,18 @@ pub fn build_receipt(
         }
     }
 
+    // The missing results may hold a failure, whatever the listed ones say.
+    if let Some(reason) = incomplete
+        && !lines.iter().any(|line| line.contains(reason))
+    {
+        lines.push(format!("incomplete: {reason}"));
+    }
+
     lines.push(match subject.cursor {
-        Some(cursor) => format!(
-            "evidence: prog evidence {cursor} --path {}",
-            evidence_path(payload)
-        ),
+        Some(cursor) => match evidence_path(payload) {
+            path if path.is_empty() => format!("evidence: prog evidence {cursor}"),
+            path => format!("evidence: prog evidence {cursor} --path {path}"),
+        },
         None => format!("observation: {}", subject.observation.observation_id),
     });
 
@@ -103,6 +144,27 @@ pub fn build_receipt(
         text: bounded(lines.join("\n"), MAX_RECEIPT_BYTES),
         extra: Extra::new(),
     }
+}
+
+fn hides_a_failure(payload: &Value) -> bool {
+    let text = |stream: &str| {
+        let text = payload.pointer(&format!("/{stream}/text"));
+        text.and_then(Value::as_str).unwrap_or_default()
+    };
+    let truncated = ["/stdout/truncated", "/stderr/truncated"]
+        .iter()
+        .any(|flag| payload.pointer(flag) == Some(&Value::Bool(true)));
+    argv_of(payload).is_some_and(|argv| {
+        script_may_hide_a_failure(
+            &argv,
+            text("stdout"),
+            text("stderr"),
+            truncated,
+            payload
+                .pointer("/provider/complete")
+                .and_then(Value::as_bool),
+        )
+    })
 }
 
 /// What a verification run checks (#313). A failing build or lint run is
@@ -141,6 +203,9 @@ pub fn run_kind(argv: &[String]) -> Option<RunKind> {
             Some(RunKind::Test)
         }
         "playwright" => (first == Some("test")).then_some(RunKind::Test),
+        "node" | "nodejs" => {
+            crate::coding_provider::node_test::is_test_run(program, args).then_some(RunKind::Test)
+        }
         "go" => match first? {
             "test" => Some(RunKind::Test),
             "build" => Some(RunKind::Build),
@@ -205,15 +270,14 @@ fn script_kind(script: &str) -> Option<RunKind> {
     }
 }
 
+fn argv_of(payload: &Value) -> Option<Vec<String>> {
+    let argv = payload.pointer("/command/argv")?.as_array()?;
+    let argv = argv.iter().filter_map(Value::as_str);
+    Some(argv.map(str::to_string).collect())
+}
+
 fn run_kind_of(payload: &Value) -> Option<RunKind> {
-    let argv = payload
-        .pointer("/command/argv")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    run_kind(&argv)
+    run_kind(&argv_of(payload)?)
 }
 
 fn run_failed(payload: &Value) -> bool {
@@ -232,20 +296,12 @@ fn run_failed(payload: &Value) -> bool {
             .is_some_and(|success| !success)
 }
 
-fn failing(tests: Option<&TestPopulation>) -> Vec<String> {
-    tests
-        .map(|tests| {
-            tests
-                .tests
-                .iter()
-                .filter(|(_, status)| matches!(status.as_str(), "failed" | "error"))
-                .map(|(id, _)| id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn headline(payload: &Value, failing_tests: &[String]) -> String {
+fn headline(
+    operation: &str,
+    payload: &Value,
+    tests: Option<&TestPopulation>,
+    failing_tests: &[String],
+) -> String {
     let command = payload.get("command");
     let argv = command
         .and_then(|command| command.get("argv"))
@@ -267,7 +323,8 @@ fn headline(payload: &Value, failing_tests: &[String]) -> String {
         });
     let mut parts = vec![match argv {
         Some(argv) => format!("prog: `{}`", truncate(&argv, MAX_ARGV_CHARS)),
-        None => "prog:".to_string(),
+        // An observed artifact is named by its file.
+        None => format!("prog: {}", truncate(operation, MAX_ARGV_CHARS)),
     }];
     let field = |name: &str| command.and_then(|command| command.get(name));
     if field("timed_out").and_then(Value::as_bool) == Some(true) {
@@ -301,24 +358,56 @@ fn headline(payload: &Value, failing_tests: &[String]) -> String {
         if !failing_tests.is_empty() {
             tally.push_str(&format!(": {}", named(failing_tests)));
         }
-        if unattributed && !unfinished.is_empty() {
+        // A binary that ended the run early (`process::exit(0)` in a test)
+        // lost its tests even when Cargo reports success.
+        if !unfinished.is_empty() && (unattributed || !run_failed(payload)) {
             tally.push_str(&format!(" ({} did not finish)", named(&unfinished)));
         }
         parts.push(tally);
+    } else if payload.get("testcases").is_some()
+        && let Some(tests) = tests
+    {
+        parts.push(report_tally(payload, tests, failing_tests));
     } else if !failing_tests.is_empty() {
         parts.push(format!("failed: {}", named(failing_tests)));
-    } else if !unfinished.is_empty() && run_failed(payload) {
+    } else if !unfinished.is_empty() {
         parts.push(format!("{} did not finish", named(&unfinished)));
     }
-    let lines = ["stdout", "stderr"]
+    let stream = |name: &str| {
+        ["stdout", "stderr"]
+            .map(|stream| payload.pointer(&format!("/{stream}/{name}")).cloned())
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let lines = stream("line_count")
         .iter()
-        .filter_map(|stream| payload.pointer(&format!("/{stream}/line_count")))
         .filter_map(Value::as_u64)
         .sum::<u64>();
-    if lines > 0 {
+    if stream("truncated").contains(&Value::Bool(true)) {
+        parts.push(format!("output cut off, {lines} lines kept"));
+    } else if lines > 0 {
         parts.push(format!("full output kept ({lines} lines)"));
     }
     parts.join(" · ")
+}
+
+/// `3 passed, 1 failed, 2 skipped: a.test.ts > adds` for a JUnit report.
+fn report_tally(payload: &Value, tests: &TestPopulation, failing_tests: &[String]) -> String {
+    let (passed, failed) = case_counts(payload).unwrap_or_default();
+    let failed = failed.max(tests.failing.unwrap_or(0));
+    let mut tally = if failed > 0 && failing_tests.is_empty() {
+        format!("{passed} passed, failure not attributed to a test")
+    } else {
+        format!("{passed} passed, {failed} failed")
+    };
+    if let Some(skipped) = tests.skipped.filter(|skipped| *skipped > 0) {
+        tally.push_str(&format!(", {skipped} skipped"));
+    }
+    if !failing_tests.is_empty() {
+        tally.push_str(&format!(": {}", named(failing_tests)));
+    }
+    tally
 }
 
 /// The most specific description of the first failure that the payload
@@ -337,7 +426,18 @@ fn first_failure(payload: &Value) -> Option<String> {
     if let Some(diagnostic) = located_error(payload) {
         return Some(truncate(&diagnostic, MAX_DETAIL_CHARS));
     }
-    let output = output_lines(payload);
+    if let (_, Some(error)) = sarif_errors(payload) {
+        return Some(truncate(&error, MAX_DETAIL_CHARS));
+    }
+    // Colours hide the words these rules look for.
+    let texts = ["/stderr/text", "/stdout/text"].map(|pointer| {
+        payload
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(crate::strip_terminal_escapes)
+            .unwrap_or_default()
+    });
+    let output = output_lines(&texts);
     if let Some(crash) = crash(&output) {
         return Some(truncate(&crash, MAX_DETAIL_CHARS));
     }
@@ -352,6 +452,9 @@ fn first_failure(payload: &Value) -> Option<String> {
         {
             return Some(truncate(&format!("{id}: {message}"), MAX_DETAIL_CHARS));
         }
+    }
+    if let Some(message) = junit_failure(payload) {
+        return Some(truncate(&message, MAX_DETAIL_CHARS));
     }
     if let Some(panic) = panic(&output) {
         return Some(truncate(&panic, MAX_DETAIL_CHARS));
@@ -372,6 +475,24 @@ fn first_failure(payload: &Value) -> Option<String> {
         .find(|line| names_an_error(line))
         .or_else(|| section_lines.first())
         .map(|line| truncate(line, MAX_DETAIL_CHARS))
+}
+
+/// `adds: boom` for the first failed case of a JUnit report with a text.
+fn junit_failure(payload: &Value) -> Option<String> {
+    payload
+        .get("testcases")?
+        .as_array()?
+        .iter()
+        .find_map(|case| {
+            let text = case["error"]
+                .as_str()
+                .or_else(|| case["failure"].as_str())?;
+            let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+            Some(format!(
+                "{}: {line}",
+                case["name"].as_str().unwrap_or("test")
+            ))
+        })
 }
 
 /// The first error-level diagnostic a provider parsed with a source span:
@@ -403,11 +524,10 @@ fn located_error(payload: &Value) -> Option<String> {
 
 /// Captured output lines, stderr first: Cargo and most runners write their
 /// own errors there and test reports to stdout.
-fn output_lines(payload: &Value) -> Vec<&str> {
-    ["/stderr/text", "/stdout/text"]
+fn output_lines<'a>(texts: &'a [std::borrow::Cow<'_, str>]) -> Vec<&'a str> {
+    texts
         .iter()
-        .filter_map(|pointer| payload.pointer(pointer).and_then(Value::as_str))
-        .flat_map(str::lines)
+        .flat_map(|text| text.lines())
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect()
@@ -614,6 +734,8 @@ fn comparison(
                 "population shrank",
                 "cannot be matched",
                 "recorded none",
+                "no longer exists",
+                "could not be located",
             ]
             .iter()
             .any(|marker| reason.contains(marker))
@@ -634,13 +756,14 @@ fn comparison(
         return Some(format!("vs previous run: NOT PROVEN ({reason})"));
     }
     if let (Some(before), Some(after)) = (before, after) {
+        let (rerun, reverse) = (after.compared_with(before), before.compared_with(after));
         let mut fixed = Vec::new();
         let mut still = Vec::new();
         for (test, status) in &before.tests {
             if !matches!(status.as_str(), "failed" | "error") {
                 continue;
             }
-            match after.tests.get(test).map(String::as_str) {
+            match rerun.status_of(test) {
                 Some("failed" | "error") => still.push(test.clone()),
                 // A provable comparison with an unchanged population means
                 // an unnamed (quiet) baseline failure ran again and passed.
@@ -652,10 +775,7 @@ fn comparison(
             .iter()
             .filter(|(test, status)| {
                 matches!(status.as_str(), "failed" | "error")
-                    && !matches!(
-                        before.tests.get(*test).map(String::as_str),
-                        Some("failed" | "error")
-                    )
+                    && !matches!(reverse.status_of(test), Some("failed" | "error"))
             })
             .map(|(test, _)| test.clone())
             .collect();
@@ -690,8 +810,11 @@ fn comparison(
     ))
 }
 
-fn evidence_path(payload: &Value) -> &'static str {
-    if payload
+fn evidence_path(payload: &Value) -> String {
+    if let Some(path) = failing_report_item(payload) {
+        return path;
+    }
+    let path = if payload
         .pointer("/failure_sections/0")
         .is_some_and(|section| !section.is_null())
     {
@@ -711,14 +834,15 @@ fn evidence_path(payload: &Value) -> &'static str {
         "/stdout"
     } else {
         ""
-    }
+    };
+    path.to_string()
 }
 
 fn named(tests: &[String]) -> String {
     let shown = tests
         .iter()
         .take(MAX_NAMED_TESTS)
-        .cloned()
+        .map(|test| crate::delta::displayed_test_id(test))
         .collect::<Vec<_>>()
         .join(", ");
     match tests.len().saturating_sub(MAX_NAMED_TESTS) {
@@ -801,7 +925,7 @@ mod tests {
             "stdout": {"line_count": 20}, "stderr": {"line_count": 2}
         });
         assert_eq!(
-            headline(&payload, &["t::a".to_string()]),
+            headline("run", &payload, None, &["t::a".to_string()]),
             "prog: `cargo test` · exit 101 · 3 passed, 1 failed: t::a · full output kept (22 lines)"
         );
     }
@@ -825,7 +949,7 @@ mod tests {
             }}
         });
         assert_eq!(
-            headline(&payload, &[]),
+            headline("run", &payload, None, &[]),
             "prog: `cargo test --no-fail-fast` · exit 101 · 2 passed, failure not attributed to a test (tests/a.rs did not finish)"
         );
         // A passing run still reads as zero failures.
@@ -834,7 +958,7 @@ mod tests {
             "provider": {"normalized": {"counts": {"passed": 2, "failed": 0, "skipped": 0}}}
         });
         assert_eq!(
-            headline(&passing, &[]),
+            headline("run", &passing, None, &[]),
             "prog: `cargo test` · exit 0 · 2 passed, 0 failed"
         );
     }
@@ -933,6 +1057,8 @@ mod tests {
         assert_eq!(kind(&["uv", "run", "pytest", "-q"]), Some(RunKind::Test));
         assert_eq!(kind(&["go", "vet", "./..."]), Some(RunKind::Lint));
         assert_eq!(kind(&["cargo", "run"]), None);
+        assert_eq!(kind(&["node", "--test"]), Some(RunKind::Test));
+        assert_eq!(kind(&["node", "server.js", "--test"]), None);
         assert_eq!(kind(&["ls"]), None);
     }
 

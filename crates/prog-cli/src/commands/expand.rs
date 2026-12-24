@@ -1,5 +1,6 @@
 //! Cursor-expansion command.
 
+use crate::commands::envelope::finalize_envelope_bytes;
 use crate::*;
 
 pub(crate) fn expand_cursor(
@@ -54,8 +55,23 @@ pub(crate) fn expand_cursor(
         ));
     }
 
+    let (target_path, selected) = slice_value(&payload, &scoped)?;
+    let unknown_fields = prog_core::unknown_fields(&selected, &args.fields);
+    for field in &unknown_fields {
+        warnings.push(format!(
+            "no object at {} has the field '{field}', so it is not in the result; --fields takes top-level field names",
+            if target_path.is_empty() { "the cursor root" } else { &target_path }
+        ));
+    }
+    let page = requested_page(args, &selected)?;
+
     if let Some(path) = &args.out {
-        let (target_path, selected) = slice_value(&payload, &scoped)?;
+        if page.is_some() {
+            warnings.push(
+                "--out writes the whole selection; --limit and --offset do not apply to it"
+                    .to_string(),
+            );
+        }
         let bytes = serde_json::to_vec_pretty(&selected)?;
         write_private_file(path, &bytes)?;
         let evidence_ref = evidence_ref(EvidenceRefInput {
@@ -126,33 +142,87 @@ pub(crate) fn expand_cursor(
         return Ok(envelope);
     }
 
-    envelope_for_payload(
-        store,
-        EnvelopeInput {
-            source_baseline: None,
-            value_scan: None,
-            source_id: record.source_id.clone(),
-            operation: record.operation.clone(),
-            source_kind: source_kind_for_source_id(&record.source_id),
-            payload: payload.into_redacted(),
-            root_path: record.root_path.clone(),
-            slice,
-            payload_bytes: entry.payload_bytes,
-            observation_id: entry.observation_id.clone(),
-            provenance: entry.provenance.clone(),
-            cache: Some(cache),
-            effects: None,
-            auto_upgrade_audit: None,
-            redacted_paths: 0,
-            cache_disabled_reason: None,
-            warnings,
-            schema_hints: BTreeMap::new(),
-            next_action_operation: None,
-            additional_next_actions: Vec::new(),
-            observation_parser: None,
-            lens: None,
-        },
-        Some(args.cursor.clone()),
-        ctx.max_envelope_bytes(),
-    )
+    let input = EnvelopeInput {
+        source_baseline: None,
+        value_scan: None,
+        source_id: record.source_id.clone(),
+        operation: record.operation.clone(),
+        source_kind: source_kind_for_source_id(&record.source_id),
+        payload: payload.into_redacted(),
+        root_path: record.root_path.clone(),
+        slice,
+        payload_bytes: entry.payload_bytes,
+        observation_id: entry.observation_id.clone(),
+        provenance: entry.provenance.clone(),
+        cache: Some(cache),
+        effects: None,
+        auto_upgrade_audit: None,
+        redacted_paths: 0,
+        cache_disabled_reason: None,
+        warnings,
+        schema_hints: BTreeMap::new(),
+        next_action_operation: None,
+        additional_next_actions: Vec::new(),
+        observation_parser: None,
+        lens: None,
+    };
+    let cursor = Some(args.cursor.clone());
+    let budget = ctx.max_envelope_bytes();
+    let mut envelope = match page {
+        Some(page) => envelope_for_page(store, input, cursor, &selected, page, budget)
+            .map_err(|error| ctx.with_response_overhead(error))?,
+        None => envelope_for_payload(store, input, cursor, budget)?,
+    };
+    if !unknown_fields.is_empty()
+        && let Some(observation) = envelope.observation.as_mut()
+        && observation.completeness.status == "complete"
+    {
+        // The request named something that is not there, so the answer is not
+        // the complete one the caller expects.
+        observation.completeness.status = "partial".to_string();
+        observation.completeness.preview_complete = false;
+        finalize_envelope_bytes(&mut envelope)?;
+    }
+    Ok(envelope)
+}
+
+/// The page an explicit `--limit` or `--offset` asks for. `None` leaves the
+/// default preview in place, which also applies to values without parts.
+fn requested_page(args: &ExpandArgs, selected: &Value) -> Result<Option<prog_core::Page>> {
+    if args.limit.is_none() && args.offset.is_none() {
+        return Ok(None);
+    }
+    let offset = args.offset.unwrap_or(0);
+    let Some(total) = prog_core::page_units(selected) else {
+        return if offset == 0 {
+            Ok(None)
+        } else {
+            Err(CoreError::BadArgs {
+                operation: "expand --offset".to_string(),
+                reason: format!(
+                    "'{}' is a {}; only arrays, objects, and strings have more to show",
+                    args.path,
+                    value_kind(selected)
+                ),
+            })
+        };
+    };
+    if offset > 0 && offset >= total {
+        return Err(CoreError::BadArgs {
+            operation: "expand --offset".to_string(),
+            reason: format!(
+                "{offset} is past the end; '{}' has {total} part(s)",
+                args.path
+            ),
+        });
+    }
+    let policy = PreviewPolicy::default();
+    let count = match selected {
+        Value::Array(_) => args.limit.unwrap_or(policy.array_items),
+        // The limit also applies to the arrays inside an object, so a small
+        // one must not hide fields.
+        Value::Object(_) => args.limit.unwrap_or(0).max(policy.object_fields),
+        _ => args.limit.unwrap_or(policy.string_chars),
+    };
+    Ok(Some(prog_core::Page { offset, count }))
 }

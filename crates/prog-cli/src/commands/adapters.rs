@@ -10,6 +10,8 @@ pub(crate) fn source_execution_context(
     match source {
         CallableSource::Http(_) => Ok(None),
         CallableSource::Cli(source) => source.execution_context(&operation.id).map(Some),
+        // A server reached by URL does not see this process's environment.
+        CallableSource::Mcp(source) if source.url.is_some() => Ok(None),
         CallableSource::Mcp(_) => Ok(Some(ExecutionContext::inherit(None)?)),
     }
 }
@@ -64,11 +66,17 @@ pub(crate) fn validate_call_args(operation: &OperationProfile, args: &Value) -> 
         .unwrap_or_default();
     let mut allowed = properties;
     allowed.extend(required.iter().cloned());
-    let allow_unknown = schema
+    let allow_unknown = match schema
         .get("additional_properties")
         .or_else(|| schema.get("additionalProperties"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    {
+        Some(Value::Bool(allowed)) => *allowed,
+        Some(Value::Object(_)) => true,
+        // An MCP server validates its own arguments, so a schema that lists
+        // none is open rather than empty. HTTP and CLI templates can only use
+        // names they declare.
+        _ => is_mcp_operation(operation) && !schema.contains_key("properties"),
+    };
 
     let missing = required
         .iter()
@@ -100,6 +108,36 @@ pub(crate) fn validate_call_args(operation: &OperationProfile, args: &Value) -> 
     })
 }
 
+fn is_mcp_operation(operation: &OperationProfile) -> bool {
+    operation
+        .extra
+        .get("invocation")
+        .is_some_and(|invocation| invocation.get("mcp").is_some())
+}
+
+/// Template arguments the caller may omit: declared in the input schema and not
+/// listed as required.
+pub(crate) fn optional_template_args(
+    input_schema: &Value,
+    placeholders: &BTreeSet<String>,
+) -> Vec<String> {
+    let required = input_schema.get("required").and_then(Value::as_array);
+    let is_required = |name: &str| {
+        required.is_some_and(|names| names.iter().any(|value| value.as_str() == Some(name)))
+    };
+    placeholders
+        .iter()
+        .filter(|name| {
+            input_schema
+                .get("properties")
+                .and_then(|properties| properties.get(name.as_str()))
+                .is_some()
+                && !is_required(name)
+        })
+        .cloned()
+        .collect()
+}
+
 fn schema_string_set(
     value: Option<&Value>,
     operation: &str,
@@ -124,6 +162,11 @@ fn schema_string_set(
                 })
         })
         .collect()
+}
+
+/// An imported schema with no request or command to go with it.
+pub(crate) fn is_schema_only(operation: &OperationProfile) -> bool {
+    operation.extra.contains_key("schema_prior") && !operation.extra.contains_key("invocation")
 }
 
 pub(crate) fn callable_source_from_profile(profile: &SourceProfile) -> Result<CallableSource> {
@@ -165,6 +208,8 @@ pub(crate) fn harden_operation_for_callable(
                 })?;
             cli_hardening_effects(configured.shell)
         }
+        // The hardening of a GET is exactly "this uses the network".
+        CallableSource::Mcp(source) if source.url.is_some() => http_hardening_effects("GET"),
         CallableSource::Mcp(_) => return Ok(operation.clone()),
     };
     let mut operation = operation.clone();
@@ -182,25 +227,40 @@ pub(crate) fn http_source_from_profile(profile: &SourceProfile) -> Result<HttpSo
         .ok_or_else(|| profile_adapter_error(profile, "http.base_url"))?;
     let mut operations = Vec::new();
     for operation in &profile.operations {
+        if is_schema_only(operation) {
+            continue;
+        }
         let invocation = invocation_config(operation, "http")?;
-        operations.push(HttpOperation {
+        let mut configured = HttpOperation {
             id: operation.id.clone(),
             method: optional_profile_string(invocation, "method")?
                 .unwrap_or_else(|| "GET".to_string()),
             path: required_profile_string(invocation, "path")?,
             query: profile_string_map(invocation.get("query"), "http.query")?,
             headers: profile_string_map(invocation.get("headers"), "http.headers")?,
-            json_body: invocation
-                .get("json_body")
-                .cloned()
-                .filter(|value| !value.is_null()),
-            timeout_ms: None,
-            max_response_bytes: None,
+            json_body: optional_json(invocation, "json_body"),
+            cookies: profile_string_map(invocation.get("cookies"), "http.cookies")?,
+            form_body: optional_json(invocation, "form_body"),
+            query_styles: invocation
+                .get("query_styles")
+                .map(|styles| serde_json::from_value(styles.clone()))
+                .transpose()
+                .map_err(|error| CoreError::BadArgs {
+                    operation: "call".to_string(),
+                    reason: format!("profile field 'http.query_styles' is malformed: {error}"),
+                })?
+                .unwrap_or_default(),
+            optional_args: Vec::new(),
+            timeout_ms: operation_limit(invocation, "timeout_ms")?,
+            max_response_bytes: operation_limit(invocation, "max_response_bytes")?,
             sensitive_args: profile_string_vec(
                 invocation.get("sensitive_args"),
                 "http.sensitive_args",
             )?,
-        });
+        };
+        configured.optional_args =
+            optional_template_args(&operation.input_schema, &configured.placeholders());
+        operations.push(configured);
     }
     Ok(HttpSource {
         id: profile.id.clone(),
@@ -228,6 +288,9 @@ pub(crate) fn cli_source_from_profile(profile: &SourceProfile) -> Result<CliSour
     let adapter = adapter_config(profile, "cli");
     let mut operations = Vec::new();
     for operation in &profile.operations {
+        if is_schema_only(operation) {
+            continue;
+        }
         let invocation = invocation_config(operation, "cli")?;
         operations.push(CliOperation {
             id: operation.id.clone(),
@@ -243,9 +306,9 @@ pub(crate) fn cli_source_from_profile(profile: &SourceProfile) -> Result<CliSour
                 .get("shell")
                 .and_then(Value::as_bool)
                 .unwrap_or(operation.effects.shell),
-            timeout_ms: None,
-            max_stdout_bytes: None,
-            max_stderr_bytes: None,
+            timeout_ms: operation_limit(invocation, "timeout_ms")?,
+            max_stdout_bytes: operation_limit(invocation, "max_stdout_bytes")?,
+            max_stderr_bytes: operation_limit(invocation, "max_stderr_bytes")?,
             sensitive_args: profile_string_vec(
                 invocation.get("sensitive_args"),
                 "cli.sensitive_args",
@@ -265,15 +328,27 @@ pub(crate) fn cli_source_from_profile(profile: &SourceProfile) -> Result<CliSour
 pub(crate) fn mcp_source_from_profile(profile: &SourceProfile) -> Result<McpSource> {
     let adapter =
         adapter_config(profile, "mcp").ok_or_else(|| profile_adapter_error(profile, "mcp"))?;
+    let url = optional_profile_string(adapter, "url")?;
     Ok(McpSource {
         id: profile.id.clone(),
-        command: required_profile_string(adapter, "command")?,
+        command: match &url {
+            Some(_) => String::new(),
+            None => required_profile_string(adapter, "command")?,
+        },
+        auth: profile.auth.clone(),
+        url,
+        default_headers: profile_string_map(adapter.get("default_headers"), "mcp.default_headers")?,
         args: profile_string_vec(adapter.get("args"), "mcp.args")?,
         env: profile_string_map(adapter.get("env"), "mcp.env")?,
         timeout_ms: adapter_u64(Some(adapter), "timeout_ms", 30_000),
         max_content_bytes: adapter_usize(Some(adapter), "max_content_bytes", 1024 * 1024),
         max_stderr_bytes: adapter_usize(Some(adapter), "max_stderr_bytes", 64 * 1024),
         max_schema_depth: adapter_usize(Some(adapter), "max_schema_depth", 32),
+        max_message_bytes: adapter_usize(
+            Some(adapter),
+            "max_message_bytes",
+            McpSource::default().max_message_bytes,
+        ),
     })
 }
 
@@ -324,6 +399,10 @@ pub(crate) async fn execute_callable(
         CallableSource::Mcp(source) => {
             let invocation = invocation_config(operation, "mcp")?;
             let kind = required_profile_string(invocation, "kind")?;
+            let context = match source.url {
+                Some(_) => None,
+                None => Some(require_process_context(context)?),
+            };
             let result = match kind.as_str() {
                 "tool" => {
                     let name = required_profile_string(invocation, "name")?;
@@ -332,27 +411,41 @@ pub(crate) async fn execute_callable(
                             &name,
                             args,
                             operation.declared_output_schema.as_ref(),
-                            require_process_context(context)?,
+                            context,
                         )
                         .await?
                 }
                 "resource" => {
-                    let uri = args
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .or_else(|| invocation.get("uri").and_then(Value::as_str))
-                        .ok_or_else(|| CoreError::BadArgs {
-                            operation: operation.id.clone(),
-                            reason: "resource calls require args.uri".to_string(),
-                        })?;
+                    let bad_uri = |reason: &str| CoreError::BadArgs {
+                        operation: operation.id.clone(),
+                        reason: reason.to_string(),
+                    };
+                    let listed = invocation.get("uri").and_then(Value::as_str);
+                    let given = args.get("uri");
+                    if listed.is_some() && given.is_some_and(|uri| uri.as_str() != listed) {
+                        return Err(bad_uri(
+                            "this operation reads one listed resource; leave args.uri out, or use the operation of the other resource",
+                        ));
+                    }
+                    let uri = listed
+                        .or_else(|| given.and_then(Value::as_str))
+                        .ok_or_else(|| bad_uri("resource calls require args.uri"))?;
+                    source.read_resource_in_context(uri, context).await?
+                }
+                "resource_template" => {
+                    let template = required_profile_string(invocation, "uri_template")?;
                     source
-                        .read_resource_in_context(uri, require_process_context(context)?)
+                        .read_resource_template_in_context(&template, args, context)
                         .await?
+                }
+                "prompt" => {
+                    let name = required_profile_string(invocation, "name")?;
+                    source.get_prompt_in_context(&name, args, context).await?
                 }
                 _ => {
                     return Err(CoreError::BadArgs {
                         operation: operation.id.clone(),
-                        reason: format!("MCP invocation kind '{kind}' is not callable in V1"),
+                        reason: format!("MCP invocation kind '{kind}' is not callable"),
                     });
                 }
             };
@@ -482,7 +575,7 @@ pub(crate) fn capture_budget_for_call(
         byte_fields
             .iter()
             .chain(std::iter::once(&"timeout_ms"))
-            .any(|field| config.contains_key(*field))
+            .any(|field| config.get(*field).is_some_and(Value::is_u64))
     });
     let source = if operation_overrides {
         BudgetSource::Operation
@@ -570,6 +663,31 @@ pub(crate) fn optional_profile_string(
         .transpose()
 }
 
+fn optional_json(map: &Map<String, Value>, field: &str) -> Option<Value> {
+    map.get(field).filter(|value| !value.is_null()).cloned()
+}
+
+/// A per-operation limit. Null or absent means the source limit applies; any
+/// other value must be a positive integer, so a typo cannot silently lift or
+/// zero a bound.
+pub(crate) fn operation_limit<T: TryFrom<u64>>(
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<T>> {
+    let Some(value) = map.get(field).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .filter(|limit| *limit > 0)
+        .and_then(|limit| T::try_from(limit).ok())
+        .map(Some)
+        .ok_or_else(|| CoreError::BadArgs {
+            operation: "source profile".to_string(),
+            reason: format!("'{field}' must be a positive integer"),
+        })
+}
+
 pub(crate) fn profile_string_map(
     value: Option<&Value>,
     field: &str,
@@ -649,6 +767,7 @@ pub(crate) fn source_call_cache_key(
     let execution = callable_source_semantics(source, operation)?;
     let process_context = match source {
         CallableSource::Http(_) => None,
+        CallableSource::Mcp(source) if source.url.is_some() => None,
         CallableSource::Cli(_) | CallableSource::Mcp(_) => {
             Some(require_process_context(context)?.cache_scope())
         }
@@ -657,7 +776,7 @@ pub(crate) fn source_call_cache_key(
         &profile.id,
         &operation.id,
         &json!({
-            "contract": "source_call_cache_v3",
+            "contract": "source_call_cache_v4",
             "execution": execution,
             "process_context": process_context,
             "auth": resolved_auth_scope(profile),
@@ -781,7 +900,25 @@ pub(crate) fn cache_info(
         ttl_seconds: ttl_between(&entry.created_at, &entry.expires_at).ok(),
         expires_at: Some(entry.expires_at.clone()),
         age_seconds,
+        refresh_after_seconds: entry
+            .extra
+            .get("refresh_after_seconds")
+            .and_then(Value::as_u64),
     }
+}
+
+/// True when the evidence is as old as the source's cache policy allows before
+/// asking for a refresh. A cursor can be younger than what it points at, so the
+/// capture time counts, not only the cache age.
+pub(crate) fn cache_refresh_due(cache: &CacheInfo, captured_at: Option<&str>) -> bool {
+    let Some(after) = cache.refresh_after_seconds else {
+        return false;
+    };
+    let capture_age = captured_at.and_then(|at| age_seconds(at).ok());
+    cache
+        .age_seconds
+        .max(capture_age)
+        .is_some_and(|age| age >= after)
 }
 
 pub(crate) fn cache_is_stale(cache: Option<&CacheInfo>) -> bool {

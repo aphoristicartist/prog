@@ -53,7 +53,11 @@ pub(crate) fn append(store_dir: &Path, host: &str, event: &str, fields: Value) {
     }
     let now = Utc::now();
     let path = dir.join(format!("{:04}-{:02}.jsonl", now.year(), now.month()));
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() >= MAX_LOG_FILE_BYTES) {
+    // A linked directory or file could lead out of the store.
+    if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink())
+        || fs::symlink_metadata(&path)
+            .is_ok_and(|meta| !meta.is_file() || meta.len() >= MAX_LOG_FILE_BYTES)
+    {
         return;
     }
     let mut entry = Map::new();
@@ -79,10 +83,10 @@ pub(crate) fn append(store_dir: &Path, host: &str, event: &str, fields: Value) {
 
 /// Remove month files older than the retention window.
 fn prune(dir: &Path, current_month_index: i32) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = prog_core::own_files(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         let name = entry.file_name();
         let Some(index) = name.to_str().and_then(month_index) else {
             continue;
@@ -143,10 +147,16 @@ fn parse_since(since: &str) -> Result<chrono::DateTime<Utc>> {
         reason,
     };
     if let Some(days) = since.strip_suffix('d') {
-        let days = days
-            .parse::<i64>()
-            .map_err(|_| bad(format!("--since {since:?}: expected <N>d or RFC 3339")))?;
-        return Ok(Utc::now() - Duration::days(days));
+        return days
+            .parse::<u32>()
+            .ok()
+            .and_then(|days| Duration::try_days(i64::from(days)))
+            .and_then(|span| Utc::now().checked_sub_signed(span))
+            .ok_or_else(|| {
+                bad(format!(
+                    "--since {since:?}: expected <N>d with a reachable number of days, or RFC 3339"
+                ))
+            });
     }
     chrono::DateTime::parse_from_rfc3339(since)
         .map(|time| time.with_timezone(&Utc))
@@ -182,11 +192,11 @@ fn log_stores(args: &HarnessLogArgs) -> Result<Vec<PathBuf>> {
 }
 
 fn read_entries(dir: &Path, since: chrono::DateTime<Utc>) -> Vec<Value> {
-    let Ok(files) = fs::read_dir(dir) else {
+    let Ok(files) = prog_core::own_files(dir) else {
         return Vec::new();
     };
     let mut entries = Vec::new();
-    for file in files.flatten() {
+    for file in files {
         if file.file_name().to_str().and_then(month_index).is_none() {
             continue;
         }
@@ -217,6 +227,7 @@ fn summarize(entries: &[Value], stores: &[String], since: chrono::DateTime<Utc>)
     let mut would_block = 0u64;
     let mut stood_aside = 0u64;
     let mut second_stops = 0u64;
+    let mut same_evidence = 0u64;
     let mut contradictions = 0u64;
     let mut by_rule = BTreeMap::<String, u64>::new();
     let mut blocks_per_session = BTreeMap::<String, u64>::new();
@@ -268,6 +279,7 @@ fn summarize(entries: &[Value], stores: &[String], since: chrono::DateTime<Utc>)
                         last_rule.insert(session, None);
                     }
                     "skip_stop_hook_active" => second_stops += 1,
+                    "already_blocked" => same_evidence += 1,
                     _ => {
                         last_rule.insert(session, None);
                     }
@@ -329,6 +341,7 @@ fn summarize(entries: &[Value], stores: &[String], since: chrono::DateTime<Utc>)
         "sessions_with_more_than_3_blocks": blocks_per_session.values().filter(|count| **count > 3).count(),
         "stood_aside_for_disclosure": stood_aside,
         "second_stops_let_through": second_stops,
+        "same_evidence_let_through": same_evidence,
         "claims_contradicting_evidence": contradictions,
         "test_commands": {
             "captured": captured_test_commands,
@@ -368,6 +381,34 @@ mod tests {
         assert_eq!(left, ["2026-09.jsonl", "2026-11.jsonl", "keep.txt"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_never_written_or_pruned_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let old = outside.path().join("2001-01.jsonl");
+        fs::write(&old, "keep me").unwrap();
+
+        let store = tempfile::tempdir().unwrap();
+        symlink(outside.path(), store.path().join(HARNESS_LOG_DIR)).unwrap();
+        append(store.path(), "claude-code", "stop", json!({}));
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+        prune(&store.path().join(HARNESS_LOG_DIR), 2026 * 12);
+        assert_eq!(fs::read(&old).unwrap(), b"keep me");
+
+        let store = tempfile::tempdir().unwrap();
+        let dir = store.path().join(HARNESS_LOG_DIR);
+        fs::create_dir(&dir).unwrap();
+        // This month and the next, in case the month ends during the test.
+        let now = Utc::now();
+        for time in [now, now + Duration::days(1)] {
+            let name = format!("{:04}-{:02}.jsonl", time.year(), time.month());
+            let _ = symlink(&old, dir.join(name));
+        }
+        append(store.path(), "claude-code", "stop", json!({}));
+        assert_eq!(fs::read(&old).unwrap(), b"keep me");
+    }
+
     #[test]
     fn summary_counts_blocks_repeats_and_what_followed() {
         let stop = |session: &str, decision: &str, rule: Option<&str>, invocation: Option<&str>| {
@@ -390,6 +431,7 @@ mod tests {
             stop("a", "block", Some("test_failing"), Some("i1")),
             stop("a", "skip_stop_hook_active", None, None),
             run("a", None, None),
+            stop("a", "already_blocked", Some("test_failing"), Some("i1")),
             run("a", Some("i1"), None),
             stop("a", "block", Some("test_failing"), Some("i1")),
             run("a", None, Some("pytest")),
@@ -398,13 +440,14 @@ mod tests {
             stop("b", "stand_aside", None, None),
         ];
         let summary = summarize(&entries, &[], Utc::now());
-        assert_eq!(summary["turn_ends"], 6);
+        assert_eq!(summary["turn_ends"], 7);
         assert_eq!(summary["blocks"], 2);
         assert_eq!(summary["would_block_with_gate_off"], 1);
         assert_eq!(summary["by_rule"]["test_failing"], 2);
         assert_eq!(summary["repeat_blocks"], 1);
         assert_eq!(summary["stood_aside_for_disclosure"], 1);
         assert_eq!(summary["second_stops_let_through"], 1);
+        assert_eq!(summary["same_evidence_let_through"], 1);
         assert_eq!(summary["after_block"]["same_invocation"], 1);
         assert_eq!(summary["after_block"]["uncaptured_test_command"], 1);
         assert_eq!(summary["after_block"]["no_test_run"], 1);

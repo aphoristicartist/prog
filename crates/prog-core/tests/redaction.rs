@@ -415,7 +415,10 @@ fn value_embedded_sensitive_name_value_pair_equals_is_redacted() {
     }));
     let serialized = serde_json::to_string(&redacted).unwrap();
     assert!(!serialized.contains("topsecretvalue1234"));
-    assert_eq!(redacted["config"], json!("[REDACTED:value_secret]"));
+    assert_eq!(
+        redacted["config"],
+        json!("accessToken=[REDACTED:value_secret]")
+    );
     assert_eq!(paths, vec!["/config".to_string()]);
 }
 
@@ -426,7 +429,7 @@ fn value_embedded_sensitive_name_value_pair_colon_is_redacted() {
     }));
     let serialized = serde_json::to_string(&redacted).unwrap();
     assert!(!serialized.contains("hunter2xxxxxxx"));
-    assert_eq!(redacted["log"], json!("[REDACTED:value_secret]"));
+    assert_eq!(redacted["log"], json!("password: [REDACTED:value_secret]"));
     assert_eq!(paths, vec!["/log".to_string()]);
 }
 
@@ -482,7 +485,11 @@ fn value_embedded_quoted_json_secret_is_redacted() {
         let payload = json!({"log": log});
         let (redacted, paths) = RedactionPolicy::default().apply_persistence(&payload);
         assert_eq!(paths, ["/log"]);
-        assert_eq!(redacted["log"], "[REDACTED:value_secret]");
+        let text = redacted["log"].as_str().unwrap();
+        assert!(text.contains("[REDACTED:value_secret]"), "{text}");
+        for secret in ["SYNTHETIC", "tail", "tiny"] {
+            assert!(!text.contains(secret), "{text}");
+        }
         assert_eq!(
             RedactionPolicy::default().apply_persistence(&redacted).0,
             redacted

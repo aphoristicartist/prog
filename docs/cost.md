@@ -48,6 +48,16 @@ logs, or repeated cache-hit payloads by default.
   expansions
 - `repeated_cache_hits`: one capture plus repeated cached paths/expansions
 
+The `prog` scenarios are measured, not estimated from the raw size: the command
+runs the observation, the path listing, and each requested expansion against a
+temporary store and counts the bytes that would reach the model.
+
+`lossless` is true only when the scenario shows the whole payload. An expansion
+that returns part of a value, or one record of many, is not lossless.
+
+A model profile with zero prices has no cost to save; the report says so in
+`warnings` instead of leaving the ratio unexplained.
+
 ## Counterexamples
 
 Cost savings are not meaningful when:

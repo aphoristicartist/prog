@@ -403,6 +403,11 @@ raise SystemExit(7)
     let timed_out: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
     assert_eq!(timed_out["data_preview"]["command"]["timed_out"], true);
 
+    let started = project.path().join("started");
+    write_executable(
+        &tools.join("pytest"),
+        "#!/usr/bin/env python3\nimport time\nopen('started', 'w').close()\ntime.sleep(60)\n",
+    );
     let cancelled = Command::new("sh")
         .arg(&wrapper)
         .arg("pytest")
@@ -413,7 +418,14 @@ raise SystemExit(7)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    thread::sleep(Duration::from_millis(250));
+    // A slow machine needs longer than any fixed delay to get this far.
+    for _ in 0..600 {
+        if started.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(started.exists(), "the tool never started");
     assert_eq!(
         unsafe { libc::kill(cancelled.id() as i32, libc::SIGTERM) },
         0

@@ -1,6 +1,7 @@
 use std::{
+    borrow::Cow,
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -9,19 +10,37 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Extra, Finding, FindingCommandHints, INSPECT_SCHEMA, InspectResponse, LineRange,
-    RedactionState, Result, SourceSpan, SourceSpanExactness, pointer,
+    RedactionState, Result, SourceSpan, SourceSpanExactness,
+    absence::{
+        affirms, counts_failures, is_absent_value, is_failed_test_line, is_failure_setting_key,
+        is_metric_key, is_negated, is_passing_test_line, names_a_facility, states_absence_after,
+        states_zero_after, window_before,
+    },
+    pointer,
+    report::{SarifRules, incomplete_report},
 };
 
 const DEFAULT_LIMIT: usize = 10;
 const MAX_REASON_CHARS: usize = 180;
-const MAX_FINDING_NODES: usize = 10_000;
+/// Largest payload whose *missing* findings may count as proof of absence.
+/// This is deliberately far below [`MAX_SCAN_NODES`]: finding more evidence is
+/// always safe, claiming more absence is not.
+const MAX_PROOF_NODES: usize = 10_000;
+/// Values and text lines one scan examines. Text lines count because each is
+/// classified on its own. A scan that stops here reports a gap.
+const MAX_SCAN_NODES: usize = 1_000_000;
 const MAX_FINDING_DEPTH: usize = 64;
+/// Values one redaction count examines for a single finding.
+const MAX_REDACTION_NODES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindingOptions {
     pub goal: Option<String>,
     pub cursor: Option<String>,
     pub scope_path: Option<String>,
+    /// Keep only findings of this kind (see [`finding_kind_matches`]). The
+    /// filter runs before `limit`, so rare kinds are not crowded out.
+    pub kind: Option<String>,
     pub limit: usize,
     pub hints: CommandHintConfig,
     /// Proven workspace root used solely to convert an absolute producer path
@@ -46,6 +65,7 @@ impl Default for FindingOptions {
             goal: None,
             cursor: None,
             scope_path: None,
+            kind: None,
             limit: DEFAULT_LIMIT,
             hints: CommandHintConfig::NAV_EXPAND_ONLY,
             workspace_root: None,
@@ -180,7 +200,7 @@ pub fn normalized_goal(goal: Option<&str>) -> Option<String> {
 /// require this function to return `true`.
 pub fn finding_derivation_is_complete(payload: &Value) -> bool {
     fn visit(value: &Value, depth: usize, visited: &mut usize) -> bool {
-        if depth > MAX_FINDING_DEPTH || *visited >= MAX_FINDING_NODES {
+        if depth > MAX_FINDING_DEPTH || *visited >= MAX_PROOF_NODES {
             return false;
         }
         *visited += 1;
@@ -194,7 +214,7 @@ pub fn finding_derivation_is_complete(payload: &Value) -> bool {
             .and_then(Value::as_str)
         {
             let additional_lines = text.lines().count().saturating_sub(1);
-            if visited.saturating_add(additional_lines) > MAX_FINDING_NODES {
+            if visited.saturating_add(additional_lines) > MAX_PROOF_NODES {
                 return false;
             }
             *visited = visited.saturating_add(additional_lines);
@@ -204,35 +224,33 @@ pub fn finding_derivation_is_complete(payload: &Value) -> bool {
         // A full `text` scalar (prog run) or addressable `lines` array
         // (prog observe) makes the wrapper complete despite also carrying
         // preview windows.
-        if value.as_object().is_some_and(|map| {
-            map.get("format").and_then(Value::as_str) == Some("text")
-                && map
-                    .get("line_count")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|count| {
-                        let retained = map
-                            .get("head")
-                            .and_then(Value::as_array)
-                            .map_or(0, Vec::len)
-                            .saturating_add(
-                                map.get("tail")
-                                    .and_then(Value::as_array)
-                                    .map_or(0, Vec::len),
-                            );
-                        let has_full_text = map.get("text").and_then(Value::as_str).is_some();
-                        let has_all_lines = map
-                            .get("lines")
-                            .and_then(Value::as_array)
-                            .is_some_and(|lines| lines.len() as u64 >= count);
-                        count > retained as u64 && !has_full_text && !has_all_lines
-                    })
-        }) {
+        if value
+            .as_object()
+            .is_some_and(|map| unkept_text_lines(map).is_some())
+        {
             return false;
         }
         if value.as_object().is_some_and(|map| {
             map.get("schema").and_then(Value::as_str) == Some("prog.coding_provider")
                 && map.get("complete").and_then(Value::as_bool) != Some(true)
         }) {
+            return false;
+        }
+
+        // A report that does not list every result cannot say what is absent.
+        if value
+            .as_object()
+            .filter(|map| is_junit_report(map))
+            .is_some_and(|map| {
+                incomplete_report(value).is_some()
+                    || map
+                        .get("testcases")
+                        .and_then(Value::as_array)
+                        .is_some_and(|cases| {
+                            cases.iter().any(|case| case["status"] == "incomplete")
+                        })
+            })
+        {
             return false;
         }
 
@@ -247,71 +265,149 @@ pub fn finding_derivation_is_complete(payload: &Value) -> bool {
     visit(payload, 0, &mut visited)
 }
 
+/// Whether a normalized text holds every line, as one `text` or as numbered
+/// `lines`. Its `head` and `tail` windows then only repeat some of them.
+pub(crate) fn keeps_full_text(map: &Map<String, Value>) -> bool {
+    let Some(format) = map.get("format").and_then(Value::as_str) else {
+        return false;
+    };
+    let has_every_line = map
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|lines| {
+            map.get("line_count").and_then(Value::as_u64) == Some(lines.len() as u64)
+        });
+    has_every_line || (format == "text" && map.get("text").is_some_and(Value::is_string))
+}
+
+/// Lines of a normalized text that the store did not keep, when it kept only a
+/// head and tail window. Returns `(missing, total)`.
+fn unkept_text_lines(map: &Map<String, Value>) -> Option<(u64, u64)> {
+    if map.get("format").and_then(Value::as_str) != Some("text")
+        || map.get("text").is_some_and(Value::is_string)
+    {
+        return None;
+    }
+    let total = map.get("line_count").and_then(Value::as_u64)?;
+    let length = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_array)
+            .map_or(0, |lines| lines.len() as u64)
+    };
+    let kept = length("head")
+        .saturating_add(length("tail"))
+        .max(length("lines"));
+    (total > kept).then(|| (total - kept, total))
+}
+
+/// Whether a finding answers a request for `requested`.
+///
+/// `error` covers every finding of error severity or worse, so `fatal` and
+/// `critical` evidence is never filtered out of a search for errors. Findings
+/// without a severity are judged by their kind name.
+pub fn finding_kind_matches(kind: &str, severity: Option<&str>, requested: &str) -> bool {
+    let normalize = |kind: &str| kind.trim().to_ascii_lowercase().replace('-', "_");
+    let (kind, requested) = (normalize(kind), normalize(requested));
+    if kind == requested {
+        return true;
+    }
+    match (requested.as_str(), severity) {
+        ("error", Some(severity)) => matches!(severity, "error" | "fatal" | "critical"),
+        ("error", None) => ["error", "failure", "exception", "panic", "timeout", "fatal"]
+            .iter()
+            .any(|term| kind.contains(term)),
+        ("fatal" | "critical", Some(severity)) => matches!(severity, "fatal" | "critical"),
+        ("warning", Some(severity)) => severity == "warning",
+        ("warning", None) => kind.contains("warning"),
+        ("info", Some(severity)) => severity == "info",
+        _ => false,
+    }
+}
+
+/// The result of one finding scan: the requested findings, how many there are
+/// in total, and what the scan could not check.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FindingScan {
+    /// Ranked findings, at most `FindingOptions::limit`.
+    pub findings: Vec<Finding>,
+    /// Distinct findings of the requested kind before `limit` was applied.
+    pub total: usize,
+    /// One sentence for each part of the scope that was not checked. Empty
+    /// means every stored value in scope was examined.
+    pub gaps: Vec<String>,
+}
+
+/// Ranked findings only. Use [`scan_findings`] when the caller reports results
+/// to someone who must know what was left out.
 pub fn ranked_findings(payload: &Value, options: &FindingOptions) -> Result<Vec<Finding>> {
+    Ok(scan_findings(payload, options)?.findings)
+}
+
+/// Scan the scoped value for failure evidence and rank it.
+pub fn scan_findings(payload: &Value, options: &FindingOptions) -> Result<FindingScan> {
     let scope_path = options.scope_path.as_deref().unwrap_or("");
     let Some(scoped) = pointer::get(payload, scope_path)? else {
-        return Ok(Vec::new());
+        return Ok(FindingScan::default());
     };
     if options.limit == 0 {
-        return Ok(Vec::new());
+        return Ok(FindingScan::default());
     }
+
+    let mut scanner = Scanner::new(options);
+    scanner.passing_case_lines = junit_passing_case_lines(payload);
+    scanner.is_junit_report = payload.as_object().is_some_and(is_junit_report);
+    scanner.run_signals(scoped, scope_path);
+    // Whether a value is part of a SARIF log shows only at its root.
+    match payload.as_object().and_then(sarif_runs) {
+        Some(runs) if pointer::is_within("/runs", scope_path)? => {
+            scanner.visit_sarif(runs, "/runs", scope_path, scoped, 1);
+        }
+        _ => scanner.visit(scoped, scope_path, 0),
+    }
+    let gaps = scanner.gaps.into_sentences();
 
     let intent = GoalIntent::from_text(options.goal.as_deref().unwrap_or(""));
-    let mut candidates = Vec::new();
-    collect_run_signals(
-        scoped,
-        scope_path,
-        options.workspace_root.as_deref(),
-        &mut candidates,
-    );
-    let mut visited = 0usize;
-    collect_generic_signals(
-        scoped,
-        scope_path,
-        options.workspace_root.as_deref(),
-        &mut candidates,
-        0,
-        &mut visited,
-    );
+    let mut candidates = scanner.candidates;
     for candidate in &mut candidates {
-        candidate.fingerprint = fingerprint_finding(
-            &candidate.kind,
-            &candidate.source,
-            &candidate.identity_value,
+        candidate.fingerprint = candidate.identity.fingerprint(
+            candidate.signal.kind,
+            candidate.signal.source,
             candidate.primary_span.as_ref(),
-            None,
             &options.identity,
         );
+        candidate.score = score_candidate(candidate, intent);
     }
-
-    let mut best_by_occurrence: BTreeMap<(String, String, String), Candidate> = BTreeMap::new();
-    for mut candidate in candidates {
-        candidate.score = score_candidate(&candidate, intent);
-        let key = (
-            candidate.path.clone(),
-            candidate.kind.clone(),
-            candidate.fingerprint.clone().unwrap_or_default(),
-        );
-        match best_by_occurrence.get(&key) {
-            Some(existing) if compare_candidates(&candidate, existing) != Ordering::Less => {}
-            _ => {
-                best_by_occurrence.insert(key, candidate);
-            }
-        }
-    }
-
-    let mut candidates = best_by_occurrence.into_values().collect::<Vec<_>>();
     candidates.sort_by(compare_candidates);
-    candidates.truncate(options.limit);
-
-    Ok(candidates
+    // Best first, so the first of several equal occurrences is the one kept.
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let distinct = candidates
+        .iter()
+        .map(|candidate| {
+            seen.insert((
+                candidate.path.as_str(),
+                candidate.signal.kind,
+                candidate.fingerprint.as_deref(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    drop(seen);
+    let total = distinct.iter().filter(|kept| **kept).count();
+    let findings = candidates
         .into_iter()
+        .zip(distinct)
+        .filter_map(|(candidate, kept)| kept.then_some(candidate))
+        .take(options.limit)
         .enumerate()
         .map(|(index, candidate)| {
             let ordinal = index as u64 + 1;
             candidate.into_finding(ordinal, ordinal, options)
         })
-        .collect())
+        .collect();
+    Ok(FindingScan {
+        findings,
+        total,
+        gaps,
+    })
 }
 
 /// Assemble a full [`InspectResponse`] over an already-redacted, stored payload.
@@ -320,8 +416,9 @@ pub fn ranked_findings(payload: &Value, options: &FindingOptions) -> Result<Vec<
 /// The engine is pure and store-less: it projects a ranked view over `payload`
 /// (consumed AFTER redact -> infer -> store -> project), stamps `schema`
 /// from [`INSPECT_SCHEMA`], and derives `normalized_goal` via
-/// [`normalized_goal`]. `omitted` / `cache` / `warnings` are left default; the
-/// bounded 16 KiB envelope is preserved via `request.limit` (default
+/// [`normalized_goal`]. `warnings` names findings beyond the limit and anything
+/// the scan could not check; `omitted` / `cache` are left default. The bounded
+/// 16 KiB envelope is preserved via `request.limit` (default
 /// [`DEFAULT_LIMIT`]) and [`MAX_REASON_CHARS`] truncation. Each [`Finding`]
 /// carries `redaction_state` derived from the projected payload, preserving
 /// redaction visibility (I2/I4).
@@ -337,72 +434,119 @@ pub fn build_inspect_response(
         hints: request.hints,
         ..FindingOptions::default()
     };
-    let findings = ranked_findings(payload, &options)?;
-    Ok(InspectResponse {
+    Ok(inspect_response(request, scan_findings(payload, &options)?))
+}
+
+/// Wrap a finished scan as an [`InspectResponse`].
+pub fn inspect_response(request: &InspectRequest, scan: FindingScan) -> InspectResponse {
+    let mut warnings = scan.gaps;
+    if scan.total > scan.findings.len() {
+        warnings.push(findings_left_out(scan.findings.len(), scan.total));
+    }
+    let mut extra = Extra::new();
+    extra.insert("findings_total".to_string(), json!(scan.total));
+    InspectResponse {
         schema: INSPECT_SCHEMA.to_string(),
         cursor: request.cursor.clone(),
         goal: request.goal.clone().unwrap_or_default(),
         normalized_goal: normalized_goal(request.goal.as_deref()),
         scope_path: request.scope_path.clone(),
-        findings,
+        findings: scan.findings,
         omitted: Vec::new(),
         cache: None,
-        warnings: Vec::new(),
-        extra: Extra::new(),
-    })
+        warnings,
+        extra,
+    }
+}
+
+/// How a bounded list of findings describes the ones it leaves out.
+pub fn findings_left_out(shown: usize, total: usize) -> String {
+    format!(
+        "showing {shown} of {total} findings; raise --limit, or narrow with --kind or --path, to see the rest"
+    )
+}
+
+/// Evidence a candidate refers to: a stored value, or one line of a stored
+/// text. Borrowed, because a large log can produce many candidates.
+#[derive(Debug, Clone, Copy)]
+enum Evidence<'a> {
+    Value(&'a Value),
+    Line(&'a str),
+}
+
+impl Evidence<'_> {
+    fn source_spans(self, workspace_root: Option<&Path>) -> (Option<SourceSpan>, Vec<SourceSpan>) {
+        match self {
+            Self::Value(value) => extract_source_spans_with_workspace_root(value, workspace_root),
+            Self::Line(_) => (None, Vec::new()),
+        }
+    }
+
+    fn redaction_state(self) -> Option<RedactionState> {
+        match self {
+            Self::Value(value) => redaction_state(value),
+            Self::Line(line) => redaction_state(&Value::String(line.to_string())),
+        }
+    }
+
+    fn fingerprint(
+        self,
+        kind: &str,
+        source: &str,
+        primary_span: Option<&SourceSpan>,
+        identity: &FindingIdentityContext,
+    ) -> Option<String> {
+        let line;
+        let value = match self {
+            Self::Value(value) => value,
+            Self::Line(text) => {
+                line = Value::String(text.to_string());
+                &line
+            }
+        };
+        fingerprint_finding(kind, source, value, primary_span, None, identity)
+    }
 }
 
 #[derive(Debug, Clone)]
-struct Candidate {
-    kind: String,
+struct Candidate<'a> {
+    signal: Signal,
     path: String,
     confidence: f64,
     score: f64,
-    reason: String,
-    title: Option<String>,
-    severity: Option<String>,
-    source: String,
+    /// Replaces the signal's fixed reason.
+    reason: Option<String>,
     line_range: Option<LineRange>,
     primary_span: Option<SourceSpan>,
     related_spans: Vec<SourceSpan>,
-    redaction_state: Option<RedactionState>,
+    evidence: Evidence<'a>,
+    /// What cross-observation identity is computed from: the evidence itself,
+    /// or the object around a named field.
+    identity: Evidence<'a>,
     fingerprint: Option<String>,
-    identity_value: Value,
     extra: Extra,
 }
 
-impl Candidate {
+impl<'a> Candidate<'a> {
     fn from_signal(
         path: String,
-        value: &Value,
+        evidence: Evidence<'a>,
         signal: Signal,
         workspace_root: Option<&Path>,
     ) -> Self {
-        let (primary_span, related_spans) =
-            extract_source_spans_with_workspace_root(value, workspace_root);
-        let fingerprint = fingerprint_finding(
-            signal.kind,
-            signal.source,
-            value,
-            primary_span.as_ref(),
-            None,
-            &FindingIdentityContext::default(),
-        );
+        let (primary_span, related_spans) = evidence.source_spans(workspace_root);
         Self {
-            kind: signal.kind.to_string(),
+            signal,
             path,
             confidence: signal.confidence,
             score: 0.0,
-            reason: signal.reason.to_string(),
-            title: Some(signal.title.to_string()),
-            severity: signal.severity.map(str::to_string),
-            source: signal.source.to_string(),
+            reason: None,
             line_range: None,
             primary_span,
             related_spans,
-            redaction_state: redaction_state(value),
-            fingerprint,
-            identity_value: value.clone(),
+            evidence,
+            identity: evidence,
+            fingerprint: None,
             extra: Extra::new(),
         }
     }
@@ -417,23 +561,11 @@ impl Candidate {
         self.related_spans = related_spans;
     }
 
-    fn use_identity_context(&mut self, context: &Value) {
-        self.identity_value = context.clone();
-        self.fingerprint = fingerprint_finding(
-            &self.kind,
-            &self.source,
-            context,
-            self.primary_span.as_ref(),
-            None,
-            &FindingIdentityContext::default(),
-        );
-    }
-
     fn into_finding(self, rank: u64, occurrence: u64, options: &FindingOptions) -> Finding {
         let commands = command_hints(
             options.cursor.as_deref(),
             &self.path,
-            &self.kind,
+            self.signal.kind,
             options.hints,
         );
         Finding {
@@ -442,20 +574,20 @@ impl Candidate {
             occurrence_id: Some(format!("fo_{occurrence:08}")),
             fingerprint: self.fingerprint,
             rank,
-            kind: self.kind,
-            path: self.path.clone(),
+            kind: self.signal.kind.to_string(),
+            path: self.path,
             confidence: round_confidence(self.confidence),
-            reason: truncate_reason(&self.reason),
-            title: self.title,
-            severity: self.severity,
-            source: Some(self.source),
+            reason: truncate_reason(self.reason.as_deref().unwrap_or(self.signal.reason)),
+            title: Some(self.signal.title.to_string()),
+            severity: self.signal.severity.map(str::to_string),
+            source: Some(self.signal.source.to_string()),
             lens_id: None,
             evidence_ref: None,
             line_range: self.line_range,
             byte_range: None,
             primary_span: self.primary_span,
             related_spans: self.related_spans,
-            redaction_state: self.redaction_state,
+            redaction_state: self.evidence.redaction_state(),
             commands,
             extra: self.extra,
         }
@@ -1267,98 +1399,544 @@ impl GoalIntent {
     }
 }
 
-fn collect_run_signals(
-    value: &Value,
-    path: &str,
-    workspace_root: Option<&Path>,
-    out: &mut Vec<Candidate>,
-) {
-    let Value::Object(map) = value else {
-        return;
-    };
+/// What one scan could not examine.
+#[derive(Debug, Default)]
+struct ScanGaps {
+    /// Path at which the node budget ran out.
+    stopped_at: Option<String>,
+    /// First path below the depth bound, and how many values were cut there.
+    too_deep: Option<(String, usize)>,
+    /// First text of which only a window was kept: path, missing, total lines.
+    unkept: Option<(String, u64, u64)>,
+}
 
-    if let Some(command) = map.get("command").and_then(Value::as_object) {
-        collect_command_signals(command, pointer::push(path, "command"), workspace_root, out);
-    }
-
-    if let Some(sections) = map.get("failure_sections").and_then(Value::as_array) {
-        collect_failure_sections(
-            sections,
-            pointer::push(path, "failure_sections"),
-            workspace_root,
-            out,
-        );
+impl ScanGaps {
+    fn into_sentences(self) -> Vec<String> {
+        let mut sentences = Vec::new();
+        if let Some(path) = self.stopped_at {
+            sentences.push(format!(
+                "finding scan stopped after {MAX_SCAN_NODES} values at '{path}'; later values were not checked for failures, so narrow --path to scan them"
+            ));
+        }
+        if let Some((path, count)) = self.too_deep {
+            sentences.push(format!(
+                "{count} value(s) nested more than {MAX_FINDING_DEPTH} levels below the scan root were not checked for failures, first at '{path}'; use --path to scan them"
+            ));
+        }
+        if let Some((path, missing, total)) = self.unkept {
+            let path = if path.is_empty() { "/" } else { &path };
+            sentences.push(format!(
+                "{missing} of {total} text lines at '{path}' were not kept and not checked for failures; capture the output with `prog run` to keep every line"
+            ));
+        }
+        sentences
     }
 }
 
-fn collect_command_signals(
-    command: &Map<String, Value>,
-    path: String,
-    workspace_root: Option<&Path>,
-    out: &mut Vec<Candidate>,
-) {
-    if command
-        .get("timed_out")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let signal = Signal {
-            kind: "command_timeout",
-            confidence: 0.98,
-            reason: "command metadata reports a timeout",
-            title: "command timed out",
-            severity: Some("error"),
-            source: "generic.run.command",
-        };
-        out.push(Candidate::from_signal(
-            path.clone(),
-            &Value::Object(command.clone()),
-            signal,
-            workspace_root,
-        ));
+/// One bounded walk over a redacted payload that collects failure candidates.
+struct Scanner<'a, 'o> {
+    workspace_root: Option<&'o Path>,
+    kind: Option<&'o str>,
+    candidates: Vec<Candidate<'a>>,
+    visited: usize,
+    gaps: ScanGaps,
+    /// See [`junit_passing_case_lines`].
+    passing_case_lines: HashMap<usize, bool>,
+    is_junit_report: bool,
+}
+
+impl<'a, 'o> Scanner<'a, 'o> {
+    fn new(options: &'o FindingOptions) -> Self {
+        Self {
+            workspace_root: options.workspace_root.as_deref(),
+            kind: options.kind.as_deref(),
+            candidates: Vec::new(),
+            visited: 0,
+            gaps: ScanGaps::default(),
+            passing_case_lines: HashMap::new(),
+            is_junit_report: false,
+        }
     }
 
-    if command
-        .get("spawn_error")
+    fn wants(&self, signal: Signal) -> bool {
+        self.kind
+            .is_none_or(|kind| finding_kind_matches(signal.kind, signal.severity, kind))
+    }
+
+    fn push(&mut self, path: &str, evidence: Evidence<'a>, signal: Signal) {
+        if self.wants(signal) {
+            self.candidates.push(Candidate::from_signal(
+                path.to_string(),
+                evidence,
+                signal,
+                self.workspace_root,
+            ));
+        }
+    }
+
+    /// Count one value or text line. Returns `false` when the budget is spent.
+    fn count(&mut self, path: &str) -> bool {
+        if self.visited >= MAX_SCAN_NODES {
+            self.gaps.stopped_at.get_or_insert_with(|| path.to_string());
+            return false;
+        }
+        self.visited += 1;
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.gaps.stopped_at.is_some()
+    }
+
+    fn run_signals(&mut self, value: &'a Value, path: &str) {
+        let Value::Object(map) = value else {
+            return;
+        };
+        if let Some(command) = map.get("command")
+            && let Value::Object(fields) = command
+        {
+            self.command_signals(command, fields, &pointer::push(path, "command"));
+        }
+        if let Some(sections) = map.get("failure_sections").and_then(Value::as_array) {
+            self.failure_sections(sections, &pointer::push(path, "failure_sections"));
+        }
+    }
+
+    fn command_signals(&mut self, command: &'a Value, fields: &'a Map<String, Value>, path: &str) {
+        if fields.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            self.push(
+                path,
+                Evidence::Value(command),
+                Signal {
+                    kind: "command_timeout",
+                    confidence: 0.98,
+                    reason: "command metadata reports a timeout",
+                    title: "command timed out",
+                    severity: Some("error"),
+                    source: "generic.run.command",
+                },
+            );
+        }
+        if let Some(message) = fields.get("spawn_error")
+            && message.as_str().is_some_and(|message| !message.is_empty())
+        {
+            self.push(
+                &pointer::push(path, "spawn_error"),
+                Evidence::Value(message),
+                Signal {
+                    kind: "command_spawn_error",
+                    confidence: 0.98,
+                    reason: "command metadata reports a spawn error",
+                    title: "command spawn error",
+                    severity: Some("error"),
+                    source: "generic.run.command",
+                },
+            );
+        }
+        if fields.get("success").and_then(Value::as_bool) == Some(false) {
+            self.push(
+                path,
+                Evidence::Value(command),
+                Signal {
+                    kind: "nonzero_exit",
+                    confidence: 0.72,
+                    reason: "command metadata reports an unsuccessful exit",
+                    title: "command exited unsuccessfully",
+                    severity: Some("error"),
+                    source: "generic.run.command",
+                },
+            );
+        }
+    }
+
+    fn failure_sections(&mut self, sections: &'a [Value], path: &str) {
+        for (index, section) in sections.iter().enumerate() {
+            let section_path = pointer::push(path, &index.to_string());
+            if !self.count(&section_path) {
+                return;
+            }
+            let Value::Object(map) = section else {
+                continue;
+            };
+            let kind = map.get("kind").and_then(Value::as_str).unwrap_or("generic");
+            let signal = failure_section_signal(kind, &section_text(map));
+            if !self.wants(signal) {
+                continue;
+            }
+            let priority = map.get("priority").and_then(Value::as_u64).unwrap_or(60);
+            let mut candidate = Candidate::from_signal(
+                section_path,
+                Evidence::Value(section),
+                signal,
+                self.workspace_root,
+            );
+            candidate.confidence =
+                (0.78 + priority.min(100) as f64 * 0.002).clamp(signal.confidence, 0.99);
+            candidate.reason = Some(failure_section_reason(map, signal.reason));
+            candidate.line_range = line_range(map);
+            if let Some(safe_kind) = allowlisted_identifier(kind, SAFE_SECTION_KINDS) {
+                candidate
+                    .extra
+                    .insert("section_kind".to_string(), json!(safe_kind));
+            }
+            if let Some(stream) = map
+                .get("stream")
+                .and_then(Value::as_str)
+                .and_then(|stream| allowlisted_identifier(stream, SAFE_SECTION_STREAMS))
+            {
+                candidate.extra.insert("stream".to_string(), json!(stream));
+            }
+            candidate
+                .extra
+                .insert("priority".to_string(), json!(priority));
+            self.candidates.push(candidate);
+        }
+    }
+
+    fn visit(&mut self, value: &'a Value, path: &str, depth: usize) {
+        if depth > MAX_FINDING_DEPTH {
+            self.gaps
+                .too_deep
+                .get_or_insert_with(|| (path.to_string(), 0))
+                .1 += 1;
+            return;
+        }
+        if !self.count(path) {
+            return;
+        }
+        match value {
+            Value::Object(map) => self.visit_object(value, map, path, depth),
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    self.visit(child, &pointer::push(path, &index.to_string()), depth + 1);
+                    if self.exhausted() {
+                        return;
+                    }
+                }
+            }
+            Value::String(text) => self.visit_text(value, text, path),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    fn visit_object(
+        &mut self,
+        value: &'a Value,
+        map: &'a Map<String, Value>,
+        path: &str,
+        depth: usize,
+    ) {
+        if let Some(runs) = sarif_runs(map) {
+            let runs_path = pointer::push(path, "runs");
+            self.visit_sarif(runs, &runs_path, path, value, depth + 1);
+            return;
+        }
+        if let Some((missing, total)) = unkept_text_lines(map) {
+            self.gaps
+                .unkept
+                .get_or_insert_with(|| (path.to_string(), missing, total));
+        }
+        if object_reports_failure(map) {
+            self.push(
+                path,
+                Evidence::Value(value),
+                Signal {
+                    kind: "diagnostic",
+                    confidence: 0.68,
+                    reason: "object severity indicates an error or failure",
+                    title: "error diagnostic",
+                    severity: Some("error"),
+                    source: "generic.object.severity",
+                },
+            );
+        } else if let Some(signal) = outcome_signal(map, path) {
+            self.push(path, Evidence::Value(value), signal);
+        }
+        let names_a_passed_test = is_passed_jest_assertion(map);
+        let windows_are_copies = keeps_full_text(map);
+        let run_payload = map.get("format").and_then(Value::as_str) == Some("run");
+        for (key, child) in map {
+            // These are derived representations of evidence that is already
+            // traversed through the canonical stream text or the run-specific
+            // failure-section collector. Reclassifying them creates duplicate
+            // occurrences with path-dependent identity.
+            if (windows_are_copies && matches!(key.as_str(), "head" | "tail"))
+                || (run_payload && matches!(key.as_str(), "combined" | "failure_sections"))
+                || (key == crate::coding_provider::MORE_TESTS
+                    && path.ends_with("/provider/normalized"))
+            {
+                continue;
+            }
+            // Notes that prog's own parser wrote are in the response's
+            // `warnings` already; the program did not print them.
+            if key == "warnings"
+                && map.get("schema").and_then(Value::as_str) == Some("prog.coding_provider")
+            {
+                continue;
+            }
+            // What a test is called says nothing about its result.
+            if names_a_passed_test
+                && matches!(key.as_str(), "title" | "fullName" | "ancestorTitles")
+            {
+                continue;
+            }
+            // The JUnit parser's tally of the cases listed next to it.
+            if key == "counts" && is_junit_report(map) {
+                continue;
+            }
+            let child_path = pointer::push(path, key);
+            let key_signal = key_signal(key, child);
+            if let Some(signal) = key_signal
+                && self.wants(signal)
+            {
+                let mut candidate = Candidate::from_signal(
+                    child_path.clone(),
+                    Evidence::Value(child),
+                    signal,
+                    self.workspace_root,
+                );
+                candidate.inherit_source_spans(value, self.workspace_root);
+                candidate.identity = Evidence::Value(value);
+                self.candidates.push(candidate);
+            }
+            let key_already_classifies_string = key_signal.is_some_and(|key_signal| {
+                child
+                    .as_str()
+                    .and_then(string_signal)
+                    .is_some_and(|string_signal| string_signal.kind == key_signal.kind)
+            });
+            if !key_already_classifies_string {
+                self.visit(child, &child_path, depth + 1);
+            }
+            if self.exhausted() {
+                return;
+            }
+        }
+    }
+
+    /// Whether `path` is a report line that only passing cases touch, and if so
+    /// whether the line begins inside one of them.
+    fn starts_in_passing_case(&self, path: &str) -> Option<bool> {
+        if self.passing_case_lines.is_empty() {
+            return None;
+        }
+        let index = path.strip_prefix("/lines/")?.strip_suffix("/text")?;
+        self.passing_case_lines
+            .get(&pointer::array_index(index)?)
+            .copied()
+    }
+
+    fn visit_text(&mut self, value: &'a Value, text: &'a str, path: &str) {
+        // Command argv is provenance, not observed output. Treating a shell
+        // snippet containing words like "error" as causal evidence creates
+        // false findings and can outrank the actual stream data.
+        if is_command_argv_path(path) {
+            return;
+        }
+        if let Some(starts_inside) = self.starts_in_passing_case(path)
+            && string_signal(&text_outside_test_cases(text, starts_inside)).is_none()
+        {
+            return;
+        }
+        if is_canonical_text_path(path) {
+            let mut emitted = false;
+            for (index, line) in text.lines().enumerate() {
+                if index > 0 && !self.count(path) {
+                    break;
+                }
+                let Some(signal) = string_signal(line) else {
+                    continue;
+                };
+                emitted = true;
+                if !self.wants(signal) {
+                    continue;
+                }
+                let mut candidate = Candidate::from_signal(
+                    path.to_string(),
+                    Evidence::Line(line),
+                    signal,
+                    self.workspace_root,
+                );
+                candidate.line_range = Some(LineRange {
+                    start: index as u64 + 1,
+                    end: index as u64 + 1,
+                    extra: Extra::new(),
+                });
+                self.candidates.push(candidate);
+            }
+            // Every line was judged above, each with its own identity. Only diff
+            // headers can span lines (`--- a` after a line break).
+            if emitted || !is_diff_hunk(text) {
+                return;
+            }
+        }
+        if is_name_path(path)
+            && (!text.contains(char::is_whitespace)
+                || (self.is_junit_report && path.starts_with("/testcases/")))
+        {
+            // The name of a test or file says what it is about, not what
+            // happened to it: `returns_error_when_login_failed`.
+            return;
+        }
+        if let Some(signal) = string_signal(text) {
+            self.push(path, Evidence::Value(value), signal);
+        }
+    }
+
+    /// SARIF states each result's severity, so words in its message and in rule
+    /// descriptions never decide it. Only what lies in `scope` is reported.
+    fn visit_sarif(
+        &mut self,
+        runs: &'a [Value],
+        path: &str,
+        scope: &str,
+        scoped: &'a Value,
+        depth: usize,
+    ) {
+        let covers = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        for (index, run) in runs.iter().enumerate() {
+            let run_path = pointer::push(path, &index.to_string());
+            let rules = SarifRules::new(run);
+            let results = run.get("results").and_then(Value::as_array);
+            let results_path = pointer::push(&run_path, "results");
+            for (index, result) in results.into_iter().flatten().enumerate() {
+                let result_path = pointer::push(&results_path, &index.to_string());
+                if !self.count(&result_path) {
+                    return;
+                }
+                if covers(scope, &result_path)
+                    && let Some(signal) = sarif_result_signal(result, &rules)
+                {
+                    self.push(&result_path, Evidence::Value(result), signal);
+                }
+            }
+            let invocations = run.get("invocations").and_then(Value::as_array);
+            let invocations_path = pointer::push(&run_path, "invocations");
+            for (index, invocation) in invocations.into_iter().flatten().enumerate() {
+                let invocation_path = pointer::push(&invocations_path, &index.to_string());
+                if !covers(scope, &invocation_path) {
+                    if covers(&invocation_path, scope) {
+                        self.visit(scoped, scope, depth + 3);
+                    }
+                    continue;
+                }
+                if invocation.get("executionSuccessful") == Some(&Value::Bool(false)) {
+                    self.push(
+                        &invocation_path,
+                        Evidence::Value(invocation),
+                        Signal {
+                            kind: "diagnostic",
+                            confidence: 0.8,
+                            reason: "the analysis tool reports that it did not finish successfully",
+                            title: "analysis did not complete",
+                            severity: Some("error"),
+                            source: "generic.sarif.invocation",
+                        },
+                    );
+                }
+                self.visit(invocation, &invocation_path, depth + 3);
+                if self.exhausted() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The runs of a SARIF log, or `None` for any other object.
+fn sarif_runs(map: &Map<String, Value>) -> Option<&Vec<Value>> {
+    let runs = map.get("runs")?.as_array()?;
+    let declares_sarif = map
+        .get("$schema")
         .and_then(Value::as_str)
-        .is_some_and(|message| !message.is_empty())
-    {
-        let signal = Signal {
-            kind: "command_spawn_error",
-            confidence: 0.98,
-            reason: "command metadata reports a spawn error",
-            title: "command spawn error",
-            severity: Some("error"),
-            source: "generic.run.command",
-        };
-        out.push(Candidate::from_signal(
-            pointer::push(&path, "spawn_error"),
-            command.get("spawn_error").unwrap_or(&Value::Null),
-            signal,
-            workspace_root,
-        ));
-    }
+        .is_some_and(|schema| schema.to_ascii_lowercase().contains("sarif"))
+        || (map.get("version").is_some_and(Value::is_string)
+            && runs
+                .iter()
+                .any(|run| run.pointer("/tool/driver").is_some_and(Value::is_object)));
+    declares_sarif.then_some(runs)
+}
 
-    if command
-        .get("success")
-        .and_then(Value::as_bool)
-        .is_some_and(|success| !success)
-    {
-        let signal = Signal {
-            kind: "nonzero_exit",
-            confidence: 0.72,
-            reason: "command metadata reports an unsuccessful exit",
-            title: "command exited unsuccessfully",
-            severity: Some("error"),
-            source: "generic.run.command",
-        };
-        out.push(Candidate::from_signal(
-            path,
-            &Value::Object(command.clone()),
-            signal,
-            workspace_root,
-        ));
+/// Paths of the results that a SARIF log itself dismisses: passed checks,
+/// results gone since the baseline, and accepted suppressions.
+pub(crate) fn dismissed_sarif_results(payload: &Value) -> Vec<String> {
+    let runs = payload.as_object().and_then(sarif_runs);
+    let mut dismissed = Vec::new();
+    for (run_index, run) in runs.into_iter().flatten().enumerate() {
+        let results = run.get("results").and_then(Value::as_array);
+        for (index, result) in results.into_iter().flatten().enumerate() {
+            if !sarif_result_applies(result) || sarif_result_is_suppressed(result) {
+                dismissed.push(format!("/runs/{run_index}/results/{index}"));
+            }
+        }
     }
+    dismissed
+}
+
+/// Whether a SARIF result reports a problem that is there now.
+fn sarif_result_applies(result: &Value) -> bool {
+    let text = |key: &str| result.get(key).and_then(Value::as_str);
+    text("kind").is_none_or(|kind| kind == "fail") && text("baselineState") != Some("absent")
+}
+
+fn sarif_result_is_suppressed(result: &Value) -> bool {
+    result
+        .get("suppressions")
+        .and_then(Value::as_array)
+        .is_some_and(|suppressions| {
+            !suppressions.is_empty()
+                && suppressions.iter().all(|suppression| {
+                    suppression
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_none_or(|status| status == "accepted")
+                })
+        })
+}
+
+/// Severity of one SARIF result. A result that is not a failure has none.
+fn sarif_result_signal<'a>(result: &'a Value, rules: &SarifRules<'a>) -> Option<Signal> {
+    if !sarif_result_applies(result) {
+        return None;
+    }
+    let level = rules.level(result);
+    let suppressed = sarif_result_is_suppressed(result);
+    let (kind, confidence, reason, title, severity) = match level {
+        "error" | "warning" if suppressed => (
+            "diagnostic",
+            0.3,
+            "analysis result is suppressed in the source or the tool configuration",
+            "suppressed analysis result",
+            "info",
+        ),
+        "error" => (
+            "diagnostic",
+            0.9,
+            "analysis result has the level error",
+            "analysis error",
+            "error",
+        ),
+        "warning" => (
+            "warning",
+            0.6,
+            "analysis result has the level warning",
+            "analysis warning",
+            "warning",
+        ),
+        _ => return None,
+    };
+    Some(Signal {
+        kind,
+        confidence,
+        reason,
+        title,
+        severity: Some(severity),
+        source: "generic.sarif.level",
+    })
 }
 
 /// Known-safe stream identifiers that may be echoed into finding metadata.
@@ -1413,46 +1991,6 @@ const SAFE_SECTION_KINDS: &[&str] = &[
 /// payload-controlled text is never echoed verbatim into agent-facing metadata.
 fn allowlisted_identifier<'a>(value: &'a str, allowed: &[&'static str]) -> Option<&'a str> {
     allowed.contains(&value).then_some(value)
-}
-
-fn collect_failure_sections(
-    sections: &[Value],
-    path: String,
-    workspace_root: Option<&Path>,
-    out: &mut Vec<Candidate>,
-) {
-    for (index, section) in sections.iter().take(MAX_FINDING_NODES).enumerate() {
-        let section_path = pointer::push(&path, &index.to_string());
-        let Value::Object(map) = section else {
-            continue;
-        };
-        let text = section_text(map);
-        let kind = map.get("kind").and_then(Value::as_str).unwrap_or("generic");
-        let signal = failure_section_signal(kind, &text);
-        let priority = map.get("priority").and_then(Value::as_u64).unwrap_or(60);
-        let confidence = (0.78 + priority.min(100) as f64 * 0.002).clamp(signal.confidence, 0.99);
-
-        let mut candidate = Candidate::from_signal(section_path, section, signal, workspace_root);
-        candidate.confidence = confidence;
-        candidate.reason = failure_section_reason(map, signal.reason);
-        candidate.line_range = line_range(map);
-        if let Some(safe_kind) = allowlisted_identifier(kind, SAFE_SECTION_KINDS) {
-            candidate
-                .extra
-                .insert("section_kind".to_string(), json!(safe_kind));
-        }
-        if let Some(stream) = map
-            .get("stream")
-            .and_then(Value::as_str)
-            .and_then(|s| allowlisted_identifier(s, SAFE_SECTION_STREAMS))
-        {
-            candidate.extra.insert("stream".to_string(), json!(stream));
-        }
-        candidate
-            .extra
-            .insert("priority".to_string(), json!(priority));
-        out.push(candidate);
-    }
 }
 
 fn failure_section_signal(kind: &str, text: &str) -> Signal {
@@ -1592,179 +2130,119 @@ fn line_range(map: &Map<String, Value>) -> Option<LineRange> {
     })
 }
 
-fn collect_generic_signals(
-    value: &Value,
-    path: &str,
-    workspace_root: Option<&Path>,
-    out: &mut Vec<Candidate>,
-    depth: usize,
-    visited: &mut usize,
-) {
-    if *visited >= MAX_FINDING_NODES || depth > MAX_FINDING_DEPTH {
-        return;
-    }
-    *visited += 1;
-    match value {
-        Value::Object(map) => {
-            collect_object_level_signal(map, path, value, workspace_root, out);
-            let full_text_wrapper = map.get("format").and_then(Value::as_str) == Some("text")
-                && map.get("text").and_then(Value::as_str).is_some();
-            let run_payload = map.get("format").and_then(Value::as_str) == Some("run");
-            for (key, child) in map {
-                // These are derived representations of evidence that is
-                // already traversed through the canonical stream text or the
-                // run-specific failure-section collector. Reclassifying them
-                // creates duplicate occurrences with path-dependent identity.
-                if (full_text_wrapper && matches!(key.as_str(), "head" | "tail"))
-                    || (run_payload && matches!(key.as_str(), "combined" | "failure_sections"))
-                {
-                    continue;
-                }
-                let child_path = pointer::push(path, key);
-                let key_signal = key_signal(key, child);
-                let key_already_classifies_string = key_signal.is_some_and(|key_signal| {
-                    child
-                        .as_str()
-                        .and_then(string_signal)
-                        .is_some_and(|string_signal| string_signal.kind == key_signal.kind)
-                });
-                if let Some(signal) = key_signal {
-                    let mut candidate =
-                        Candidate::from_signal(child_path.clone(), child, signal, workspace_root);
-                    candidate.inherit_source_spans(value, workspace_root);
-                    candidate.use_identity_context(value);
-                    out.push(candidate);
-                }
-                if !key_already_classifies_string {
-                    collect_generic_signals(
-                        child,
-                        &child_path,
-                        workspace_root,
-                        out,
-                        depth + 1,
-                        visited,
-                    );
-                }
-                if *visited >= MAX_FINDING_NODES {
-                    break;
-                }
-            }
-        }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                collect_generic_signals(
-                    child,
-                    &pointer::push(path, &index.to_string()),
-                    workspace_root,
-                    out,
-                    depth + 1,
-                    visited,
-                );
-                if *visited >= MAX_FINDING_NODES {
-                    break;
-                }
-            }
-        }
-        Value::String(text) => {
-            // Command argv is provenance, not observed output. Treating a
-            // shell snippet containing words like "error" as causal evidence
-            // creates false findings and can outrank the actual stream data.
-            if is_command_argv_path(path) {
-                return;
-            }
-            if is_canonical_text_path(path) {
-                let mut emitted = false;
-                for (index, line) in text.lines().enumerate() {
-                    if index > 0 {
-                        if *visited >= MAX_FINDING_NODES {
-                            break;
-                        }
-                        *visited += 1;
-                    }
-                    if let Some(signal) = string_signal(line) {
-                        let line_value = Value::String(line.to_string());
-                        let mut candidate = Candidate::from_signal(
-                            path.to_string(),
-                            &line_value,
-                            signal,
-                            workspace_root,
-                        );
-                        candidate.line_range = Some(LineRange {
-                            start: index as u64 + 1,
-                            end: index as u64 + 1,
-                            extra: Extra::new(),
-                        });
-                        out.push(candidate);
-                        emitted = true;
-                    }
-                }
-                // Preserve markers that intentionally span lines, while the
-                // common case above gets stable per-line occurrence identity.
-                if !emitted && let Some(signal) = string_signal(text) {
-                    out.push(Candidate::from_signal(
-                        path.to_string(),
-                        value,
-                        signal,
-                        workspace_root,
-                    ));
-                }
-            } else if let Some(signal) = string_signal(text) {
-                out.push(Candidate::from_signal(
-                    path.to_string(),
-                    value,
-                    signal,
-                    workspace_root,
-                ));
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
+/// A stream's canonical text field, classified line by line.
 fn is_canonical_text_path(path: &str) -> bool {
-    pointer::parse(path)
-        .is_ok_and(|segments| segments.last().is_some_and(|segment| segment == "text"))
+    path.ends_with("/text")
 }
 
-fn collect_object_level_signal(
-    map: &Map<String, Value>,
-    path: &str,
-    value: &Value,
-    workspace_root: Option<&Path>,
-    out: &mut Vec<Candidate>,
-) {
-    let severity = map
-        .get("severity")
+fn object_reports_failure(map: &Map<String, Value>) -> bool {
+    map.get("severity")
         .or_else(|| map.get("level"))
         .or_else(|| map.get("status"))
         .and_then(Value::as_str)
-        .map(normalize_text);
-    if severity
-        .as_deref()
-        .is_some_and(|value| matches!(value, "error" | "failed" | "failure" | "critical" | "fatal"))
+        .map(normalize_text)
+        .is_some_and(|value| {
+            matches!(
+                value.as_str(),
+                "error" | "err" | "failed" | "failure" | "critical" | "fatal"
+            )
+        })
+}
+
+/// A failure that an object states in the fixed form of a known format: a
+/// numeric log level, a test event, or the outcome of a request or CI job.
+fn outcome_signal(map: &Map<String, Value>, path: &str) -> Option<Signal> {
+    let text = |key: &str| map.get(key).and_then(Value::as_str);
+    let number = |key: &str| map.get(key).and_then(Value::as_u64);
+    let log = |is_fatal: bool, reason: &'static str| Signal {
+        kind: if is_fatal { "log_fatal" } else { "log_error" },
+        confidence: if is_fatal { 0.82 } else { 0.72 },
+        reason,
+        title: if is_fatal { "log fatal" } else { "log error" },
+        severity: Some(if is_fatal { "fatal" } else { "error" }),
+        source: "generic.object.level",
+    };
+    // pino and bunyan. Other documents have numeric levels too.
+    let is_log_record = text("msg").is_some()
+        || (map.contains_key("time") && (map.contains_key("pid") || map.contains_key("hostname")));
+    if let Some(level @ (50 | 60)) = number("level")
+        && is_log_record
     {
-        out.push(Candidate::from_signal(
-            path.to_string(),
-            value,
-            Signal {
-                kind: "diagnostic",
-                confidence: 0.68,
-                reason: "object severity indicates an error or failure",
-                title: "error diagnostic",
-                severity: Some("error"),
-                source: "generic.object.severity",
-            },
-            workspace_root,
+        return Some(log(
+            level == 60,
+            "log record has the numeric level 50 (error) or 60 (fatal)",
         ));
     }
+    // OpenTelemetry: 17 to 20 are ERROR, 21 to 24 are FATAL. A severity text
+    // next to the number is reported at its own path.
+    if let Some(severity @ 17..=24) = number("severityNumber").or(number("severity_number"))
+        && !["severityText", "severity_text"]
+            .iter()
+            .any(|key| text(key).is_some_and(|level| string_signal(level).is_some()))
+    {
+        return Some(log(
+            severity > 20,
+            "OpenTelemetry severity number is 17 (error) or higher",
+        ));
+    }
+    if text("Action") == Some("fail") && (text("Package").is_some() || text("Test").is_some()) {
+        return Some(Signal {
+            kind: "test_failure",
+            confidence: 0.8,
+            reason: "go test event reports a failed test or package",
+            title: "failed test",
+            severity: Some("error"),
+            source: "generic.object.outcome",
+        });
+    }
+    let is_unsuccessful = ["success", "ok"]
+        .iter()
+        .any(|key| map.get(*key) == Some(&Value::Bool(false)));
+    // prog reports the exit of its own command as `nonzero_exit`, and a field
+    // that names the error is the better evidence.
+    let is_reported_elsewhere = path.ends_with("/command")
+        || map.iter().any(|(key, child)| {
+            key_signal(key, child).is_some_and(|signal| signal.severity == Some("error"))
+        });
+    (text("conclusion") == Some("failure") || (is_unsuccessful && !is_reported_elsewhere))
+        .then_some(Signal {
+            kind: "diagnostic",
+            confidence: 0.66,
+            reason: "object states that the operation did not succeed",
+            title: "unsuccessful result",
+            severity: Some("error"),
+            source: "generic.object.outcome",
+        })
+}
+
+/// An entry of `assertionResults` in Jest's or Vitest's JSON report.
+fn is_passed_jest_assertion(map: &Map<String, Value>) -> bool {
+    map.get("status").and_then(Value::as_str) == Some("passed")
+        && (map.contains_key("ancestorTitles") || map.contains_key("fullName"))
 }
 
 fn key_signal(key: &str, value: &Value) -> Option<Signal> {
-    if key == "failure_sections" || is_absent_signal_value(value) {
+    if key == "failure_sections" || is_absent_value(value) {
         return None;
     }
     let normalized = normalize_key(key);
-    if normalized.contains("error") {
+    let names_failure = ["error", "failure", "failed", "exception", "warning"]
+        .iter()
+        .any(|term| normalized.contains(term));
+    if names_failure && is_failure_setting_key(key) {
+        None
+    } else if names_failure && value.is_number() && is_metric_key(key) {
+        // A rate or threshold is healthy or not depending on its normal range,
+        // which the payload does not state. Show it without calling it an error.
+        Some(Signal {
+            kind: "error_metric",
+            confidence: 0.3,
+            reason: "numeric field measures or limits failures; compare it with its normal range",
+            title: "error metric",
+            severity: Some("info"),
+            source: "generic.field_name",
+        })
+    } else if normalized.contains("error") {
         Some(Signal {
             kind: "generic_error_field",
             confidence: 0.72,
@@ -1832,6 +2310,8 @@ fn key_signal(key: &str, value: &Value) -> Option<Signal> {
 }
 
 fn string_signal(text: &str) -> Option<Signal> {
+    // A coloured `ERROR` is the same word.
+    let text = &*crate::strip_terminal_escapes(text);
     let normalized = normalize_text(text);
     if normalized.contains("error[") {
         Some(Signal {
@@ -1881,12 +2361,21 @@ fn string_signal(text: &str) -> Option<Signal> {
             severity: Some("error"),
             source: "generic.string_pattern",
         })
-    } else if is_failing_test_reference(&normalized) {
+    } else if is_failing_test_reference(text, &normalized) {
         Some(Signal {
             kind: "test_name",
             confidence: 0.74,
             reason: "string references a failing test",
             title: "failing test",
+            severity: Some("error"),
+            source: "generic.string_pattern",
+        })
+    } else if text.lines().any(is_failed_test_line) {
+        Some(Signal {
+            kind: "test_failure",
+            confidence: 0.8,
+            reason: "string contains the result line of a failed test",
+            title: "failed test",
             severity: Some("error"),
             source: "generic.string_pattern",
         })
@@ -1921,7 +2410,24 @@ fn string_signal(text: &str) -> Option<Signal> {
             severity: Some("error"),
             source: "generic.string_pattern",
         })
-    } else if normalized.contains("exception") {
+    } else if has_critical_or_crash_line(text) {
+        Some(Signal {
+            kind: "log_fatal",
+            confidence: 0.8,
+            reason: "string contains a CRITICAL log line or a crash marker",
+            title: "log fatal",
+            severity: Some("fatal"),
+            source: "generic.string_pattern",
+        })
+    } else {
+        // The remaining patterns are single words, which test names contain.
+        word_signal(&without_passing_tests(text))
+    }
+}
+
+fn word_signal(text: &str) -> Option<Signal> {
+    let normalized = normalize_text(text);
+    if affirms(&normalized, "exception") || names_an_error_type(text) {
         Some(Signal {
             kind: "exception",
             confidence: 0.7,
@@ -1930,9 +2436,10 @@ fn string_signal(text: &str) -> Option<Signal> {
             severity: Some("error"),
             source: "generic.string_pattern",
         })
-    } else if normalized.starts_with("error:")
-        || normalized.contains(" error:")
-        || contains_failure_word(&normalized)
+    } else if contains_label(&normalized, "error:")
+        || contains_failure_word(text)
+        || counts_failures(&normalized)
+        || is_build_tool_failure(&normalized)
     {
         Some(Signal {
             kind: "stderr_error",
@@ -1953,7 +2460,7 @@ fn string_signal(text: &str) -> Option<Signal> {
             severity: None,
             source: "generic.string_pattern",
         })
-    } else if normalized.contains("warning:") || normalized.contains(" warning") {
+    } else if contains_warning(&normalized) {
         Some(Signal {
             kind: "warning",
             confidence: 0.34,
@@ -1967,33 +2474,14 @@ fn string_signal(text: &str) -> Option<Signal> {
     }
 }
 
-fn is_empty_container(value: &Value) -> bool {
-    matches!(value, Value::Array(items) if items.is_empty())
-        || matches!(value, Value::Object(map) if map.is_empty())
-}
-
-/// Values that say "none": a field named `error` or `failed` holding one of
-/// these reports the absence of that evidence, not its presence. That
-/// includes zero counters such as `{"failed": 0}`.
-fn is_absent_signal_value(value: &Value) -> bool {
-    matches!(value, Value::Null | Value::Bool(false))
-        || value.as_f64() == Some(0.0)
-        || value.as_str().is_some_and(str::is_empty)
-        || is_empty_container(value)
-}
-
 fn is_command_argv_path(path: &str) -> bool {
-    pointer::parse(path).is_ok_and(|segments| {
-        segments
-            .windows(2)
-            .any(|window| window[0] == "command" && window[1] == "argv")
-    })
+    path.ends_with("/command/argv") || path.contains("/command/argv/")
 }
 
-fn score_candidate(candidate: &Candidate, intent: GoalIntent) -> f64 {
+fn score_candidate(candidate: &Candidate<'_>, intent: GoalIntent) -> f64 {
     let mut score = candidate.confidence;
-    score += kind_bonus(&candidate.kind, intent);
-    if candidate.source == "generic.run.failure_sections" {
+    score += kind_bonus(candidate.signal.kind, intent);
+    if candidate.signal.source == "generic.run.failure_sections" {
         score += 0.08;
     }
     if candidate.path.ends_with("/text") {
@@ -2058,7 +2546,8 @@ fn kind_bonus(kind: &str, intent: GoalIntent) -> f64 {
     }
 }
 
-fn compare_candidates(left: &Candidate, right: &Candidate) -> Ordering {
+fn compare_candidates(left: &Candidate<'_>, right: &Candidate<'_>) -> Ordering {
+    let line = |candidate: &Candidate<'_>| candidate.line_range.as_ref().map(|range| range.start);
     right
         .score
         .partial_cmp(&left.score)
@@ -2070,7 +2559,8 @@ fn compare_candidates(left: &Candidate, right: &Candidate) -> Ordering {
                 .unwrap_or(Ordering::Equal)
         })
         .then_with(|| left.path.cmp(&right.path))
-        .then_with(|| left.kind.cmp(&right.kind))
+        .then_with(|| left.signal.kind.cmp(right.signal.kind))
+        .then_with(|| line(left).cmp(&line(right)))
 }
 
 fn command_hints(
@@ -2102,7 +2592,7 @@ fn redaction_state(value: &Value) -> Option<RedactionState> {
 }
 
 fn count_redacted_values(value: &Value, depth: usize, visited: &mut usize) -> u64 {
-    if *visited >= MAX_FINDING_NODES || depth > MAX_FINDING_DEPTH {
+    if *visited >= MAX_REDACTION_NODES || depth > MAX_FINDING_DEPTH {
         return 0;
     }
     *visited += 1;
@@ -2176,69 +2666,319 @@ fn is_test_name(normalized: &str) -> bool {
         || has_counted_label(normalized, "failing")
 }
 
-fn is_failing_test_reference(normalized: &str) -> bool {
-    (is_test_name(normalized)
-        && (normalized.contains(" failed")
-            || normalized.contains("failed ")
-            || normalized.contains("[  failed  ]")))
+fn is_failing_test_reference(text: &str, normalized: &str) -> bool {
+    (is_test_name(normalized) && contains_failure_word(&without_passing_tests(text)))
         || has_positive_counted_label(normalized, "failing")
 }
 
+/// Whether a path holds the name of something instead of a report about it.
+fn is_name_path(path: &str) -> bool {
+    let key = path.rsplit('/').next().unwrap_or_default();
+    matches!(
+        normalize_key(key).as_str(),
+        "name" | "nodeid" | "classname" | "testname" | "fullname" | "file" | "filename"
+    )
+}
+
+/// Whether a positive count stands right before `label`: `1 failing`. Walks the
+/// label's occurrences, not the text's numbers, so large logs stay linear.
 fn has_positive_counted_label(normalized: &str, label: &str) -> bool {
-    normalized.split_whitespace().any(|word| {
-        word.parse::<u64>().is_ok_and(|count| count > 0)
-            && normalized.contains(&format!("{word} {label}"))
+    normalized.match_indices(label).any(|(position, _)| {
+        window_before(&normalized[..position])
+            .split_whitespace()
+            .next_back()
+            .and_then(|word| word.parse::<u64>().ok())
+            .is_some_and(|count| count > 0)
     })
 }
 
-fn contains_failure_word(normalized: &str) -> bool {
-    let mut start = 0;
-    while let Some(relative) = normalized[start..].find("failed") {
-        let position = start + relative;
-        let before = normalized[..position].trim_end();
-        let is_word_boundary = before
-            .chars()
-            .next_back()
-            .is_none_or(|character| !character.is_ascii_alphabetic());
-        let after = &normalized[position + "failed".len()..];
-        let ends_at_boundary = after
-            .chars()
-            .next()
-            .is_none_or(|character| !character.is_ascii_alphabetic());
-        if is_word_boundary && ends_at_boundary {
-            let preceding = before.split_whitespace().next_back().unwrap_or_default();
-            if preceding.parse::<u64>() != Ok(0) {
-                return true;
-            }
+/// Whether `failed` occurs as a word of its own that is not negated. `xfailed`
+/// is another word, and `login_failed_test` is a name. A text that is nothing
+/// but one such name is a code: `payment_failed`.
+fn contains_failure_word(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let lower = lower.trim();
+    let is_code = !lower.contains(|character: char| {
+        !character.is_ascii_alphanumeric() && !matches!(character, '_' | '-')
+    });
+    let joins = |character: char| {
+        character.is_ascii_alphabetic() || (!is_code && matches!(character, '_' | '-'))
+    };
+    lower.match_indices("failed").any(|(position, term)| {
+        let (before, after) = (&lower[..position], &lower[position + term.len()..]);
+        !before.ends_with(joins)
+            && !after.starts_with(joins)
+            && !is_negated(&window_before(before).replace(['_', '-'], " "))
+            && !states_absence_after(after)
+    })
+}
+
+fn is_junit_report(map: &Map<String, Value>) -> bool {
+    map.get("format").and_then(Value::as_str) == Some("junit_xml")
+}
+
+/// Lines of a parsed JUnit report that belong to passed or skipped cases only,
+/// by index, with whether the line begins inside such a case.
+///
+/// A case states its own result. What a passing test printed, or why another
+/// was skipped, must not overrule it. Lines of any other case are not listed.
+fn junit_passing_case_lines(payload: &Value) -> HashMap<usize, bool> {
+    let mut passing = HashMap::new();
+    let mut others = Vec::new();
+    let mut covered = 0u64;
+    let (Some(cases), Some(line_count)) = (
+        payload
+            .as_object()
+            .filter(|map| is_junit_report(map))
+            .and_then(|map| map.get("testcases"))
+            .and_then(Value::as_array),
+        payload
+            .get("lines")
+            .and_then(Value::as_array)
+            .map(|lines| lines.len() as u64),
+    ) else {
+        return passing;
+    };
+    for case in cases {
+        let line = |key: &str| case.get(key).and_then(Value::as_u64);
+        let (Some(start), Some(end)) = (line("line_start"), line("line_end")) else {
+            continue;
+        };
+        let range = start.max(1)..=end.min(line_count);
+        // Cases follow each other and share at most a line. Anything else was
+        // not written by the parser, and its claims are not used.
+        covered = covered.saturating_add((range.end() + 1).saturating_sub(*range.start()));
+        if covered > line_count.saturating_add(cases.len() as u64) {
+            return HashMap::new();
         }
-        start = position + "failed".len();
+        match case.get("status").and_then(Value::as_str) {
+            Some("passed" | "skipped") => {
+                for number in range {
+                    let starts_inside = passing.entry(number as usize - 1).or_insert(false);
+                    *starts_inside |= number > start;
+                }
+            }
+            _ => others.push(range),
+        }
     }
-    false
+    for number in others.into_iter().flatten() {
+        passing.remove(&(number as usize - 1));
+    }
+    passing
+}
+
+/// The parts of one report line that lie outside `<testcase>` elements. Markup
+/// that cannot be followed counts as outside, so it is reported, not hidden.
+fn text_outside_test_cases(line: &str, starts_inside: bool) -> String {
+    const OPEN: &str = "<testcase";
+    const CLOSE: &str = "</testcase>";
+    let mut outside = String::new();
+    let mut rest = line;
+    if starts_inside {
+        let Some(end) = rest.find(CLOSE) else {
+            return outside;
+        };
+        rest = &rest[end + CLOSE.len()..];
+    }
+    while let Some(start) = rest.find(OPEN) {
+        outside.push_str(&rest[..start]);
+        outside.push(' ');
+        let element = &rest[start + OPEN.len()..];
+        let mut quote = None;
+        let tag_end = element.char_indices().find(|(_, character)| {
+            match (quote, character) {
+                (Some(open), character) if open == *character => quote = None,
+                (None, '"' | '\'') => quote = Some(*character),
+                (None, '>') => return true,
+                _ => {}
+            }
+            false
+        });
+        // A tag that goes on in the next line has nothing after it in this one.
+        let Some((tag_end, _)) = tag_end else {
+            return outside;
+        };
+        let content = &element[tag_end + 1..];
+        rest = if element[..tag_end].ends_with('/') {
+            content
+        } else {
+            match content.find(CLOSE) {
+                Some(end) => &content[end + CLOSE.len()..],
+                None => return outside,
+            }
+        };
+    }
+    outside.push_str(rest);
+    outside
+}
+
+/// Whether a line reports a typed error: `ValueError: empty`,
+/// `java.lang.OutOfMemoryError: Java heap space`.
+fn names_an_error_type(text: &str) -> bool {
+    text.match_indices("Error:").any(|(position, term)| {
+        let before = &text[..position];
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, character)| !character.is_alphanumeric() && !matches!(character, '.' | '_'))
+            .map_or(0, |(index, character)| index + character.len_utf8());
+        // Only a zero matters here, so the case of the text does not.
+        let after = &text[position + term.len() - 1..];
+        before.ends_with(|character: char| character.is_ascii_lowercase())
+            && before[start..].contains(|character: char| character.is_ascii_uppercase())
+            && !is_negated(&window_before(&before[..start]).to_ascii_lowercase())
+            && !states_zero_after(after)
+    })
+}
+
+/// How make and npm say that a step failed. Neither writes `error:`.
+fn is_build_tool_failure(normalized: &str) -> bool {
+    normalized.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("npm err! ")
+            || line.starts_with("npm error ")
+            || (line.contains("make") && line.contains(": *** ") && !line.contains("(ignored)"))
+    })
+}
+
+/// `text` without the lines that report a passing test.
+fn without_passing_tests(text: &str) -> Cow<'_, str> {
+    if !text.lines().any(is_passing_test_line) {
+        return Cow::Borrowed(text);
+    }
+    let kept = text.lines().filter(|line| !is_passing_test_line(line));
+    Cow::Owned(kept.collect::<Vec<_>>().join("\n"))
+}
+
+/// Whether `label` (`error:`) starts a word and introduces an actual message.
+fn contains_label(normalized: &str, label: &str) -> bool {
+    normalized.match_indices(label).any(|(position, _)| {
+        let before = &normalized[..position];
+        // Keep the colon in `after`: it decides how the value is read.
+        let after = &normalized[position + label.len() - 1..];
+        (before.is_empty() || before.ends_with(char::is_whitespace))
+            && !is_negated(before)
+            && !states_absence_after(after)
+    })
+}
+
+fn contains_warning(normalized: &str) -> bool {
+    normalized.match_indices("warning").any(|(position, term)| {
+        let (before, after) = (
+            &normalized[..position],
+            &normalized[position + term.len()..],
+        );
+        (before.ends_with(' ') || after.starts_with(':'))
+            && !is_negated(before)
+            && !states_absence_after(after.strip_prefix('s').unwrap_or(after))
+    })
 }
 
 fn has_explicit_log_error_line(text: &str) -> bool {
-    has_explicit_log_line(text, &["error ", "error:"], &["ERROR"])
+    has_explicit_log_line(text, &["error"], &["ERROR"])
+        || text.lines().any(|line| {
+            structured_level(line).is_some_and(|level| matches!(level.as_str(), "error" | "err"))
+        })
+}
+
+/// A CRITICAL level, a structured fatal level, or a process that crashed.
+fn has_critical_or_crash_line(text: &str) -> bool {
+    const LEVELS: &[&str] = &["fatal", "panic", "critical", "emergency", "emerg", "alert"];
+    const CRASHES: &[&str] = &[
+        "segmentation fault",
+        "core dumped",
+        "kernel panic",
+        "sigsegv",
+        "sigabrt",
+        "sigbus",
+    ];
+    has_explicit_log_line(text, &[], &["CRITICAL"])
+        || without_passing_tests(text).lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            structured_level(line).is_some_and(|level| LEVELS.contains(&level.as_str()))
+                || CRASHES.iter().any(|crash| {
+                    lower
+                        .match_indices(crash)
+                        .any(|(position, _)| !is_negated(&lower[..position]))
+                })
+        })
+}
+
+/// The level a structured log line states: `level=error`, `"severity": "ERROR"`.
+/// `log_level=error` is a setting.
+fn structured_level(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    ["level", "lvl", "severity"].iter().find_map(|key| {
+        lower.match_indices(key).find_map(|(position, _)| {
+            let before = &lower[..position];
+            if before.ends_with(|character: char| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+            }) {
+                return None;
+            }
+            // `level: error` without quotes is how configuration files look.
+            let after = &lower[position + key.len()..];
+            let value = after.strip_prefix('=').or_else(|| {
+                let quoted = after.trim_start_matches('\\').strip_prefix('"')?;
+                quoted.trim_start().strip_prefix(':')
+            })?;
+            let value = value.trim_start_matches([' ', '"', '\\', '\'']);
+            let end = value
+                .find(|character: char| !character.is_ascii_alphabetic())
+                .unwrap_or(value.len());
+            (end > 0).then(|| value[..end].to_string())
+        })
+    })
 }
 
 /// Fatal-severity counterpart of [`has_explicit_log_error_line`]. Kept disjoint
 /// from it so one line yields exactly one severity classification.
 fn has_explicit_log_fatal_line(text: &str) -> bool {
-    has_explicit_log_line(
-        text,
-        &["fatal ", "fatal:", "panic ", "panic:"],
-        &["FATAL", "PANIC"],
-    )
+    has_explicit_log_line(text, &["fatal", "panic"], &["FATAL", "PANIC"])
 }
 
-fn has_explicit_log_line(text: &str, prefixes: &[&str], tokens: &[&str]) -> bool {
+/// Whether a line starts with one of `words` as its level (`error: …`), or
+/// carries one of the upper-case `tokens` anywhere (`12:01 ERROR …`).
+fn has_explicit_log_line(text: &str, words: &[&str], tokens: &[&str]) -> bool {
     text.lines().any(|line| {
-        let normalized = line.trim_start().to_ascii_lowercase();
-        prefixes.iter().any(|prefix| normalized.starts_with(prefix))
-            || line.split_whitespace().any(|token| {
-                let token = token.trim_matches(|character: char| !character.is_ascii_alphabetic());
-                tokens.contains(&token)
+        let lower = line.to_ascii_lowercase();
+        let start = lower.len() - lower.trim_start().len();
+        words.iter().any(|word| {
+            lower[start..].strip_prefix(word).is_some_and(|after| {
+                after.starts_with([' ', ':'])
+                    && !states_absence_after(after)
+                    && !names_a_facility(after)
             })
+        }) || tokens.iter().any(|token| {
+            line.match_indices(token).any(|(position, _)| {
+                let after = &lower[position + token.len()..];
+                is_level_token(line, position, token.len())
+                    && !is_negated(&lower[..position])
+                    && !states_absence_after(after)
+            })
+        })
     })
+}
+
+/// Whether the text at `position` is the only letters of its
+/// whitespace-separated token: `[ERROR]` and `ERROR:`, but not `ERROR_COUNT`.
+/// Markup around it does not belong to the token: `<system-err>FATAL: …`.
+fn is_level_token(line: &str, position: usize, length: usize) -> bool {
+    let (before, after) = (&line[..position], &line[position + length..]);
+    let follows_markup = before.ends_with("<![CDATA[")
+        || (before.ends_with('>') && !before.ends_with("->") && !before.ends_with("=>"));
+    // Both scans stop at the first letter, so a line without spaces is read once
+    // and not once for each level in it.
+    let continues_a_word = before
+        .chars()
+        .rev()
+        .take_while(|character| !character.is_whitespace())
+        .any(|character| character.is_ascii_alphabetic());
+    let is_continued = after
+        .chars()
+        .take_while(|character| !character.is_whitespace() && *character != '<')
+        .any(|character| character.is_ascii_alphabetic());
+    (follows_markup || !continues_a_word) && !is_continued
 }
 
 /// True when `label` (`"passing"`/`"failing"`) is preceded by a decimal count,

@@ -1,0 +1,16 @@
+{
+ "byte_count": 114,
+ "format": "ndjson",
+ "line_count": 2,
+ "record_count": 2,
+ "records": [
+  {
+   "severityText": "INFO",
+   "body": "no errors found"
+  },
+  {
+   "severityText": "DEBUG",
+   "body": "error handler registered"
+  }
+ ]
+}

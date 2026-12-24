@@ -12,5 +12,5 @@
   ],
   "next_actions": [{"kind": "evidence", "path": "/failure_sections/0", "reason": "cite the first cargo failure section"}],
   "invariants": ["findings_reference_existing_failure_sections", "full_streams_remain_expandable", "redaction_precedes_lens_projection"],
-  "fixtures": {"positive": ["fixtures/cargo-test-run.json"], "negative": ["fixtures/counterexamples/json-items.json"]}
+  "fixtures": {"positive": ["fixtures/cargo-test-run.json"], "negative": ["fixtures/passing/cargo-test.json", "fixtures/counterexamples/json-items.json"]}
 }

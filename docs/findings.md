@@ -26,6 +26,10 @@ absence. See [coding-output providers](coding-providers.md).
 pub fn ranked_findings(payload: &Value, options: &FindingOptions)
     -> Result<Vec<Finding>>;
 
+// The same scan, plus the total number of findings and what was not checked.
+pub fn scan_findings(payload: &Value, options: &FindingOptions)
+    -> Result<FindingScan>;
+
 // Full response assembly used by the `prog inspect` CLI.
 pub fn build_inspect_response(payload: &Value, request: &InspectRequest)
     -> Result<InspectResponse>;
@@ -41,20 +45,32 @@ panic-recovered later. Use `InspectRequest::builder(cursor)` to construct one.
 `prog.inspect` const (`INSPECT_SCHEMA` in `contracts.rs`) — there is no
 second version constant to drift.
 
+`FindingScan { findings, total, gaps }` keeps the result honest: `total` counts
+the distinct findings before `limit`, and `gaps` holds one sentence for each part
+of the scope that was not examined. The CLI copies both into `findings_total`
+and `warnings`, in the full and the compact view, so a short list is never
+mistaken for a complete one.
+
 ## How a payload becomes findings
 
 1. **Scope.** `options.scope_path` (a JSON Pointer) is resolved with
    `pointer::get`. A missing scope yields no findings; an invalid pointer errors
    `bad_pointer`. An empty `scope_path` (`""`) ranks the whole payload.
-2. **Collect.** Two passes walk the scoped value under hard 10,000-node and
-   64-level traversal caps:
+2. **Collect.** Two passes walk the scoped value. A scan examines up to
+   1,000,000 values and text lines and 64 levels; where it stops, it reports a
+   gap. Proof of absence has a separate and much lower bound of 10,000 (see
+   `finding_derivation_is_complete`): finding more evidence is always safe,
+   claiming more absence is not.
    - `collect_run_signals` — recognizes the `run` shape (`command` metadata +
      `failure_sections`).
    - `collect_generic_signals` — walks every object/array/string recursively,
      classifying by field name (`key_signal`), object severity
      (`collect_object_level_signal`), and string contents (`string_signal`).
-3. **Dedup.** Candidates are folded into a `BTreeMap<(path, kind), Candidate>`
-   keeping only the best candidate per `(path, kind)` pair.
+   `options.kind` is applied here, before any limit, so a rare kind is not
+   crowded out by a frequent one. `head` and `tail` windows are skipped when the
+   full text is stored too, so one log line is one finding.
+3. **Dedup.** Only the best candidate per `(path, kind, fingerprint)` is kept.
+   Different error lines of one text therefore stay separate findings.
 4. **Score.** Each candidate gets `score = confidence + kind_bonus(kind, intent)
    + adjustments`, clamped to `[0, 1.25]`.
 5. **Order.** `sort_by(compare_candidates)` and truncate to `options.limit`
@@ -75,14 +91,54 @@ diagnostic is never double-counted as a generic compile error.
 | `rust_panic` | string / failure_sections | `panicked at` |
 | `python_traceback` | failure_sections | `Traceback (most recent call last)` inside a run failure section |
 | `stack_trace` | string | a traceback marker in arbitrary text |
-| `test_failure` | string / failure_sections / field | `AssertionError` / `assertion failed`, or a `failure` field |
-| `test_name` | string / failure_sections | pytest nodeid (`x.py::test_case`), cargo result line (`test foo ... FAILED`), `--gtest_filter` / "Google Test filter", mocha/jest counts (`2 passing`, `1 failing`) |
-| `exception` | string / failure_sections / field | generic exception marker or field |
-| `stderr_error` | string / failure_sections | generic `error:` / ` failed` text |
+| `test_failure` | string / failure_sections / field / object | `AssertionError` / `assertion failed`, a `failure` field, Go's `--- FAIL:` line or `"Action": "fail"` event, or a TAP `not ok` line without `# TODO` or `# SKIP` |
+| `test_name` | string / failure_sections | a failing test: pytest nodeid with `FAILED`, cargo result line (`test foo ... FAILED`), `1 failing` |
+| `test_reference` | string | names a test without evidence that it failed; severity `info` |
+| `log_fatal` | string / object | a FATAL, PANIC, or CRITICAL log line, a structured `level=fatal`, or a crash marker (segmentation fault, core dumped, kernel panic, a fatal signal), or a numeric level: 60 in pino and bunyan records, `severityNumber` 21 and above in OpenTelemetry |
+| `log_error` | string / object | an ERROR log line, a structured level (`level=error`, `"severity": "ERROR"`), or a numeric level: 50 in pino and bunyan records, `severityNumber` 17 to 20 in OpenTelemetry |
+| `error_metric` | field | a nonzero error count or rate; severity `info`, because a rate alone does not show a failure |
+| `exception` | string / failure_sections / field | generic exception marker or field, or a typed error such as `ValueError: …` |
+| `stderr_error` | string / failure_sections | generic `error:` / `failed` text, a nonzero count (`2 errors`, `failures: 3`), or a failed `make` or `npm` step |
 | `diff_hunk` | string / field | unified-diff markers (`diff --git`, `@@ ... @@`, `+++ `/`--- ` headers); severity `None` — diffs are evidence to review, not errors |
 | `generic_error_field` | field | an `error`/`errors` field |
-| `diagnostic` | object severity / field | object `severity`/`level`/`status` is `error`/`failed`/`failure`/`critical`/`fatal`, or a `diagnostic` field |
+| `diagnostic` | object severity / field | object `severity`/`level`/`status` is `error`/`err`/`failed`/`failure`/`critical`/`fatal`, `success` or `ok` is `false` and no field names the error, a GitHub `conclusion` is `failure`, or a `diagnostic` field |
 | `warning` | string / field | `warning:` text or a `warning` field |
+
+### What is not a finding
+
+- **Stated absence.** `0 errors`, `no exception raised`, `error: none`, and
+  `last_error: ""` say that nothing failed. The words are read together with the
+  negation or the value next to them, never alone. Text that only resembles such
+  a statement is still a failure: `error: none of the packages matched`,
+  `java.lang.RuntimeException: null`, `tests passed but teardown failed`.
+- **Names.** A passing test called `reports_error_when_login_failed`, an `error
+  handler`, and settings such as `on_failure` or `continue-on-error` contain
+  failure words without reporting a failure. The names in a JUnit report, and
+  those of passed tests in Jest's JSON report, are never findings.
+- **prog's own notes.** Parser advice under `/provider/warnings` is already in
+  the response's `warnings`.
+
+### Requested kinds
+
+`--kind error` returns every finding of error severity or worse, including
+`fatal` and `critical`. `--kind warning` and `--kind info` match that severity.
+Any other value matches the exact finding kind, such as `test_failure`.
+
+### SARIF
+
+A SARIF log is read by its structure: all runs are examined, and severity comes
+from the result's `level`, or the rule's default level when the result has none.
+Words in the message or in rule descriptions do not count. Suppressed results
+and results with `baselineState: "absent"` are not findings.
+
+### JUnit
+
+A parsed JUnit report is judged by the `status` of its cases. What a passing test
+printed, and why a test was skipped, is not a failure. Text outside every case,
+such as a suite-level `<system-err>`, is still examined. A case the report ends
+inside, or whose result prog does not know (`status="crashed"`), is
+`incomplete`: the `junit` lens reports it as a warning, and such a report never
+proves that a finding is gone.
 
 **Precedence note.** `rust_compile_error` (`error[`) is checked *before*
 `compile_error`, so `error[E0308]: mismatched types` classifies as
@@ -157,9 +213,9 @@ When scores tie, `compare_candidates` resolves deterministically:
 2. **confidence** descending
 3. **path** ascending (lexicographic)
 4. **kind** ascending (lexicographic)
+5. **line** ascending, for several lines of one stored text
 
-Because this is a total order and dedup uses a `BTreeMap` keyed by
-`(path, kind)`, ranking is **order-independent of JSON key insertion order** —
+Because the order depends only on these values, ranking is **order-independent of JSON key insertion order** —
 pinned by the property tests in
 [`crates/prog-core/tests/findings_proptest.rs`](../crates/prog-core/tests/findings_proptest.rs)
 and recorded in [`INVARIANTS.md`](../INVARIANTS.md).

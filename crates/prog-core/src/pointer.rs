@@ -46,6 +46,14 @@ pub fn push(pointer: &str, segment: &str) -> String {
     format!("{pointer}/{}", escape(segment))
 }
 
+/// Read an array index as RFC 6901 defines it: `0`, or digits without a leading
+/// zero or sign. Each element therefore has exactly one address.
+pub fn array_index(segment: &str) -> Option<usize> {
+    let canonical = segment == "0"
+        || (!segment.starts_with('0') && segment.bytes().all(|byte| byte.is_ascii_digit()));
+    canonical.then(|| segment.parse().ok()).flatten()
+}
+
 /// Resolve a pointer against a value.
 pub fn get<'v>(value: &'v Value, pointer: &str) -> Result<Option<&'v Value>> {
     let segments = parse(pointer)?;
@@ -56,7 +64,7 @@ pub fn get<'v>(value: &'v Value, pointer: &str) -> Result<Option<&'v Value>> {
                 Some(v) => cur = v,
                 None => return Ok(None),
             },
-            Value::Array(items) => match seg.parse::<usize>().ok().and_then(|i| items.get(i)) {
+            Value::Array(items) => match array_index(seg).and_then(|i| items.get(i)) {
                 Some(v) => cur = v,
                 None => return Ok(None),
             },
@@ -85,7 +93,7 @@ pub fn siblings_hint(value: &Value, pointer: &str) -> String {
     for seg in &segments {
         let next = match cur {
             Value::Object(map) => map.get(seg),
-            Value::Array(items) => seg.parse::<usize>().ok().and_then(|i| items.get(i)),
+            Value::Array(items) => array_index(seg).and_then(|i| items.get(i)),
             _ => None,
         };
         match next {

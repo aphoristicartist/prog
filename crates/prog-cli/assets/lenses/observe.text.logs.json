@@ -41,6 +41,7 @@
       "fixtures/text-log-normalized.json"
     ],
     "negative": [
+      "fixtures/passing/logs.json",
       "fixtures/counterexamples/json-items.json"
     ]
   }

@@ -1,5 +1,8 @@
 //! Source discovery command orchestration.
 
+use crate::commands::source::{
+    HttpUrlParts, credential_place, refuse_literal_credentials, split_http_url,
+};
 use crate::*;
 
 fn read_seed(seed: &str) -> Result<Value> {
@@ -34,80 +37,226 @@ fn import_profile_from_raw(
     args: &DiscoverArgs,
     format: ImportFormat,
     raw: &str,
-    ctx: &ImportContext,
+    ctx: ImportContext,
 ) -> Result<(SourceProfile, ImportReport, &'static str)> {
-    match format {
-        ImportFormat::Openapi => {
+    let format = match format {
+        ImportFormat::Auto => detect_import_format(args.kind, raw)?,
+        named => named,
+    };
+    let refuse = |reason: &str| {
+        Err(CoreError::BadArgs {
+            operation: format!("discover --import {}", format.as_str()),
+            reason: reason.to_string(),
+        })
+    };
+    let source_id = args.source_id.clone();
+    let (profile, report) = match format {
+        ImportFormat::Openapi | ImportFormat::Auto => {
             require_import_kind(args.kind, SourceKind::Http, format)?;
-            let value = parse_import_json(raw, format)?;
-            let (profile, report) = import_openapi(args.source_id.clone(), &value, ctx)?;
-            Ok((profile, report, format.as_str()))
+            if args.command_base.is_some() {
+                return refuse("--command-base does not apply to an HTTP API");
+            }
+            let ctx = ImportContext {
+                base_url: args.base_url.as_deref().map(api_base_url).transpose()?,
+                ..ctx
+            };
+            import_openapi(source_id, &parse_import_document(raw, format)?, &ctx)?
         }
         ImportFormat::JsonSchema => {
-            require_import_kind(args.kind, SourceKind::Http, format)?;
-            let value = parse_import_json(raw, format)?;
-            let (profile, report) = import_json_schema(args.source_id.clone(), &value, ctx)?;
-            Ok((profile, report, format.as_str()))
+            let document = parse_import_document(raw, format)?;
+            let (profile, mut report) = import_json_schema(source_id, &document, &ctx)?;
+            let profile = match (args.kind, &args.base_url, &args.command_base) {
+                (SourceKind::Http, Some(url), None) => schema_from_url(profile, url)?,
+                (SourceKind::Cli, None, Some(command)) => schema_from_command(profile, command)?,
+                (SourceKind::Http, None, None) => {
+                    report.warnings.push(format!(
+                        "'{}' is schema-only: it describes a value but not how to get one, so it cannot be called. To make it callable, import it again with --base-url <URL>, or with --kind cli --command-base <command>",
+                        profile.operations[0].id
+                    ));
+                    profile
+                }
+                (SourceKind::Http, _, Some(_)) => {
+                    return refuse("--command-base needs --kind cli");
+                }
+                (SourceKind::Cli, _, _) => {
+                    return refuse("--kind cli needs --command-base <command>, and no --base-url");
+                }
+                (SourceKind::Mcp, _, _) => return refuse("--kind must be http or cli"),
+            };
+            report.kind = profile.kind;
+            (profile, report)
         }
         ImportFormat::CliHelp => {
             require_import_kind(args.kind, SourceKind::Cli, format)?;
-            let command_base = args.command_base.as_deref().ok_or_else(|| CoreError::BadArgs {
-                operation: "discover --import cli-help".to_string(),
-                reason: "pass --command-base <command> so the generated profile has an explicit executable".to_string(),
-            })?;
-            let (profile, report) =
-                import_cli_help(args.source_id.clone(), raw, command_base, ctx)?;
-            Ok((profile, report, format.as_str()))
+            if args.base_url.is_some() {
+                return refuse("--base-url does not apply to a command");
+            }
+            let Some(command_base) = args.command_base.as_deref() else {
+                return refuse(
+                    "pass --command-base <command> so the generated profile has an explicit executable",
+                );
+            };
+            refuse_command_credentials(command_base)?;
+            import_cli_help(source_id, raw, command_base, &ctx)?
         }
-        ImportFormat::Auto => import_profile_auto(args, raw, ctx),
-    }
+    };
+    Ok((profile, report, format.as_str()))
 }
 
-fn import_profile_auto(
-    args: &DiscoverArgs,
-    raw: &str,
-    ctx: &ImportContext,
-) -> Result<(SourceProfile, ImportReport, &'static str)> {
-    if let Ok(value) = serde_json::from_str::<Value>(raw) {
-        if value
-            .get("openapi")
-            .and_then(Value::as_str)
-            .is_some_and(|version| version.starts_with("3."))
-        {
-            require_import_kind(args.kind, SourceKind::Http, ImportFormat::Auto)?;
-            let (profile, report) = import_openapi(args.source_id.clone(), &value, ctx)?;
-            return Ok((profile, report, ImportFormat::Openapi.as_str()));
-        }
-        if value.get("$schema").is_some() || value.get("type").is_some() {
-            require_import_kind(args.kind, SourceKind::Http, ImportFormat::Auto)?;
-            let (profile, report) = import_json_schema(args.source_id.clone(), &value, ctx)?;
-            return Ok((profile, report, ImportFormat::JsonSchema.as_str()));
-        }
+fn detect_import_format(kind: SourceKind, raw: &str) -> Result<ImportFormat> {
+    // Help text can happen to be valid YAML, so for a command only JSON counts.
+    let document = if kind == SourceKind::Cli {
+        serde_json::from_str(raw).ok()
+    } else {
+        Some(parse_import_document(raw, ImportFormat::Auto)?)
+    };
+    let has = |field: &str| {
+        document
+            .as_ref()
+            .is_some_and(|document: &Value| document.get(field).is_some())
+    };
+    if has("openapi") || has("swagger") {
+        return Ok(ImportFormat::Openapi);
     }
-
-    if args.kind == SourceKind::Cli {
-        let command_base = args
-            .command_base
-            .as_deref()
-            .ok_or_else(|| CoreError::BadArgs {
-                operation: "discover --import auto".to_string(),
-                reason: "CLI help auto-import requires --command-base <command>".to_string(),
-            })?;
-        let (profile, report) = import_cli_help(args.source_id.clone(), raw, command_base, ctx)?;
-        return Ok((profile, report, ImportFormat::CliHelp.as_str()));
+    if has("$schema") || has("type") {
+        return Ok(ImportFormat::JsonSchema);
     }
-
+    if kind == SourceKind::Cli {
+        return Ok(ImportFormat::CliHelp);
+    }
     Err(CoreError::BadArgs {
         operation: "discover --import auto".to_string(),
-        reason: "could not detect OpenAPI 3.x, JSON Schema, or CLI help import".to_string(),
+        reason: "could not detect an OpenAPI 3.x, Swagger 2.0, or JSON Schema document".to_string(),
     })
 }
 
-fn parse_import_json(raw: &str, format: ImportFormat) -> Result<Value> {
-    serde_json::from_str(raw).map_err(|error| CoreError::BadArgs {
+fn parse_import_document(raw: &str, format: ImportFormat) -> Result<Value> {
+    let bad_document = |reason: String| CoreError::BadArgs {
         operation: format!("discover --import {}", format.as_str()),
-        reason: format!("import input must be valid JSON: {error}"),
-    })
+        reason,
+    };
+    let document = match serde_json::from_str::<Value>(raw) {
+        Ok(document) => document,
+        Err(error) if raw.trim_start().starts_with(['{', '[']) => {
+            return Err(bad_document(format!(
+                "import input must be valid JSON: {error}"
+            )));
+        }
+        // Only `true` and `false` are booleans: `y`, `no`, and `on` are names.
+        Err(_) => serde_saphyr::from_str_with_options(
+            raw,
+            serde_saphyr::options! { strict_booleans: true },
+        )
+        .map_err(|error| {
+            bad_document(format!("import input must be valid JSON or YAML: {error}"))
+        })?,
+    };
+    if !document.is_object() {
+        return Err(bad_document(
+            "import input is neither an existing file nor a JSON or YAML object".to_string(),
+        ));
+    }
+    Ok(document)
+}
+
+fn split_base_url(raw: &str) -> Result<HttpUrlParts> {
+    let url = split_http_url(raw).map_err(|error| CoreError::BadArgs {
+        operation: "discover --import".to_string(),
+        reason: match error {
+            CoreError::BadArgs { reason, .. } => {
+                format!("--base-url: {}", reason.replace("--url", "--base-url"))
+            }
+            other => format!("--base-url: {other}"),
+        },
+    })?;
+    match credential_place(&url) {
+        Some(place) => Err(CoreError::BadArgs {
+            operation: "discover --import".to_string(),
+            reason: format!(
+                "--base-url: {place} looks like a literal credential, and profiles are stored as plain text; import without it and add an \"auth\" entry to the profile that names an environment variable"
+            ),
+        }),
+        None => Ok(url),
+    }
+}
+
+fn api_base_url(raw: &str) -> Result<String> {
+    let url = split_base_url(raw)?;
+    if !url.query.is_empty() {
+        return Err(CoreError::BadArgs {
+            operation: "discover --import openapi".to_string(),
+            reason: "--base-url must not have a query: each operation adds its own".to_string(),
+        });
+    }
+    Ok(format!(
+        "{}{}",
+        url.base_url,
+        url.path.trim_end_matches('/')
+    ))
+}
+
+/// The schema's operation, fetched with a GET of `url`. Its effects stay an
+/// assumption, because neither the schema nor the URL declares them.
+fn schema_from_url(profile: SourceProfile, url: &str) -> Result<SourceProfile> {
+    let url = split_base_url(url)?;
+    let mut effects = profile.operations[0].effects.clone();
+    effects.network = true;
+    let seed = json!({
+        "kind": "http",
+        "base_url": url.base_url,
+        "operations": [{
+            "name": profile.operations[0].id,
+            "path": url.path,
+            "query": url.query,
+            "effect": effects
+        }]
+    });
+    let prepared = prepare_http_seed(&profile.id, &seed)?;
+    Ok(described_by_schema(prepared.profile, profile, effects))
+}
+
+fn refuse_command_credentials(command_base: &str) -> Result<()> {
+    let argv = command_base
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    refuse_literal_credentials("discover --import", &argv, "of --command-base")
+}
+
+/// The schema's operation, printed by `command`, which is argv and never a
+/// shell string.
+fn schema_from_command(profile: SourceProfile, command: &str) -> Result<SourceProfile> {
+    refuse_command_credentials(command)?;
+    let mut argv = command.split_whitespace();
+    let effects = cli_adapter_effects(false);
+    let seed = json!({
+        "kind": "cli",
+        "operations": [{
+            "name": profile.operations[0].id,
+            "command": argv.next().unwrap_or_default(),
+            "args": argv.collect::<Vec<_>>(),
+            "effect": effects
+        }]
+    });
+    let prepared = prepare_cli_seed(&profile.id, &seed)?;
+    Ok(described_by_schema(prepared.profile, profile, effects))
+}
+
+fn described_by_schema(
+    mut callable: SourceProfile,
+    schema: SourceProfile,
+    effects: EffectSet,
+) -> SourceProfile {
+    let described = schema.operations.into_iter().next();
+    if let (Some(operation), Some(described)) = (callable.operations.first_mut(), described) {
+        operation.description = described.description;
+        operation.declared_output_schema = described.declared_output_schema;
+        operation.extra.extend(described.extra);
+        operation.effects = effects;
+    }
+    callable.description = schema.description;
+    callable.extra.extend(schema.extra);
+    callable
 }
 
 fn require_import_kind(
@@ -181,17 +330,31 @@ async fn prepare_discovery(
 fn prepare_http_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery> {
     let base_url = required_string(seed, "base_url")?;
     let auth = auth_refs(seed)?;
+    let limits = seed_limits(seed, &["timeout_ms", "max_response_bytes"])?;
+    let timeout_ms = operation_limit(&limits, "timeout_ms")?.unwrap_or(30_000);
+    let max_response_bytes =
+        operation_limit(&limits, "max_response_bytes")?.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+    let default_headers = string_map(seed.get("default_headers"), "default_headers")?;
+    let response_header_allowlist = string_vec(
+        seed.get("response_header_allowlist"),
+        "response_header_allowlist",
+    )?;
+    let default_header_placeholders = HttpOperation {
+        headers: default_headers.clone(),
+        ..HttpOperation::default()
+    }
+    .placeholders();
     let operations_value = required_array(seed, "operations")?;
     let mut operations = Vec::new();
     let mut http_operations = Vec::new();
     let mut effects_assumed = Vec::new();
+    let mut warnings = Vec::new();
 
     for operation_value in operations_value {
         let id = operation_id(operation_value)?;
         let method =
             optional_string(operation_value, "method")?.unwrap_or_else(|| "GET".to_string());
         let path = required_string(operation_value, "path")?;
-        let input_schema = input_schema(operation_value)?;
         let (effects, assumed) = effects_from_seed(
             operation_value
                 .get("effect")
@@ -209,24 +372,61 @@ fn prepare_http_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery>
             .get("json_body")
             .or_else(|| operation_value.get("body"))
             .cloned();
+        let limits = seed_limits(operation_value, &["timeout_ms", "max_response_bytes"])?;
         let sensitive_args = string_vec(
             operation_value.get("sensitive_args"),
             "operations[].sensitive_args",
         )?;
-        let mut extra = Extra::new();
-        extra.insert(
-            "invocation".to_string(),
-            json!({"http": {
-                "method": method.clone(),
-                "path": path.clone(),
-                "query": query.clone(),
-                "headers": headers.clone(),
-                "json_body": json_body.clone(),
-                "sensitive_args": sensitive_args.clone()
-            }}),
-        );
-        operations.push(OperationProfile {
+        let mut configured = HttpOperation {
             id: id.clone(),
+            method: method.clone(),
+            path,
+            query,
+            headers,
+            json_body,
+            cookies: string_map(operation_value.get("cookies"), "operations[].cookies")?,
+            form_body: operation_value.get("form_body").cloned(),
+            query_styles: operation_value
+                .get("query_styles")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| CoreError::BadArgs {
+                    operation: "discover".to_string(),
+                    reason: format!("seed.operations[].query_styles is malformed: {error}"),
+                })?
+                .unwrap_or_default(),
+            optional_args: Vec::new(),
+            timeout_ms: operation_limit(&limits, "timeout_ms")?,
+            max_response_bytes: operation_limit(&limits, "max_response_bytes")?,
+            sensitive_args,
+        };
+        let mut placeholders = configured.placeholders();
+        placeholders.extend(default_header_placeholders.iter().cloned());
+        let input_schema = input_schema(operation_value, &placeholders)?;
+        warn_undeclared_placeholders(&id, &input_schema, &placeholders, &mut warnings);
+        configured.optional_args = optional_template_args(&input_schema, &placeholders);
+        let mut invocation = serde_json::to_value(&configured)?;
+        if let Some(invocation) = invocation.as_object_mut() {
+            // `id` and `optional_args` are derived from the operation profile.
+            // Empty extensions stay out of the stored profile.
+            invocation.remove("id");
+            invocation.remove("optional_args");
+            for field in ["cookies", "query_styles"] {
+                if invocation[field].as_object().is_some_and(Map::is_empty) {
+                    invocation.remove(field);
+                }
+            }
+            for field in ["form_body", "timeout_ms", "max_response_bytes"] {
+                if invocation[field].is_null() {
+                    invocation.remove(field);
+                }
+            }
+        }
+        let mut extra = Extra::new();
+        extra.insert("invocation".to_string(), json!({"http": invocation}));
+        operations.push(OperationProfile {
+            id,
             description: optional_string(operation_value, "description")?,
             input_schema,
             output_shape: None,
@@ -241,17 +441,7 @@ fn prepare_http_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery>
                 .transpose()?,
             extra,
         });
-        http_operations.push(HttpOperation {
-            id,
-            method,
-            path,
-            query,
-            headers,
-            json_body,
-            timeout_ms: None,
-            max_response_bytes: None,
-            sensitive_args,
-        });
+        http_operations.push(configured);
     }
 
     Ok(PreparedDiscovery {
@@ -276,24 +466,24 @@ fn prepare_http_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery>
                 seed,
                 json!({"http": {
                     "base_url": base_url.clone(),
-                    "timeout_ms": 30_000,
-                    "max_response_bytes": DEFAULT_MAX_RESPONSE_BYTES,
-                    "default_headers": {},
-                    "response_header_allowlist": []
+                    "timeout_ms": timeout_ms,
+                    "max_response_bytes": max_response_bytes,
+                    "default_headers": default_headers.clone(),
+                    "response_header_allowlist": response_header_allowlist.clone()
                 }}),
             ),
         },
         probe: Some(ProbeSource::Http(HttpSource {
             id: source_id.to_string(),
             base_url,
-            timeout_ms: 30_000,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            default_headers: BTreeMap::new(),
-            response_header_allowlist: Vec::new(),
+            timeout_ms,
+            max_response_bytes,
+            default_headers,
+            response_header_allowlist,
             auth,
             operations: http_operations,
         })),
-        warnings: Vec::new(),
+        warnings,
         effects_assumed,
     })
 }
@@ -306,15 +496,22 @@ fn prepare_cli_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery> 
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
+    let limits = seed_limits(
+        seed,
+        &["timeout_ms", "max_stdout_bytes", "max_stderr_bytes"],
+    )?;
+    let timeout_ms = operation_limit(&limits, "timeout_ms")?.unwrap_or(30_000);
+    let max_stdout_bytes = operation_limit(&limits, "max_stdout_bytes")?.unwrap_or(1024 * 1024);
+    let max_stderr_bytes = operation_limit(&limits, "max_stderr_bytes")?.unwrap_or(1024 * 1024);
     let mut operations = Vec::new();
     let mut cli_operations = Vec::new();
     let mut effects_assumed = Vec::new();
+    let mut warnings = Vec::new();
 
     for operation_value in operations_value {
         let id = operation_id(operation_value)?;
         let command = required_string(operation_value, "command")?;
         let args = string_vec(operation_value.get("args"), "operations[].args")?;
-        let input_schema = input_schema(operation_value)?;
         let shell = optional_bool(operation_value, "shell")?.unwrap_or(false);
         let (effects, assumed) = effects_from_seed(
             operation_value
@@ -336,22 +533,43 @@ fn prepare_cli_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery> 
             operation_value.get("sensitive_args"),
             "operations[].sensitive_args",
         )?;
-        let mut extra = Extra::new();
-        extra.insert(
-            "invocation".to_string(),
-            json!({"cli": {
-                "command": command.clone(),
-                "args": args.clone(),
-                "env": env.clone(),
-                "working_dir": working_dir.clone(),
-                "shell": shell,
-                "sensitive_args": sensitive_args.clone()
-            }}),
-        );
-        operations.push(OperationProfile {
+        let limits = seed_limits(
+            operation_value,
+            &["timeout_ms", "max_stdout_bytes", "max_stderr_bytes"],
+        )?;
+        let mut configured = CliOperation {
             id: id.clone(),
+            input_schema: Value::Null,
+            command,
+            args,
+            env,
+            working_dir,
+            shell,
+            timeout_ms: operation_limit(&limits, "timeout_ms")?,
+            max_stdout_bytes: operation_limit(&limits, "max_stdout_bytes")?,
+            max_stderr_bytes: operation_limit(&limits, "max_stderr_bytes")?,
+            sensitive_args,
+        };
+        let placeholders = configured.placeholders();
+        let input_schema = input_schema(operation_value, &placeholders)?;
+        warn_undeclared_placeholders(&id, &input_schema, &placeholders, &mut warnings);
+        configured.input_schema = input_schema.clone();
+        let mut invocation = serde_json::to_value(&configured)?;
+        if let Some(invocation) = invocation.as_object_mut() {
+            invocation.remove("id");
+            invocation.remove("input_schema");
+            for field in ["timeout_ms", "max_stdout_bytes", "max_stderr_bytes"] {
+                if invocation[field].is_null() {
+                    invocation.remove(field);
+                }
+            }
+        }
+        let mut extra = Extra::new();
+        extra.insert("invocation".to_string(), json!({"cli": invocation}));
+        operations.push(OperationProfile {
+            id,
             description: optional_string(operation_value, "description")?,
-            input_schema: input_schema.clone(),
+            input_schema,
             output_shape: None,
             declared_output_schema: operation_value.get("declared_output_schema").cloned(),
             effects,
@@ -364,19 +582,7 @@ fn prepare_cli_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery> 
                 .transpose()?,
             extra,
         });
-        cli_operations.push(CliOperation {
-            id,
-            input_schema,
-            command,
-            args,
-            env,
-            working_dir,
-            shell,
-            timeout_ms: None,
-            max_stdout_bytes: None,
-            max_stderr_bytes: None,
-            sensitive_args,
-        });
+        cli_operations.push(configured);
     }
 
     Ok(PreparedDiscovery {
@@ -397,49 +603,97 @@ fn prepare_cli_seed(source_id: &str, seed: &Value) -> Result<PreparedDiscovery> 
                 "cli",
                 seed,
                 json!({"cli": {
-                    "timeout_ms": 30_000,
-                    "max_stdout_bytes": 1024 * 1024,
-                    "max_stderr_bytes": 1024 * 1024
+                    "timeout_ms": timeout_ms,
+                    "max_stdout_bytes": max_stdout_bytes,
+                    "max_stderr_bytes": max_stderr_bytes
                 }}),
             ),
         },
         probe: Some(ProbeSource::Cli(CliSource {
             id: source_id.to_string(),
-            timeout_ms: 30_000,
-            max_stdout_bytes: 1024 * 1024,
-            max_stderr_bytes: 1024 * 1024,
+            timeout_ms,
+            max_stdout_bytes,
+            max_stderr_bytes,
             trust,
             operations: cli_operations,
         })),
-        warnings: Vec::new(),
+        warnings,
         effects_assumed,
     })
 }
 
+/// The limit fields present on a seed object, each checked to be usable.
+fn seed_limits(value: &Value, fields: &[&str]) -> Result<Map<String, Value>> {
+    let mut limits = Map::new();
+    for field in fields {
+        if let Some(limit) = value.get(*field) {
+            limits.insert((*field).to_string(), limit.clone());
+        }
+        operation_limit::<u64>(&limits, field)?;
+    }
+    Ok(limits)
+}
+
+fn warn_undeclared_placeholders(
+    operation: &str,
+    schema: &Value,
+    placeholders: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let undeclared = undeclared_placeholders(schema, placeholders);
+    if !undeclared.is_empty() {
+        warnings.push(format!(
+            "operation '{operation}' uses {} in a template but does not declare it as an argument; calls cannot supply it",
+            undeclared
+                .iter()
+                .map(|name| format!("{{{name}}}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}
+
 async fn prepare_mcp_seed(source_id: &str, mut seed: Value) -> Result<PreparedDiscovery> {
+    seed_limits(
+        &seed,
+        &[
+            "timeout_ms",
+            "max_content_bytes",
+            "max_stderr_bytes",
+            "max_schema_depth",
+            "max_message_bytes",
+        ],
+    )?;
+    let auth = auth_refs(&seed)?;
     let object = seed.as_object_mut().ok_or_else(|| CoreError::BadArgs {
         operation: "discover".to_string(),
         reason: "MCP seed must be a JSON object".to_string(),
     })?;
     object.insert("id".to_string(), json!(source_id));
+    object.insert("auth".to_string(), serde_json::to_value(auth)?);
     let source: McpSource = serde_json::from_value(seed).map_err(|error| CoreError::BadArgs {
         operation: "discover".to_string(),
         reason: format!("MCP seed is malformed: {error}"),
     })?;
     let discovery = source.discover().await?;
     let mut profile = discovery.profile;
-    profile.extra.insert(
-        "adapter".to_string(),
-        json!({"mcp": {
-            "command": source.command.clone(),
-            "args": source.args.clone(),
-            "env": source.env.clone(),
-            "timeout_ms": source.timeout_ms,
-            "max_content_bytes": source.max_content_bytes,
-            "max_stderr_bytes": source.max_stderr_bytes,
-            "max_schema_depth": source.max_schema_depth
-        }}),
-    );
+    let mut adapter = json!({
+        "timeout_ms": source.timeout_ms,
+        "max_content_bytes": source.max_content_bytes,
+        "max_stderr_bytes": source.max_stderr_bytes,
+        "max_schema_depth": source.max_schema_depth,
+        "max_message_bytes": source.max_message_bytes
+    });
+    let endpoint = match &source.url {
+        Some(url) => json!({"url": url, "default_headers": source.default_headers}),
+        None => json!({"command": source.command, "args": source.args, "env": source.env}),
+    };
+    if let (Some(adapter), Value::Object(endpoint)) = (adapter.as_object_mut(), endpoint) {
+        adapter.extend(endpoint);
+    }
+    profile
+        .extra
+        .insert("adapter".to_string(), json!({"mcp": adapter}));
     Ok(PreparedDiscovery {
         profile,
         probe: Some(ProbeSource::Mcp(source)),
@@ -479,16 +733,25 @@ async fn probe_profile(
             warnings.push(format!("I6: skipped probe for '{}': {error}", operation.id));
             continue;
         }
+        let unknown = arguments_without_examples(&operation.input_schema);
+        if !unknown.is_empty() {
+            warnings.push(format!(
+                "skipped probe for '{}': no example value for required argument(s) {}",
+                operation.id,
+                unknown.join(", ")
+            ));
+            continue;
+        }
         let args = example_args(&operation.input_schema);
         let result = match probe {
             ProbeSource::Http(source) => source
                 .execute_with_env(&operation.id, &args, &|name| std::env::var(name).ok())
                 .await
-                .map(|result| result.data),
+                .map(|result| (result.data, result.received_error)),
             ProbeSource::Cli(source) => source
                 .execute(&operation.id, &args)
                 .await
-                .map(|result| result.data),
+                .map(|result| (result.data, result.received_error)),
             ProbeSource::Mcp(source) => {
                 let mcp_invocation = operation
                     .extra
@@ -506,7 +769,7 @@ async fn probe_profile(
                     source
                         .call_tool(tool_name, &args)
                         .await
-                        .map(|result| result.data)
+                        .map(|result| (result.data, result.received_error))
                 } else {
                     warnings.push(format!(
                         "I6: skipped probe for '{}' because no MCP tool invocation was derivable",
@@ -518,7 +781,15 @@ async fn probe_profile(
         };
 
         match result {
-            Ok(data) => {
+            // An error body says nothing about what a successful call returns.
+            Ok((_, true)) => {
+                *operations_probed += 1;
+                warnings.push(format!(
+                    "probe for '{}' returned an error result; no output shape was learned",
+                    operation.id
+                ));
+            }
+            Ok((data, false)) => {
                 *operations_probed += 1;
                 *shapes_learned += 1;
                 learn_from_probe(&mut profile.operations[index], &args, &data);
@@ -562,6 +833,12 @@ pub(crate) async fn discover_source(store: &Store, args: &DiscoverArgs) -> Resul
     if let Some(format) = args.import {
         return discover_from_import(store, args, format).await;
     }
+    if args.base_url.is_some() || args.command_base.is_some() {
+        return Err(CoreError::BadArgs {
+            operation: "discover".to_string(),
+            reason: "--base-url and --command-base apply only with --import; a seed names its own server or command".to_string(),
+        });
+    }
     let seed = read_seed(&args.seed)?;
     discover_from_seed(store, &args.source_id, args.kind, seed, args.probe).await
 }
@@ -576,7 +853,7 @@ async fn discover_from_import(
         max_schema_depth: args.max_schema_depth,
         ..ImportContext::default()
     };
-    let (profile, report, import_format) = import_profile_from_raw(args, format, &raw, &ctx)?;
+    let (profile, report, import_format) = import_profile_from_raw(args, format, &raw, ctx)?;
     let expected = core_kind(args.kind);
     if profile.kind != expected {
         return Err(CoreError::BadArgs {
@@ -601,8 +878,8 @@ async fn discover_from_import(
         );
     }
     let source_id = args.source_id.clone();
-    let profile = store.update_profile(&source_id, |current| {
-        merge_profiles(current, profile.clone())
+    let profile = store.try_update_profile(&source_id, |current| {
+        merge_profiles(current, profile, &BTreeSet::new(), &mut warnings)
     })?;
     Ok(DiscoverReport {
         schema: DISCLOSURE_SCHEMA,
@@ -614,7 +891,7 @@ async fn discover_from_import(
         shapes_learned: 0,
         import_format: Some(import_format.to_string()),
         schemas_imported: report.schemas_imported,
-        examples_inferred: report.examples_inferred,
+        examples_inferred: 0,
         warnings,
         effects_assumed: Vec::new(),
     })
@@ -628,8 +905,17 @@ pub(crate) async fn discover_from_seed(
     probe: bool,
 ) -> Result<DiscoverReport> {
     validate_seed_kind(kind, &seed)?;
+    let declared = declared_fields(&seed);
     store.release()?;
-    let mut prepared = prepare_discovery(source_id, kind, seed).await?;
+    // An MCP seed starts its server here.
+    let mut prepared = until_interrupted(prepare_discovery(source_id, kind, seed)).await?;
+    // A profile that would be refused is not probed.
+    merge_profiles(
+        store.read_profile(source_id)?,
+        prepared.profile.clone(),
+        &declared,
+        &mut Vec::new(),
+    )?;
     let operations_found = prepared.profile.operations.len();
     let mut operations_probed = 0usize;
     let mut shapes_learned = 0usize;
@@ -637,14 +923,18 @@ pub(crate) async fn discover_from_seed(
     if probe {
         let probe = prepared.probe.take();
         if let Some(probe) = &probe {
-            probe_profile(
-                &mut prepared.profile,
-                probe,
-                &mut prepared.warnings,
-                &mut operations_probed,
-                &mut shapes_learned,
-            )
-            .await;
+            until_interrupted(async {
+                probe_profile(
+                    &mut prepared.profile,
+                    probe,
+                    &mut prepared.warnings,
+                    &mut operations_probed,
+                    &mut shapes_learned,
+                )
+                .await;
+                Ok(())
+            })
+            .await?;
         } else {
             prepared.warnings.push(
                 "probe requested, but this seed cannot be executed by the V1 probe path"
@@ -653,8 +943,9 @@ pub(crate) async fn discover_from_seed(
         }
     }
 
-    let profile = store.update_profile(source_id, |current| {
-        merge_profiles(current, prepared.profile.clone())
+    let mut warnings = prepared.warnings;
+    let profile = store.try_update_profile(source_id, |current| {
+        merge_profiles(current, prepared.profile, &declared, &mut warnings)
     })?;
 
     Ok(DiscoverReport {
@@ -668,7 +959,7 @@ pub(crate) async fn discover_from_seed(
         import_format: None,
         schemas_imported: 0,
         examples_inferred: 0,
-        warnings: prepared.warnings,
+        warnings,
         effects_assumed: prepared.effects_assumed,
     })
 }

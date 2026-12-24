@@ -62,7 +62,20 @@ artifact acquisition stage. Expanded recipe argv records these limits.
 
 `prog observe` selects one parser from a deterministic parser/indexer registry.
 The current registry recognizes JSON, SARIF, NDJSON, JUnit XML, basic HTML,
-unified diff, and bounded text fallback artifacts.
+unified diff, tables (CSV, TSV, Markdown, aligned columns), and bounded text
+fallback artifacts.
+
+Without `--mime`, the format comes from the extension where that is
+unambiguous (`.ndjson`, `.jsonl`, `.sarif`, `.diff`, `.patch`, `.csv`, `.tsv`),
+else from the content: a JSON document, two or more JSON lines, or an XML prologue. `--mime`
+always wins. A UTF-8 byte order mark is ignored, and colour codes do not make
+output binary.
+
+Text whose format is not declared is read as a table only when every row has as
+many cells as the header. Anything else, such as a log with commas in its
+messages, stays text. With a `.csv` or `.tsv` name, or `--mime text/csv`,
+`text/tab-separated-values`, or `text/markdown`, a row that does not fit keeps
+all its cells, and a warning says so.
 
 The selected parser is reported under `observation.parser`:
 
@@ -145,10 +158,47 @@ prog observe --file ./page.html --mime text/html --name page
 prog observe --file ./change.diff --mime text/x-diff --name patch
 ```
 
+`prog receipt` reports a JUnit report with failed cases, or a SARIF report with
+errors, as `failing`. A JUnit report that is cut off, or whose stated totals
+disagree with the cases it lists, is `not_proven`: the missing results may hold
+a failure. A suite's total may count every case below it, or its direct children
+as Node does. Also `not_proven` is a JUnit report
+
+- with a `<failure>` or `<error>` outside its cases, or deeper inside a case than
+  prog reads;
+- with a `status`, `result`, or `success` prog does not know, such as `crashed`;
+- in which Node counts a failed test that no case shows (a parent test that
+  fails by itself);
+- that defines XML entities, which prog never expands.
+
+The reason is in the payload at `/report/incomplete`. The level of a SARIF
+result that states none is the default level of its rule.
+
 These formats are indexed into bounded structured previews while preserving
 cursor-backed source lines. Exact expansion is available through text line paths
 such as `/lines/5/text`. The parser metadata marks these extracted previews as
 lossy and describes their range semantics.
+
+A JUnit report becomes one entry per case under `/testcases`:
+
+| `status` | When |
+|---|---|
+| `failed` | The case has a `<failure>` element, with or without text, or says so in an attribute (CTest's `status="fail"`). |
+| `error` | The case has an `<error>` element. |
+| `skipped` | `<skipped>`, or a `skipped`, `disabled`, or `notrun` attribute. |
+| `incomplete` | The report ends inside the case. It is never read as passed. |
+| `passed` | None of the above. |
+
+`failure` and `error` hold the element's type, message, and text (CDATA and
+entities decoded, up to 2,000 characters; `text_truncated` marks a cut one).
+A case that failed first and passed on a retry carries `flaky: true`.
+`/counts` totals the statuses. A warning says when the report is cut off, or
+when the totals it declares disagree with the cases it lists.
+
+Diffs list `files` with their `hunks`, with or without `diff --git` lines;
+`old_path` and `new_path` come from the `---` and `+++` lines. When a hunk does not
+have as many lines as its header states, the diff was cut off or edited: a
+warning names the line, and `lossy` is `true`.
 
 ## Text
 
@@ -179,10 +229,11 @@ prog paths pc1_... --prefix /lines
 prog expand pc1_... --path /lines/0/text
 ```
 
-Unlike CLI/MCP text adapters that persist only head/tail finding input, an
-observed text artifact retains every redacted line under `/lines`. Finding
+An observed text artifact retains every redacted line under `/lines`, as does
+text returned by HTTP, CLI, and MCP sources up to their byte limit. Finding
 derivation therefore examines the full stored artifact, not only the preview
-windows. Re-observing the same file or named stdin source also keeps a stable
+windows, up to 1,000,000 values and lines. Beyond that, `warnings` says what was
+not checked. Re-observing the same file or named stdin source also keeps a stable
 invocation fingerprint when its contents change, so `prog delta` can recognize
 a finding that moved to another line as `persisting` rather than treating the
 new payload as an unrelated invocation.
@@ -190,8 +241,12 @@ new payload as an unrelated invocation.
 ## Safety
 
 - JSON and NDJSON are redacted through the normal persistence redaction policy.
-- Text observations redact obvious `token=...`, `password=...`, `secret=...`,
-  `api_key=...`, and `authorization: ...` patterns before storage.
+- Text observations are redacted as one text, with the rules in
+  [safety](safety.md#redaction), before they are split into lines. A PEM block
+  or a value on the line after its name is therefore removed completely, and
+  line numbers still match the source. `PROG_REDACTION_EXTRA_KEYWORDS` and
+  `PROG_REDACTION_ALLOWLIST` apply.
+- A capture with any redaction reports `can_prove_absence: false`.
 - Invalid UTF-8 text is accepted with replacement characters and a warning.
 - Binary-looking input is rejected with a structured error.
 - Bulk processing should still use `prog expand --out <file>` rather than

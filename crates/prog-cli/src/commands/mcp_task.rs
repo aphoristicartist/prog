@@ -27,15 +27,17 @@ pub(crate) async fn mcp_task_command(
                     reason: "only MCP tool operations can be started as tasks".to_string(),
                 });
             }
-            check_call(&operation, CallFlags { yes: args.yes }, &profile.trust)?;
             let tool_name = required_profile_string(invocation, "name")?;
             let call_args = parse_json_argument(&args.args, "mcp-task start --args")?;
             validate_call_args(&operation, &call_args)?;
             let source = mcp_source_from_profile(&profile)?;
+            let hardened =
+                harden_operation_for_callable(&operation, &CallableSource::Mcp(source.clone()))?;
+            check_call(&hardened, CallFlags { yes: args.yes }, &profile.trust)?;
             store.release()?;
-            let result = source
-                .call_tool_as_task(&tool_name, &call_args, args.ttl_ms)
-                .await?;
+            let result =
+                until_interrupted(source.call_tool_as_task(&tool_name, &call_args, args.ttl_ms))
+                    .await?;
             record_mcp_task_observation(
                 store,
                 &profile,
@@ -49,9 +51,9 @@ pub(crate) async fn mcp_task_command(
         }
         McpTaskCommand::Get(args) => {
             let profile = mcp_task_profile(store, &args.source_id, ctx)?;
-            let source = mcp_source_from_profile(&profile)?;
+            let source = trusted_task_source(&profile)?;
             store.release()?;
-            match source.get_task(&args.task_id).await {
+            match until_interrupted(source.get_task(&args.task_id)).await {
                 Ok(result) => record_mcp_task_observation(
                     store,
                     &profile,
@@ -77,9 +79,9 @@ pub(crate) async fn mcp_task_command(
         }
         McpTaskCommand::Result(args) => {
             let profile = mcp_task_profile(store, &args.source_id, ctx)?;
-            let source = mcp_source_from_profile(&profile)?;
+            let source = trusted_task_source(&profile)?;
             store.release()?;
-            match source.get_task_result(&args.task_id).await {
+            match until_interrupted(source.get_task_result(&args.task_id)).await {
                 Ok(result) => record_mcp_task_observation(
                     store,
                     &profile,
@@ -105,9 +107,9 @@ pub(crate) async fn mcp_task_command(
         }
         McpTaskCommand::Cancel(args) => {
             let profile = mcp_task_profile(store, &args.source_id, ctx)?;
-            let source = mcp_source_from_profile(&profile)?;
+            let source = trusted_task_source(&profile)?;
             store.release()?;
-            match source.cancel_task(&args.task_id).await {
+            match until_interrupted(source.cancel_task(&args.task_id)).await {
                 Ok(result) => record_mcp_task_observation(
                     store,
                     &profile,
@@ -162,6 +164,18 @@ fn mcp_task_profile(
     }
     ctx.apply_profile_disclosure(&profile)?;
     Ok(profile)
+}
+
+/// `get`, `result`, and `cancel` name a task, not an operation, so the network
+/// gate that `check_call` applies to operations is applied to the source.
+fn trusted_task_source(profile: &SourceProfile) -> Result<McpSource> {
+    let source = mcp_source_from_profile(profile)?;
+    if source.url.is_some() && !profile.trust.allow_network {
+        return Err(CoreError::NetworkNotTrusted {
+            operation: "mcp-task".to_string(),
+        });
+    }
+    Ok(source)
 }
 
 fn task_status(result: &McpTaskResult) -> Result<String> {

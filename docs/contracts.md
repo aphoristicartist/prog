@@ -223,6 +223,11 @@ Finding command hints are similarly compact. `commands.available` lists typed
 navigation kinds; their cursor, path, and finding kind come from the containing
 response/finding instead of being repeated as shell strings.
 
+A paged expansion adds `offset`, `total`, and, when more remains, `next_offset`
+to the envelope. The unit is array items, object fields, or characters of a
+string. `findings_total` (envelopes and `InspectResponse`) and `matched`
+(`SearchResponse`) count everything found before the limit.
+
 `observation` describes how to interpret the preview: completeness, freshness,
 trust, safety, and cache-backed payload availability. This metadata is additive;
 consumers should ignore unknown fields inside its subobjects.

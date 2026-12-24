@@ -144,6 +144,20 @@ pub enum CoreError {
     #[error("storage remained busy after {attempts} attempts: {message}")]
     StorageBusy { attempts: usize, message: String },
 
+    /// The database file has contents the database cannot interpret.
+    #[error("the local store is damaged and cannot be read: {0}")]
+    StorageDamaged(String),
+
+    #[error(
+        "the operation finished, but its result was not saved: the store stayed busy for {attempts} attempts ({message})"
+    )]
+    CaptureNotSaved {
+        attempts: usize,
+        message: String,
+        /// File holding the redacted result, when it could be kept.
+        saved_to: Option<String>,
+    },
+
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -193,6 +207,8 @@ impl CoreError {
             CoreError::McpToolError { .. } => "mcp_tool_error",
             CoreError::Storage(_) => "storage",
             CoreError::StorageBusy { .. } => "storage_busy",
+            CoreError::CaptureNotSaved { .. } => "capture_not_saved",
+            CoreError::StorageDamaged(_) => "storage_damaged",
             CoreError::Json(_) => "json",
             CoreError::Io(_) => "io",
             CoreError::ImportError { .. } => "import_error",
@@ -303,6 +319,18 @@ impl CoreError {
             CoreError::StorageBusy { attempts, .. } => format!(
                 "Retry the operation; the local .prog store was busy for {attempts} bounded attempts."
             ),
+            CoreError::CaptureNotSaved {
+                saved_to: Some(path),
+                ..
+            } => format!(
+                "Do not repeat the operation to recover its output: any side effects already happened. Read the redacted result with `prog observe --file {path}`."
+            ),
+            CoreError::StorageDamaged(_) => {
+                "Move `cache/data.redb` out of the store directory to start with an empty cache; source profiles are separate files and stay. If this was `run` or `call`, the operation may already have run: check its effects before repeating it.".to_string()
+            }
+            CoreError::CaptureNotSaved { saved_to: None, .. } => {
+                "Any side effects already happened. Check the resulting state before repeating the operation.".to_string()
+            }
             CoreError::Json(_) => "Provide valid JSON for the requested argument.".to_string(),
             CoreError::Io(_) => "Check the referenced path and filesystem permissions.".to_string(),
             CoreError::ImportError { format, .. } => {
@@ -323,7 +351,12 @@ impl CoreError {
                     _ => None,
                 },
                 attempts: match self {
-                    CoreError::StorageBusy { attempts, .. } => Some(*attempts),
+                    CoreError::StorageBusy { attempts, .. }
+                    | CoreError::CaptureNotSaved { attempts, .. } => Some(*attempts),
+                    _ => None,
+                },
+                saved_to: match self {
+                    CoreError::CaptureNotSaved { saved_to, .. } => saved_to.clone(),
                     _ => None,
                 },
             },
@@ -347,6 +380,10 @@ pub struct ErrorBody {
     /// Acquisition facts for a rejected input; no artifact or cursor was persisted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture: Option<crate::CaptureCompleteness>,
+    /// File holding the redacted result of an operation that finished while
+    /// the store was unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_to: Option<String>,
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::{SecondsFormat, Utc};
-use clap::{Parser, error::ErrorKind};
+use clap::error::ErrorKind;
 use prog_adapters::{
     cli::{CliOperation, CliSource},
     http::{DEFAULT_MAX_RESPONSE_BYTES, HttpOperation, HttpSource},
@@ -31,12 +31,12 @@ use prog_core::{
     SelectResponse, SelectionCoverage, SliceRequest, SourceProfile, SourceStateToken,
     StorageBudget, Store, Summary, TrustSettings, VERIFICATION_SCHEMA, ValidatedCursor,
     VerificationObligation, VerificationOperation, VerificationStateRelationship,
-    VerificationStatus, build_inspect_response, cache_allowed, call_effect_warnings,
-    canonical_json, check_call, check_discovery, cli_adapter_effects, cli_hardening_effects,
-    effective_effects, evidence_block, expand, finding_derivation_is_complete,
-    http_adapter_effects, http_hardening_effects, infer, join, lens_slice_request, new_cache_entry,
-    project, project_with_lens, public_contract_schemas, ranked_findings_with_lens, render_hints,
-    search_payload_with_lens, slice_value, tighten_effects, validate_lens_manifest,
+    VerificationStatus, cache_allowed, call_effect_warnings, canonical_json, check_call,
+    check_discovery, cli_adapter_effects, cli_hardening_effects, effective_effects, evidence_block,
+    expand, finding_derivation_is_complete, http_adapter_effects, http_hardening_effects, infer,
+    inspect_response, join, lens_slice_request, new_cache_entry, project, project_with_lens,
+    public_contract_schemas, render_hints, scan_findings_with_lens, search_payload_with_lens,
+    slice_value, tighten_effects, validate_lens_manifest,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -52,12 +52,13 @@ mod cli_args;
 mod commands;
 mod obligation;
 mod reports;
+mod storage_guard;
 
 use cli_args::*;
 use commands::{
     adapters::*,
     cache::cache_command,
-    call::call_source,
+    call::{call_source, until_interrupted},
     codex::codex_launch,
     cost::cost_report,
     delta::{
@@ -66,9 +67,9 @@ use commands::{
     discover::{discover_from_seed, discover_source, profile_operation},
     envelope::{
         adapter_capture, compact_envelope_to_budget, compact_pagination_extra_to_budget,
-        complete_capture, cursor_for_projection, cursor_lens_extra, envelope_for_payload,
-        evidence_ref, record_capture, run_capture_completeness, selection_coverage, shrink_policy,
-        source_kind_provider, source_state_from_response,
+        complete_capture, cursor_for_projection, cursor_lens_extra, envelope_for_page,
+        envelope_for_payload, evidence_ref, record_capture, run_capture_completeness,
+        selection_coverage, shrink_policy, source_kind_provider, source_state_from_response,
     },
     expand::expand_cursor,
     harness_log::harness_log_report,
@@ -82,24 +83,22 @@ use commands::{
     mcp_task::mcp_task_command,
     meta::meta_contracts,
     navigation::{evidence_cursor, inspect_cursor, search_cursor},
-    observe::{
-        normalize_observation, observe_artifact, redact_observed_text, sniff_mime_from_bytes,
-    },
-    paths::{
-        action_templates, annotate_path_omissions, append_missing_omitted_paths, collect_paths,
-        expansion_next_actions, paths_cursor,
-    },
+    observe::{observe_artifact, sniff_mime_from_bytes},
+    paths::{action_templates, expansion_next_actions, paths_cursor},
     profiles::*,
     receipt::receipt_report,
     recipe::run_recipe,
     route::route_command,
     run::{RunProcessStatus, child_exit_code, redact_run_argv, run_command},
     select::{
-        collection_search_root, coverage_cursor, envelope_covered_extra, select_cursor,
-        visible_items,
+        collection_search_root, coverage_cursor, envelope_covered_extra, record_select_event,
+        select_cursor, visible_items,
     },
-    session::{bound_readiness_report, declare_recipe_obligation, readiness_report, session_show},
-    shim::{shim_env, shim_exec, shim_install, shim_list, shim_uninstall},
+    session::{
+        bound_readiness_report, bound_session_trail, declare_recipe_obligation, readiness_report,
+        session_show,
+    },
+    shim::{ShimCall, shim_env, shim_exec, shim_install, shim_list, shim_uninstall},
     source::{shell_quote, source_command},
     status::status_report,
     update::update_command,
@@ -181,6 +180,18 @@ impl InvocationContext {
             .saturating_sub(BUDGET_METADATA_RESERVE_BYTES)
     }
 
+    /// State an envelope that is too large in terms of the whole response,
+    /// which is what `--budget-bytes` limits.
+    pub(crate) fn with_response_overhead(&self, error: CoreError) -> CoreError {
+        match error {
+            CoreError::BudgetTooSmall { minimum_bytes, .. } => CoreError::BudgetTooSmall {
+                requested_bytes: self.disclosure.effective_bytes,
+                minimum_bytes: minimum_bytes + BUDGET_METADATA_RESERVE_BYTES,
+            },
+            error => error,
+        }
+    }
+
     /// Apply a profile-owned disclosure ceiling only when no higher-precedence
     /// source (flag or environment) already set the budget. This is the
     /// previously-implicit `source != "default"` guard made explicit.
@@ -206,9 +217,26 @@ impl InvocationContext {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    storage_guard::install_panic_hook();
+
+    // A shim must reproduce the wrapped tool exactly, so it runs before any
+    // step that could print prog's own output (usage errors, logging, budget
+    // validation errors).
+    if let Some(call) = ShimCall::from_command_line() {
+        return shim_exec(call).await;
+    }
+    // Hooks also come before the option parser: a `PROG_*` value that the
+    // parser rejects must not switch them off.
+    if let [_, harness, hook, host] = &std::env::args_os().collect::<Vec<_>>()[..]
+        && harness == "harness"
+        && hook == "hook"
+        && let Some(host) = host.to_str().filter(|host| !host.starts_with('-'))
+    {
+        return run_hook(host);
+    }
     init_tracing();
 
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::from_command_line() {
         Ok(cli) => cli,
         Err(err)
             if matches!(
@@ -225,31 +253,23 @@ async fn main() -> ExitCode {
         }
     };
 
-    // A shim must reproduce the wrapped tool exactly, so it runs before any
-    // step that could print prog's own output (budget validation errors).
     if let Command::Shim {
         command: ShimCommand::Exec(args),
     } = &cli.command
     {
-        let mut ctx = InvocationContext::for_unresolved_budget();
-        return shim_exec(&cli.dir, args, &mut ctx).await;
+        return shim_exec(ShimCall {
+            store: cli.dir.clone(),
+            shim_dir: args.shim_dir.clone(),
+            argv: args.command.clone(),
+        })
+        .await;
     }
 
-    // Host hooks speak the host's protocol on stdout and must never fail the
-    // host: unsupported hosts and every internal problem produce no output.
     if let Command::Harness {
         command: HarnessCommand::Hook(args),
     } = &cli.command
     {
-        let output = match args.host.as_str() {
-            "claude-code" => claude_code_hook(&read_hook_input()),
-            "codex" => codex_hook(&read_hook_input()),
-            _ => None,
-        };
-        if let Some(output) = output {
-            println!("{output}");
-        }
-        return ExitCode::SUCCESS;
+        return run_hook(&args.host);
     }
 
     // The Codex launcher replaces this process with `codex`; it only returns
@@ -277,7 +297,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    match run(&cli, &mut ctx).await {
+    let outcome = storage_guard::guard_async(run(&cli, &mut ctx)).await;
+    match outcome.and_then(|result| result) {
         Ok(exit_code) => exit_code,
         Err(error) => write_error(&error, cli.pretty, &ctx),
     }
@@ -354,6 +375,22 @@ fn open_store(dir: &Path, ctx: &mut InvocationContext) -> Result<Store> {
     Ok(store)
 }
 
+/// Answer one host hook. Host hooks speak the host's protocol on stdout and
+/// must never fail the host: unsupported hosts and every internal problem
+/// produce no output.
+fn run_hook(host: &str) -> ExitCode {
+    let output = storage_guard::guard(|| match host {
+        "claude-code" => claude_code_hook(&read_hook_input()),
+        "codex" => codex_hook(&read_hook_input()),
+        _ => None,
+    })
+    .unwrap_or_default();
+    if let Some(output) = output {
+        let _ = print_response(&output.to_string());
+    }
+    ExitCode::SUCCESS
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("off"));
     let _ = tracing_subscriber::fmt()
@@ -416,7 +453,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         Command::Call(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut result = call_source(&store, cli.lens_dir.as_deref(), args, ctx).await?;
-            record_envelope_event(&store, &mut result.envelope, "call");
+            record_envelope_event(&store, &mut result.envelope, "call", ctx);
             write_success(&result.envelope, cli.pretty, ctx)?;
             Ok(if result.received_error {
                 ExitCode::FAILURE
@@ -427,14 +464,14 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         Command::Observe(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut envelope = observe_artifact(&store, cli.lens_dir.as_deref(), args, ctx).await?;
-            record_envelope_event(&store, &mut envelope, "observe");
+            record_envelope_event(&store, &mut envelope, "observe", ctx);
             write_success(&envelope, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut result = run_command(&store, cli.lens_dir.as_deref(), args, ctx).await?;
-            record_envelope_event(&store, &mut result.envelope, "run");
+            record_envelope_event(&store, &mut result.envelope, "run", ctx);
             write_success(&result.envelope, cli.pretty, ctx)?;
             Ok(if args.preserve_exit_code {
                 child_exit_code(result.exit_code)
@@ -446,7 +483,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
             let store = open_store(&cli.dir, ctx)?;
             let mut envelope = run_recipe(&store, cli.lens_dir.as_deref(), args, ctx).await?;
             declare_recipe_obligation(&store, args, &envelope)?;
-            record_envelope_event(&store, &mut envelope, "recipe");
+            record_envelope_event(&store, &mut envelope, "recipe", ctx);
             write_success(&envelope, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -467,13 +504,13 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Cost(args) => {
-            let report = cost_report(args)?;
+            let report = cost_report(args, ctx).await?;
             write_success(&report, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Paths(args) => {
             let store = open_store(&cli.dir, ctx)?;
-            let response = paths_cursor(&store, args)?;
+            let response = paths_cursor(&store, args, ctx)?;
             record_navigation_event(
                 &store,
                 "paths",
@@ -576,8 +613,9 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         }
         Command::Select(args) => {
             let store = open_store(&cli.dir, ctx)?;
-            let response = select_cursor(&store, args, ctx)?;
+            let (response, result) = select_cursor(&store, args, ctx)?;
             write_success(&response, cli.pretty, ctx)?;
+            record_select_event(&store, &args.cursor, &response.path, &result);
             Ok(ExitCode::SUCCESS)
         }
         Command::Coverage(args) => {
@@ -600,7 +638,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
                 ShimCommand::Env(args) => {
                     let env = shim_env(args);
                     if args.shell {
-                        print!("{}", env["exports"].as_str().unwrap_or_default());
+                        print_response(env["exports"].as_str().unwrap_or_default().trim_end())?;
                         return Ok(ExitCode::SUCCESS);
                     }
                     env
@@ -651,7 +689,12 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
             let store = open_store(&cli.dir, ctx)?;
             let output = mcp_task_command(&store, command, ctx).await?;
             write_success(&output, cli.pretty, ctx)?;
-            Ok(ExitCode::SUCCESS)
+            // As for `call`: a tool's own error is evidence and a failure.
+            Ok(if output.payload["received_error"] == json!(true) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Command::Session { command } => {
             let store = open_store(&cli.dir, ctx)?;
@@ -667,7 +710,8 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
                         bound_readiness_report(&mut report, ctx.max_envelope_bytes())?;
                         write_success(&report, cli.pretty, ctx)?;
                     } else {
-                        let trail = session_show(&store, args)?;
+                        let mut trail = session_show(&store, args)?;
+                        bound_session_trail(&mut trail, ctx.max_envelope_bytes())?;
                         write_success(&trail, cli.pretty, ctx)?;
                     }
                 }
@@ -694,6 +738,8 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
                         declared_by: args.declared_by.into(),
                         expected_operation: if !args.expected_argv.is_empty() {
                             Some(VerificationOperation::Argv(args.expected_argv.clone()))
+                        } else if !args.expected_command.is_empty() {
+                            Some(VerificationOperation::Argv(args.expected_command.clone()))
                         } else {
                             args.source_operation
                                 .clone()
@@ -733,7 +779,7 @@ async fn run(cli: &Cli, ctx: &mut InvocationContext) -> Result<ExitCode> {
         Command::Expand(args) => {
             let store = open_store(&cli.dir, ctx)?;
             let mut envelope = expand_cursor(&store, args, ctx)?;
-            record_envelope_event(&store, &mut envelope, "expand");
+            record_envelope_event(&store, &mut envelope, "expand", ctx);
             write_success(&envelope, cli.pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -786,7 +832,12 @@ fn resolve_redaction(profile: Option<&SourceProfile>) -> RedactionPolicy {
     policy
 }
 
-fn record_envelope_event(store: &Store, envelope: &mut DisclosureEnvelope, kind: &str) {
+fn record_envelope_event(
+    store: &Store,
+    envelope: &mut DisclosureEnvelope,
+    kind: &str,
+    ctx: &InvocationContext,
+) {
     let evidence_ref = envelope
         .extra
         .get("evidence_ref")
@@ -800,12 +851,18 @@ fn record_envelope_event(store: &Store, envelope: &mut DisclosureEnvelope, kind:
     {
         extra.insert("observation_id".to_string(), json!(observation_id));
     }
-    if let Some(covered) = envelope_covered_extra(envelope) {
+    if let Some(covered) = envelope_covered_extra(envelope, ctx.view) {
         extra.insert("covered".to_string(), covered);
     }
+    // An expansion returns what is at one path; `coverage` counts it from there.
+    let expanded_path = (kind == "expand")
+        .then_some(envelope.observation.as_ref())
+        .flatten()
+        .map(|observation| observation.completeness.root_path.clone());
     let _ = store.record_session_event(NewSessionEvent {
         kind: kind.to_string(),
         cursor: envelope.cursor.clone(),
+        path: expanded_path,
         evidence_ref: evidence_ref.map(str::to_string),
         summary: Some(format!(
             "{} {} byte payload; {} finding(s)",
@@ -814,7 +871,6 @@ fn record_envelope_event(store: &Store, envelope: &mut DisclosureEnvelope, kind:
             envelope.findings.len()
         )),
         extra,
-        ..NewSessionEvent::default()
     });
     let _ = store.release();
 }
@@ -931,9 +987,17 @@ fn push_bounded_example(operation: &mut OperationProfile, args: &Value, redacted
 
 fn redacted_profile_args(operation: &OperationProfile, args: &Value) -> Value {
     let sensitive_args = operation_sensitive_args(operation);
-    RedactionPolicy::with_extra_persistence_names(&sensitive_args)
+    let mut redacted = RedactionPolicy::with_extra_persistence_names(&sensitive_args)
         .apply_persistence(args)
-        .0
+        .0;
+    // The server wrote a page link and may repeat a secret argument in it, in
+    // any encoding.
+    if redacted != *args
+        && let Some(url) = redacted.get_mut(commands::call::PAGE_URL_KEY)
+    {
+        *url = json!("[REDACTED]");
+    }
+    redacted
 }
 
 fn operation_sensitive_args(operation: &OperationProfile) -> Vec<String> {
@@ -950,13 +1014,22 @@ fn operation_sensitive_args(operation: &OperationProfile) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Write `bytes` so that only the owner can ever read them: a new file is
+/// created private, and an existing one is made private before it is filled.
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // Devices such as /dev/stdout have no permissions of their own to change.
+    if file.metadata()?.is_file() {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(bytes)?;
     Ok(())
 }
 
@@ -1030,33 +1103,55 @@ fn halve_to_zero(value: usize) -> usize {
 }
 
 fn write_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> ExitCode {
-    let rendered = serde_json::to_value(error.envelope())
-        .map_err(CoreError::from)
-        .and_then(|value| render_budgeted_json(value, pretty, ctx));
-    match rendered {
+    match render_error(error, pretty, ctx) {
         Ok(json) => {
-            println!("{json}");
+            let _ = print_response(&json);
             ExitCode::FAILURE
         }
-        Err(_) => {
+        Err(error) => {
             let budget = ctx.disclosure.clone();
+            let minimum = match error {
+                CoreError::BudgetTooSmall { minimum_bytes, .. } => minimum_bytes,
+                _ => MIN_DISCLOSURE_BUDGET_BYTES,
+            }
+            .max(MIN_DISCLOSURE_BUDGET_BYTES);
             let fallback = json!({
                 "error": {
                     "kind": "budget_too_small",
                     "message": format!("response cannot fit in {} bytes", budget.effective_bytes),
-                    "hint": format!("Raise --budget-bytes to at least {MIN_DISCLOSURE_BUDGET_BYTES}."),
+                    "hint": format!("Raise --budget-bytes to at least {minimum}."),
                     "retryable": false
                 }
             });
-            println!(
-                "{}",
-                serde_json::to_string(&fallback).unwrap_or_else(|_| {
-                    "{\"error\":{\"kind\":\"json\",\"message\":\"failed to render error\",\"hint\":\"Report this bug.\",\"retryable\":false}}".to_string()
-                })
-            );
+            let fallback = serde_json::to_string(&fallback).unwrap_or_else(|_| {
+                "{\"error\":{\"kind\":\"json\",\"message\":\"failed to render error\",\"hint\":\"Report this bug.\",\"retryable\":false}}".to_string()
+            });
+            let _ = print_response(&fallback);
             ExitCode::FAILURE
         }
     }
+}
+
+/// An error that fits the budget. Errors quote the input that caused them, so a
+/// long one is cut: what went wrong matters more than the whole quote.
+fn render_error(error: &CoreError, pretty: bool, ctx: &InvocationContext) -> Result<String> {
+    let mut value = serde_json::to_value(error.envelope())?;
+    let mut rendered = render_budgeted_json(value.clone(), pretty, ctx);
+    for limit in [2_000, 400, 100] {
+        if rendered.is_ok() {
+            break;
+        }
+        for field in ["message", "hint"] {
+            if let Some(Value::String(text)) = value["error"].get_mut(field)
+                && let Some((cut, _)) = text.char_indices().nth(limit)
+            {
+                text.truncate(cut);
+                text.push_str("...");
+            }
+        }
+        rendered = render_budgeted_json(value.clone(), pretty, ctx);
+    }
+    rendered
 }
 
 fn render_budgeted_json(mut value: Value, pretty: bool, ctx: &InvocationContext) -> Result<String> {
@@ -1377,12 +1472,14 @@ mod capture_lifecycle_tests {
             bytes: vec![b'x'; 64],
             total_bytes: 100,
             truncated: true,
+            gap: None,
         };
         let stderr = RunCapture {
             stream: "stderr",
             bytes: Vec::new(),
             total_bytes: 0,
             truncated: false,
+            gap: None,
         };
         let (availability, capture) = run_capture_completeness(
             &stdout,
@@ -1627,9 +1724,11 @@ mod capture_lifecycle_tests {
             ttl_seconds: Some(60),
             expires_at: None,
             age_seconds: Some(59),
+            refresh_after_seconds: None,
         };
         let expired = CacheInfo {
             age_seconds: Some(60),
+            refresh_after_seconds: None,
             ..fresh.clone()
         };
 

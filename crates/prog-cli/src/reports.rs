@@ -211,7 +211,38 @@ pub(crate) struct RunCapture {
     pub(crate) stream: &'static str,
     pub(crate) bytes: Vec<u8>,
     pub(crate) total_bytes: usize,
+    /// Bytes are missing from `bytes`: beyond the limit, or because of `gap`.
     pub(crate) truncated: bool,
+    /// Why bytes may be missing when no limit was reached.
+    pub(crate) gap: Option<CaptureGap>,
+}
+
+impl RunCapture {
+    pub(crate) fn lose(&mut self, gap: CaptureGap) {
+        self.truncated = true;
+        self.gap = Some(gap);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureGap {
+    DownstreamClosed,
+    BackgroundProcess,
+    ReadError,
+}
+
+impl CaptureGap {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::DownstreamClosed => {
+                "its reader stopped early (for example `| head`), so the command may not have finished writing"
+            }
+            Self::BackgroundProcess => {
+                "a background process still held it when the command exited; its later output was passed on but not recorded"
+            }
+            Self::ReadError => "reading it failed",
+        }
+    }
 }
 
 pub(crate) struct RunChunk {

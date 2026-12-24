@@ -1,0 +1,86 @@
+{
+ "byte_count": 443,
+ "counts": {
+  "passed": 2,
+  "failed": 0,
+  "errors": 0,
+  "skipped": 1,
+  "incomplete": 0
+ },
+ "format": "junit_xml",
+ "head": [
+  "<?xml version=\"1.0\"?>",
+  "<testsuites tests=\"3\" failures=\"0\" errors=\"0\">",
+  "<testsuite name=\"s\" tests=\"3\" failures=\"0\" errors=\"0\" skipped=\"1\">",
+  "<testcase name=\"reports_error_when_login_failed\" classname=\"tests.failure\" time=\"0.1\"/>",
+  "<testcase name=\"error\" classname=\"t\"><system-out>expected failure path: error: handled</system-out></testcase>",
+  "<testcase name=\"later\" classname=\"t\"><skipped message=\"failed on CI\"/></testcase>",
+  "</testsuite></testsuites>"
+ ],
+ "line_count": 7,
+ "lines": [
+  {
+   "number": 1,
+   "text": "<?xml version=\"1.0\"?>"
+  },
+  {
+   "number": 2,
+   "text": "<testsuites tests=\"3\" failures=\"0\" errors=\"0\">"
+  },
+  {
+   "number": 3,
+   "text": "<testsuite name=\"s\" tests=\"3\" failures=\"0\" errors=\"0\" skipped=\"1\">"
+  },
+  {
+   "number": 4,
+   "text": "<testcase name=\"reports_error_when_login_failed\" classname=\"tests.failure\" time=\"0.1\"/>"
+  },
+  {
+   "number": 5,
+   "text": "<testcase name=\"error\" classname=\"t\"><system-out>expected failure path: error: handled</system-out></testcase>"
+  },
+  {
+   "number": 6,
+   "text": "<testcase name=\"later\" classname=\"t\"><skipped message=\"failed on CI\"/></testcase>"
+  },
+  {
+   "number": 7,
+   "text": "</testsuite></testsuites>"
+  }
+ ],
+ "tail": [],
+ "testcase_count": 3,
+ "testcases": [
+  {
+   "name": "reports_error_when_login_failed",
+   "classname": "tests.failure",
+   "time": "0.1",
+   "status": "passed",
+   "failure": null,
+   "error": null,
+   "line_start": 4,
+   "line_end": 4
+  },
+  {
+   "name": "error",
+   "classname": "t",
+   "time": null,
+   "status": "passed",
+   "failure": null,
+   "error": null,
+   "line_start": 5,
+   "line_end": 5
+  },
+  {
+   "name": "later",
+   "classname": "t",
+   "time": null,
+   "status": "skipped",
+   "failure": null,
+   "error": null,
+   "line_start": 6,
+   "line_end": 6
+  }
+ ],
+ "utf8_valid": true
+}

@@ -1,9 +1,15 @@
+mod exempt;
+mod scan;
+
 use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use self::{
+    exempt::names_a_location,
+    scan::{Layer, SecretNames, TEXT_MARKER, TextSecretRange, VALUE_MARKER, secret_ranges},
+};
 use crate::{CoreError, Extra, Result, VerificationObligation, VerificationOperation};
 
 /// Protect descriptive metadata, and reject sensitive identity/operation data
@@ -131,9 +137,10 @@ pub struct RedactionPolicy {
     #[serde(default)]
     pub allowlist: Vec<String>,
     /// When true (default), string values are scanned for high-confidence
-    /// embedded secret shapes (Bearer tokens, PEM blocks, JWTs, sensitive URL
-    /// query params, `name=secret` / `name:secret` pairs), so a secret living
-    /// under a benign key is still redacted before persistence.
+    /// embedded secret shapes (vendor tokens, Bearer and Basic credentials, PEM
+    /// blocks, JWTs, URL passwords, `name=secret` / `name: secret` pairs), so a
+    /// secret living under a benign key is still redacted before persistence.
+    /// Only the secret is replaced; the text around it stays.
     #[serde(default = "default_true")]
     pub scan_values: bool,
     /// When true, low-confidence value-secret shapes (ambiguous long
@@ -241,9 +248,11 @@ impl RedactionPolicy {
         let mut redacted_paths = Vec::new();
         let mut low_confidence_paths = Vec::new();
         let mut report = ValueScanReport::ZERO;
+        let names = self.secret_names();
         let value = self.apply_persistence_at(
             value,
             "",
+            &names,
             &mut redacted_paths,
             &mut low_confidence_paths,
             &mut report,
@@ -301,81 +310,238 @@ impl RedactionPolicy {
         }
     }
 
+    /// Redact credentials in free text with this policy's names. Returns the
+    /// text and the number of redactions, counting markers that were already
+    /// there. Idempotent.
+    pub fn redact_text(&self, input: &str) -> (String, usize) {
+        redact_text_with(&self.secret_names(), input)
+    }
+
+    /// [`redact_sensitive_text_fragments`] with this policy's names.
+    pub fn redact_text_fragments(&self, fragments: &[&str]) -> (Vec<String>, usize) {
+        redact_fragments_with(&self.secret_names(), fragments)
+    }
+
+    /// Redact a complete text and return exactly one entry per
+    /// [`str::lines`] line, so line numbers keep pointing at the source.
+    ///
+    /// Use this instead of redacting line by line: a PEM body, a YAML block,
+    /// or a value on the line after its name is only recognizable with the
+    /// whole text in view. A secret spanning several lines leaves one marker
+    /// on each of them.
+    pub fn redact_text_lines(&self, input: &str) -> (Vec<String>, usize) {
+        let lines: Vec<&str> = input.lines().collect();
+        // Keep the separators as fragments of their own, so a marker never
+        // swallows a line break.
+        let mut fragments = Vec::with_capacity(lines.len() * 2);
+        let mut offset = 0;
+        for line in &lines {
+            fragments.push(*line);
+            let end = offset + line.len();
+            let rest = &input[end..];
+            let separator = if rest.starts_with("\r\n") {
+                2
+            } else {
+                rest.len().min(1)
+            };
+            fragments.push(&rest[..separator]);
+            offset = end + separator;
+        }
+        let (redacted, count) = self.redact_text_fragments(&fragments);
+        (redacted.into_iter().step_by(2).collect(), count)
+    }
+
+    /// Redact credentials in a command's argument vector, keeping its length.
+    /// The value of a sensitive flag (`--token …`, `--token=…`) becomes
+    /// `[REDACTED:run_arg_secret]`; every other argument is redacted as text.
+    pub fn redact_argv(&self, argv: &[String]) -> Vec<String> {
+        const MARKER: &str = "[REDACTED:run_arg_secret]";
+        let names = self.secret_names();
+        let program = argv.first().map_or("", |program| {
+            program.rsplit(['/', '\\']).next().unwrap_or(program)
+        });
+        let mut previous = "";
+        let mut redact_next = false;
+        argv.iter()
+            .map(|arg| {
+                let flag = std::mem::replace(&mut previous, arg);
+                if std::mem::take(&mut redact_next) {
+                    return MARKER.to_string();
+                }
+                if arg.starts_with('-')
+                    && !arg.contains(['=', ':'])
+                    && names.is_sensitive(arg)
+                    && !names_a_location(arg)
+                {
+                    redact_next = true;
+                    return arg.clone();
+                }
+                if let Some((at, _)) = arg.char_indices().find(|(_, ch)| matches!(ch, '=' | ':')) {
+                    let (name, value) = (&arg[..at], &arg[at + 1..]);
+                    // `session::case` is a path and `token==x` a comparison.
+                    if !value.is_empty()
+                        && !value.starts_with(['=', ':'])
+                        && !name.contains(['/', '?', '&', ' ', '\n'])
+                        && names.is_sensitive(name)
+                        && !(name.starts_with('-') && names_a_location(name))
+                    {
+                        return format!("{name}{}{MARKER}", &arg[at..=at]);
+                    }
+                }
+                if matches!(flag, "-u" | "-U" | "--user" | "--proxy-user")
+                    && let Some((user, password)) = arg.split_once(':')
+                    && scan::is_user_password(program, user, password)
+                {
+                    return format!("{user}:{MARKER}");
+                }
+                redact_text_with(&names, arg).0
+            })
+            .collect()
+    }
+
+    /// Names that mark a neighboring value as secret inside text: the built-in
+    /// keywords plus every configured persistence name, minus the allowlist.
+    /// A profile that replaces the field keywords does not switch off the
+    /// built-in names inside strings.
+    fn secret_names(&self) -> SecretNames {
+        let is_default = |name: &String| {
+            DEFAULT_SECRET_FIELDS
+                .iter()
+                .any(|field| normalize_field(field) == *name)
+        };
+        SecretNames {
+            defaults: DEFAULT_SECRET_FIELDS
+                .iter()
+                .map(|field| normalize_field(field))
+                .collect(),
+            extra: self
+                .rules
+                .iter()
+                .filter(|rule| rule.class == RedactionClass::Persistence)
+                .flat_map(|rule| &rule.field_names)
+                .map(|name| normalize_field(name))
+                .filter(|name| !name.is_empty() && !is_default(name))
+                .collect(),
+            allowlist: self
+                .allowlist
+                .iter()
+                .map(|name| normalize_field(name))
+                .collect(),
+        }
+    }
+
     fn apply_persistence_at(
         &self,
         value: &Value,
         path: &str,
+        names: &SecretNames,
         redacted_paths: &mut Vec<String>,
         low_confidence_paths: &mut Vec<String>,
         report: &mut ValueScanReport,
     ) -> Value {
         match value {
-            Value::Array(items) => Value::Array(
-                items
+            Value::Array(items) => {
+                let key_lines = if self.scan_values {
+                    scan::pem_items(items)
+                } else {
+                    Vec::new()
+                };
+                let items = items
                     .iter()
                     .enumerate()
                     .map(|(index, item)| {
+                        let item_path = push_path(path, &index.to_string());
+                        // `["--token", "…"]`: an argument vector as data.
+                        if key_lines.binary_search(&index).is_ok()
+                            || self.scan_values
+                                && index > 0
+                                && is_flag_value(&items[index - 1], item, names)
+                        {
+                            redacted_paths.push(item_path);
+                            report.high_confidence_redactions += 1;
+                            return Value::String(VALUE_MARKER.to_string());
+                        }
                         self.apply_persistence_at(
                             item,
-                            &push_path(path, &index.to_string()),
+                            &item_path,
+                            names,
                             redacted_paths,
                             low_confidence_paths,
                             report,
                         )
                     })
-                    .collect(),
-            ),
+                    .collect();
+                Value::Array(items)
+            }
             Value::Object(map) => {
                 let mut output = Map::new();
+                let holds_named_secret = self.scan_values && is_named_secret_entry(map, names);
                 for (key, child) in map {
-                    let child_path = push_path(path, key);
-                    if let Some(rule) = self.persistence_rule_for_field(key) {
-                        redacted_paths.push(child_path);
-                        output.insert(
-                            key.clone(),
-                            Value::String(format!("[REDACTED:{}]", rule.name)),
-                        );
+                    // A map keyed by a credential (`{"ghp_…": 1}`) leaks it
+                    // through the key, and through any reported path.
+                    let (key, key_is_secret) = if self.scan_values {
+                        redact_object_key(key, names, &output)
                     } else {
-                        output.insert(
-                            key.clone(),
-                            self.apply_persistence_at(
-                                child,
-                                &child_path,
-                                redacted_paths,
-                                low_confidence_paths,
-                                report,
-                            ),
-                        );
+                        (key.clone(), false)
+                    };
+                    let child_path = push_path(path, &key);
+                    if key_is_secret {
+                        redacted_paths.push(child_path.clone());
+                        report.high_confidence_redactions += 1;
                     }
+                    let redacted = if let Some(rule) = self.persistence_rule_for_field(&key) {
+                        redacted_paths.push(child_path);
+                        Value::String(format!("[REDACTED:{}]", rule.name))
+                    } else if holds_named_secret && key == "value"
+                        || self.scan_values && is_named_storage_key(&key, child)
+                    {
+                        redacted_paths.push(child_path);
+                        report.high_confidence_redactions += 1;
+                        Value::String(VALUE_MARKER.to_string())
+                    } else {
+                        self.apply_persistence_at(
+                            child,
+                            &child_path,
+                            names,
+                            redacted_paths,
+                            low_confidence_paths,
+                            report,
+                        )
+                    };
+                    output.insert(key, redacted);
                 }
                 Value::Object(output)
             }
-            Value::String(text) if self.scan_values => match classify_value_secret(text) {
-                ValueSecretClass::High => {
+            Value::String(text) if self.scan_values => {
+                let (redacted, found) = redact_value_string(text, names);
+                if found > 0 {
                     redacted_paths.push(path.to_string());
-                    report.high_confidence_redactions += 1;
-                    Value::String("[REDACTED:value_secret]".to_string())
+                    report.high_confidence_redactions =
+                        report.high_confidence_redactions.saturating_add(found);
                 }
-                ValueSecretClass::Low => {
-                    report.low_confidence_observations += 1;
-                    low_confidence_paths.push(path.to_string());
-                    if self.redact_low_confidence_values {
+                if !contains_ambiguous_long_blob(&redacted) {
+                    return Value::String(redacted);
+                }
+                report.low_confidence_observations += 1;
+                low_confidence_paths.push(path.to_string());
+                if self.redact_low_confidence_values {
+                    if found == 0 {
                         redacted_paths.push(path.to_string());
-                        Value::String("[REDACTED:value_secret_low_confidence]".to_string())
-                    } else {
-                        // Preserve verbatim: only observed, never silently mutated
-                        // without the explicit `redact_low_confidence_values` flag.
-                        Value::String(text.clone())
                     }
+                    Value::String("[REDACTED:value_secret_low_confidence]".to_string())
+                } else {
+                    // Preserve verbatim: only observed, never silently mutated
+                    // without the explicit `redact_low_confidence_values` flag.
+                    Value::String(redacted)
                 }
-                ValueSecretClass::None => Value::String(text.clone()),
-            },
+            }
             scalar => scalar.clone(),
         }
     }
 
     fn persistence_rule_for_field(&self, field: &str) -> Option<&RedactionRule> {
-        let normalized = normalize_field(field);
+        // The marker's own words ("secret") must not make a redacted key match.
+        let normalized = normalize_field(&scan::strip_markers(field));
         if self.is_allowlisted(&normalized) {
             return None;
         }
@@ -398,6 +564,7 @@ impl RedactionPolicy {
 const DEFAULT_SECRET_FIELDS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "api_key",
@@ -467,20 +634,90 @@ pub fn is_sensitive_name(name: &str) -> bool {
         .any(|keyword| field_matches_keyword(&normalized, keyword))
 }
 
+/// Redact credentials in free text using the built-in names. Prefer
+/// [`RedactionPolicy::redact_text`] where a configured policy is available.
 pub fn redact_sensitive_text(input: &str) -> (String, usize) {
-    let (mut fragments, redactions) = redact_sensitive_text_fragments(&[input]);
-    (fragments.remove(0), redactions)
+    redact_text_with(&DEFAULT_NAMES, input)
 }
 
 /// Redact fragments of one logical stream using the whole stream as context.
 /// A secret crossing fragment boundaries is replaced with an explicit marker
 /// in each affected fragment. Benign bytes and fragment order are preserved.
 pub fn redact_sensitive_text_fragments(fragments: &[&str]) -> (Vec<String>, usize) {
-    let input = fragments.concat();
-    let ranges = sensitive_text_ranges(&input);
+    redact_fragments_with(&DEFAULT_NAMES, fragments)
+}
+
+static DEFAULT_NAMES: LazyLock<SecretNames> =
+    LazyLock::new(|| RedactionPolicy::default().secret_names());
+
+fn redact_text_with(names: &SecretNames, input: &str) -> (String, usize) {
+    let (mut fragments, redactions) = redact_fragments_with(names, &[input]);
+    (fragments.remove(0), redactions)
+}
+
+fn redact_fragments_with(names: &SecretNames, fragments: &[&str]) -> (Vec<String>, usize) {
+    let (redacted, found, evidence) =
+        redact_until_stable(names, Layer::Text, TEXT_MARKER, fragments);
+    (redacted, found + evidence)
+}
+
+/// More rounds than any real text needs.
+const MAX_ROUNDS: usize = 8;
+
+/// Redact, then scan the result again until nothing new is found. Replacing a
+/// secret changes the text around it, so a second scan can see a pair the
+/// first one could not. Stopping only at a fixed point makes redaction
+/// idempotent (I4) by construction. Every round removes unredacted bytes, so
+/// this ends; text without a secret is scanned once, and other text twice.
+///
+/// Text built so that each round uncovers one more secret would take a round
+/// per secret. After [`MAX_ROUNDS`] everything from the first new one is
+/// redacted at once.
+///
+/// Returns the fragments, the number of secrets replaced, and the number of
+/// markers that were already present.
+fn redact_until_stable(
+    names: &SecretNames,
+    layer: Layer,
+    marker: &str,
+    fragments: &[&str],
+) -> (Vec<String>, usize, usize) {
+    let mut input = fragments.concat();
+    let mut ranges = secret_ranges(&input, names, layer);
+    let evidence = ranges.iter().filter(|range| range.evidence).count();
+    let mut redacted: Vec<String> = fragments.iter().map(ToString::to_string).collect();
+    let mut found = 0;
+    for round in 1.. {
+        let new = ranges.iter().filter(|range| !range.evidence).count();
+        if new == 0 {
+            break;
+        }
+        if round > MAX_ROUNDS
+            && let Some(first) = ranges.iter().position(|range| !range.evidence)
+        {
+            ranges.truncate(first + 1);
+            ranges[first].value_end = input.len();
+        }
+        found += new;
+        let borrowed: Vec<&str> = redacted.iter().map(String::as_str).collect();
+        redacted = replace_ranges(&input, &borrowed, &ranges, marker);
+        input = redacted.concat();
+        ranges = secret_ranges(&input, names, layer);
+    }
+    (redacted, found, evidence)
+}
+
+/// Replace `ranges` of `input` with `marker`, fragment by fragment. `input` is
+/// the concatenation of `fragments`.
+fn replace_ranges(
+    input: &str,
+    fragments: &[&str],
+    ranges: &[TextSecretRange],
+    marker: &str,
+) -> Vec<String> {
     let mut offset = 0;
     let mut next_range = 0;
-    let output = fragments
+    fragments
         .iter()
         .map(|fragment| {
             if fragment.is_empty() {
@@ -502,12 +739,16 @@ pub fn redact_sensitive_text_fragments(fragments: &[&str]) -> (Vec<String>, usiz
                 let value_start = range.value_start.max(start);
                 let value_end = range.value_end.min(end);
                 output.push_str(&input[cursor..value_start]);
-                if range.wrap_marker && range.value_start >= start {
-                    output.push('"');
-                }
-                output.push_str("[REDACTED:observed_text_secret]");
-                if range.wrap_marker && range.value_end <= end {
-                    output.push('"');
+                if range.evidence {
+                    output.push_str(&input[value_start..value_end]);
+                } else {
+                    if range.wrap_marker && range.value_start >= start {
+                        output.push('"');
+                    }
+                    output.push_str(marker);
+                    if range.wrap_marker && range.value_end <= end {
+                        output.push('"');
+                    }
                 }
                 cursor = value_end;
                 if range.value_end > end {
@@ -518,393 +759,66 @@ pub fn redact_sensitive_text_fragments(fragments: &[&str]) -> (Vec<String>, usiz
             output.push_str(&input[cursor..end]);
             output
         })
-        .collect();
-    (output, ranges.len())
+        .collect()
 }
 
-fn sensitive_text_ranges(input: &str) -> Vec<TextSecretRange> {
-    merge_text_ranges(
-        name_value_text_ranges(input)
-            .into_iter()
-            .chain(vendor_token_ranges(input))
-            .collect(),
-    )
+/// Redact the credentials inside one JSON string and count them.
+fn redact_value_string(text: &str, names: &SecretNames) -> (String, u32) {
+    let (mut redacted, found, _) = redact_until_stable(names, Layer::Value, VALUE_MARKER, &[text]);
+    (redacted.remove(0), u32::try_from(found).unwrap_or(u32::MAX))
 }
 
-/// Sort and coalesce overlapping ranges so fragment redaction can walk them
-/// once, in order.
-fn merge_text_ranges(mut ranges: Vec<TextSecretRange>) -> Vec<TextSecretRange> {
-    ranges.sort_by_key(|range| (range.value_start, range.value_end));
-    let mut merged: Vec<TextSecretRange> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.value_start < last.value_end => {
-                last.value_end = last.value_end.max(range.value_end);
-            }
-            _ => merged.push(range),
-        }
+/// Redact credentials in an object key, keeping keys distinct.
+fn redact_object_key(key: &str, names: &SecretNames, taken: &Map<String, Value>) -> (String, bool) {
+    let (redacted, found) = redact_value_string(key, names);
+    if found == 0 {
+        return (redacted, false);
     }
-    merged
-}
-
-/// Prefix-anchored credential formats issued by common vendors. They are
-/// recognized on their own, without a `name=value` context, because tools
-/// print them in free text (`git push using ghp_…`, `key=sk_live_…`).
-static VENDOR_TOKEN_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        // GitHub personal, OAuth, user-to-server, server-to-server, refresh.
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b",
-        // AWS access key ids.
-        r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b",
-        // Anthropic API and admin keys.
-        r"\bsk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_-]{20,}",
-        // OpenAI project/service/admin keys and the legacy marker form.
-        r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
-        r"\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b",
-        // Slack bot, user, app, refresh, and configuration tokens.
-        r"\bxox[abposr]-[A-Za-z0-9-]{10,}",
-        // Stripe secret and restricted keys.
-        r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}",
-        // GitLab personal access tokens.
-        r"\bglpat-[A-Za-z0-9_-]{20,}",
-        // npm access tokens.
-        r"\bnpm_[A-Za-z0-9]{36}\b",
-        // Google API keys.
-        r"\bAIza[0-9A-Za-z_-]{35}",
-        // Hugging Face access tokens.
-        r"\bhf_[A-Za-z0-9]{34,}",
-        // SendGrid API keys.
-        r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}",
-    ]
-    .iter()
-    .map(|pattern| Regex::new(pattern).expect("vendor token pattern compiles"))
-    .collect()
-});
-
-/// AWS secret access keys have no prefix. Only a 40-character base64 run that
-/// follows AWS context on the same line qualifies, and it must mix upper- and
-/// lowercase letters so lowercase hex digests (for example Git object ids)
-/// are not mistaken for secrets.
-static AWS_SECRET_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i:aws|akia|asia)[^\n]{0,100}?(?:^|[^A-Za-z0-9/+=])([A-Za-z0-9/+]{40})(?:[^A-Za-z0-9/+=]|$)")
-        .expect("AWS secret context pattern compiles")
-});
-
-fn vendor_token_ranges(input: &str) -> Vec<TextSecretRange> {
-    let mut ranges = Vec::new();
-    for pattern in VENDOR_TOKEN_PATTERNS.iter() {
-        ranges.extend(pattern.find_iter(input).map(|found| TextSecretRange {
-            value_start: found.start(),
-            value_end: found.end(),
-            wrap_marker: false,
-        }));
+    let mut unique = redacted.clone();
+    let mut copy = 2;
+    while taken.contains_key(&unique) {
+        unique = format!("{redacted}#{copy}");
+        copy += 1;
     }
-    let mut search = 0;
-    while let Some(captures) = AWS_SECRET_CONTEXT.captures_at(input, search) {
-        let (Some(whole), Some(secret)) = (captures.get(0), captures.get(1)) else {
-            break;
-        };
-        let candidate = secret.as_str();
-        if candidate.bytes().any(|byte| byte.is_ascii_uppercase())
-            && candidate.bytes().any(|byte| byte.is_ascii_lowercase())
-        {
-            ranges.push(TextSecretRange {
-                value_start: secret.start(),
-                value_end: secret.end(),
-                wrap_marker: false,
-            });
-        }
-        search = secret.end().max(whole.start() + 1);
-    }
-    ranges
+    (unique, true)
 }
 
-fn contains_vendor_token(text: &str) -> bool {
-    !vendor_token_ranges(text).is_empty()
-}
-
-fn name_value_text_ranges(input: &str) -> Vec<TextSecretRange> {
-    let mut search = 0usize;
-    let mut ranges = Vec::new();
-    // Count existing sensitive-value markers as redaction evidence as well.
-    // A capture of an already-redacted log must not regain absence-proof rights.
-    let mut quoted = next_quoted_sensitive_value(input, search, true);
-
-    while let Some(range) = next_sensitive_text_value(input, search, quoted) {
-        ranges.push(range);
-        search = range.value_end;
-        if input
-            .as_bytes()
-            .get(search)
-            .is_some_and(|ch| matches!(ch, b'"' | b'\''))
-        {
-            search += 1;
-        }
-        if quoted.is_some_and(|quoted| quoted.value_start < search) {
-            quoted = next_quoted_sensitive_value(input, search, true);
-        }
-    }
-    ranges
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TextSecretRange {
-    value_start: usize,
-    value_end: usize,
-    wrap_marker: bool,
-}
-
-fn next_sensitive_text_value(
-    input: &str,
-    search: usize,
-    quoted: Option<TextSecretRange>,
-) -> Option<TextSecretRange> {
-    let mut index = search.min(input.len());
-    while index < input.len() {
-        if quoted.is_some_and(|range| index >= range.value_start) {
-            return quoted;
-        }
-        let (key_start, ch) = next_char(input, index)?;
-        index = key_start + ch.len_utf8();
-        if !is_text_key_char(ch) || previous_char(input, key_start).is_some_and(is_text_key_char) {
-            continue;
-        }
-
-        let key_end = consume_while(input, index, is_text_key_char);
-        let key = &input[key_start..key_end];
-        if !is_sensitive_text_key(key) {
-            index = key_end;
-            continue;
-        }
-
-        let (separator, after_separator) = match text_secret_separator(input, key, key_end) {
-            Some(separator) => separator,
-            None => {
-                index = key_end;
-                continue;
-            }
-        };
-        let value_start = skip_horizontal_whitespace(input, after_separator);
-        if value_start >= input.len() || matches!(input.as_bytes()[value_start], b'\n' | b'\r') {
-            index = key_end;
-            continue;
-        }
-        let range = if matches!(input.as_bytes()[value_start], b'"' | b'\'') {
-            quoted_value_range(input, value_start)
-        } else if redacts_to_line_end(key, separator) {
-            TextSecretRange {
-                value_start,
-                value_end: line_end(input, value_start),
-                wrap_marker: false,
-            }
-        } else {
-            TextSecretRange {
-                value_start,
-                value_end: token_end(input, value_start),
-                wrap_marker: false,
-            }
-        };
-        if range.value_end > range.value_start {
-            return Some(range);
-        }
-        index = range.value_end.max(key_end);
-    }
-    quoted
-}
-
-/// Scan quoted name/value pairs without reparsing or reserializing the log.
-/// Quote scanning is linear; JSON key escapes are decoded only for matching.
-/// Value ranges retain their original quotes and surrounding bytes.
-/// An incomplete quoted value is redacted through the end of the capture.
-fn next_quoted_sensitive_value(
-    input: &str,
-    search: usize,
-    include_markers: bool,
-) -> Option<TextSecretRange> {
-    let mut index = search;
-    while let Some((start, ch)) = next_char(input, index) {
-        index = start + ch.len_utf8();
-        if !matches!(ch, '"' | '\'') {
-            continue;
-        }
-        if input[..start]
+/// True when `item` is the value of a preceding sensitive `--flag`.
+fn is_flag_value(previous: &Value, item: &Value, names: &SecretNames) -> bool {
+    let (Some(flag), Some(value)) = (previous.as_str(), item.as_str()) else {
+        return false;
+    };
+    flag.starts_with('-')
+        && flag
             .bytes()
-            .rev()
-            .take_while(|&byte| byte == b'\\')
-            .count()
-            % 2
-            == 1
-        {
-            continue;
-        }
-        let Some(end) = quoted_token_end(input, start) else {
-            continue;
-        };
-        index = end;
-        let separator = consume_while(input, end, |ch| ch.is_ascii_whitespace());
-        if !input
-            .as_bytes()
-            .get(separator)
-            .is_some_and(|ch| matches!(ch, b':' | b'='))
-        {
-            // Quotes in a log prefix are not necessarily string boundaries.
-            // Reconsider the closing quote as a possible key opener; escaped
-            // quotes are skipped above, so each interval is scanned at most
-            // twice for each quote kind.
-            index = start + 1;
-            continue;
-        }
-        let key = if ch == '"' {
-            match serde_json::from_str::<String>(&input[start..end]) {
-                Ok(key) => key,
-                Err(_) => continue,
-            }
-        } else {
-            input[start + 1..end - 1].to_string()
-        };
-        if !is_sensitive_text_key(&key) {
-            continue;
-        }
-        let value_start = consume_while(input, separator + 1, |ch| ch.is_ascii_whitespace());
-        let Some(first) = input.as_bytes().get(value_start) else {
-            break;
-        };
-        let range = if matches!(first, b'"' | b'\'') {
-            quoted_value_range(input, value_start)
-        } else {
-            // Consume a complete JSON value, including nested containers. On
-            // malformed/truncated input the boundary is unknown, so redact
-            // the remaining capture rather than leave a possible secret tail.
-            let mut values = serde_json::Deserializer::from_str(&input[value_start..])
-                .into_iter::<serde::de::IgnoredAny>();
-            let value_end = if values.next().is_some_and(|value| value.is_ok()) {
-                value_start + values.byte_offset()
-            } else {
-                input.len()
-            };
-            TextSecretRange {
-                value_start,
-                value_end,
-                wrap_marker: true,
-            }
-        };
-        if range.value_end > range.value_start
-            && (include_markers
-                || !is_text_redaction_marker(&input[range.value_start..range.value_end]))
-        {
-            return Some(range);
-        }
-        index = range.value_end;
-        // A closing value quote must not be mistaken for the next key's opener.
-        if matches!(first, b'"' | b'\'') && index < input.len() {
-            index += 1;
-        }
-    }
-    None
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && names.is_sensitive(flag)
+        && !scan::is_next_option(value)
+        && !value.is_empty()
+        && !value.starts_with("[REDACTED")
 }
 
-fn quoted_value_range(input: &str, start: usize) -> TextSecretRange {
-    TextSecretRange {
-        value_start: start + 1,
-        value_end: quoted_token_end(input, start).map_or(input.len(), |end| end - 1),
-        wrap_marker: false,
-    }
+/// True for `{"name": "DB_PASSWORD", "value": "…"}` with an unredacted value.
+fn is_named_secret_entry(map: &Map<String, Value>, names: &SecretNames) -> bool {
+    let name = map.get("name").or_else(|| map.get("key"));
+    let value = map.get("value").and_then(Value::as_str);
+    name.and_then(Value::as_str).is_some_and(|name| {
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            && names.is_sensitive(name)
+    }) && value.is_some_and(|value| !value.is_empty() && !value.starts_with("[REDACTED"))
 }
 
-/// End byte offset including the closing quote, with backslash escapes honored.
-fn quoted_token_end(input: &str, start: usize) -> Option<usize> {
-    let quote = input.as_bytes()[start];
-    let mut index = start + 1;
-    while index < input.len() {
-        match input.as_bytes()[index] {
-            b'\\' => index += 2,
-            ch if ch == quote => return Some(index + 1),
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-fn is_text_redaction_marker(text: &str) -> bool {
-    matches!(
-        text,
-        "[REDACTED:observed_text_secret]"
-            | "[REDACTED:value_secret]"
-            | "[REDACTED:value_secret_low_confidence]"
-            | "[REDACTED:secret_field]"
-    )
-}
-
-fn text_secret_separator(input: &str, key: &str, key_end: usize) -> Option<(char, usize)> {
-    let after_spaces = skip_horizontal_whitespace(input, key_end);
-    let (separator_index, separator) = next_char(input, after_spaces)?;
-    match separator {
-        '=' | ':' => Some((separator, separator_index + separator.len_utf8())),
-        ch if key.starts_with('-') && after_spaces > key_end && !matches!(ch, '\n' | '\r') => {
-            Some((' ', after_spaces))
-        }
-        _ => None,
-    }
-}
-
-fn is_sensitive_text_key(key: &str) -> bool {
-    let normalized = normalize_field(key);
-    is_sensitive_name(key)
-        || matches!(
-            normalized.as_str(),
-            "setcookie" | "proxyauthorization" | "accesstoken" | "refreshtoken" | "sessionid"
-        )
-}
-
-fn redacts_to_line_end(key: &str, separator: char) -> bool {
-    let normalized = normalize_field(key);
-    separator == ':'
-        && (normalized.contains("authorization")
-            || normalized.contains("cookie")
-            || normalized == "bearer")
-}
-
-fn skip_horizontal_whitespace(input: &str, mut index: usize) -> usize {
-    while let Some((next, ch)) = next_char(input, index) {
-        if !matches!(ch, ' ' | '\t') {
-            break;
-        }
-        index = next + ch.len_utf8();
-    }
-    index
-}
-
-fn consume_while(input: &str, mut index: usize, predicate: fn(char) -> bool) -> usize {
-    while let Some((next, ch)) = next_char(input, index) {
-        if !predicate(ch) {
-            break;
-        }
-        index = next + ch.len_utf8();
-    }
-    index
-}
-
-fn token_end(input: &str, start: usize) -> usize {
-    consume_while(input, start, |ch| !ch.is_whitespace())
-}
-
-fn line_end(input: &str, start: usize) -> usize {
-    consume_while(input, start, |ch| !matches!(ch, '\n' | '\r'))
-}
-
-fn is_text_key_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
-}
-
-fn next_char(input: &str, index: usize) -> Option<(usize, char)> {
-    input[index..]
-        .char_indices()
-        .next()
-        .map(|(offset, ch)| (index + offset, ch))
-}
-
-fn previous_char(input: &str, index: usize) -> Option<char> {
-    input[..index].chars().next_back()
+/// Azure names a storage credential `accountKey`, which is also a common name
+/// for a plain identifier. Only base64 key material counts.
+fn is_named_storage_key(key: &str, value: &Value) -> bool {
+    normalize_field(key).ends_with("accountkey")
+        && value.as_str().is_some_and(|text| {
+            text.len() >= 40
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        })
 }
 
 fn push_path(base: &str, segment: &str) -> String {
@@ -929,8 +843,8 @@ fn default_true() -> bool {
 /// observation metadata, but it is NOT a public JSON contract type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueScanReport {
-    /// Distinctive secret shapes redacted from string values (Bearer, PEM,
-    /// JWT, sensitive URL param, sensitive `name=secret` / `name:secret` pair).
+    /// Credentials redacted from string values and object keys. One string
+    /// can hold several.
     pub high_confidence_redactions: u32,
     /// Ambiguous long base64/JWT-like blobs observed. Redacted only when
     /// `redact_low_confidence_values` is set; otherwise preserved verbatim.
@@ -964,126 +878,11 @@ pub struct RedactionDetail {
     pub value_scan: ValueScanReport,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValueSecretClass {
-    /// Distinctive secret shape. Always redacted.
-    High,
-    /// Ambiguous long blob. Observed-and-flagged; redacted only when
-    /// `redact_low_confidence_values` is set.
-    Low,
-    /// No secret shape detected.
-    None,
-}
-
-/// Classify a string value's embedded-secret content. High-confidence shapes
-/// (Bearer, PEM, JWT, sensitive URL param, sensitive name=secret/name:secret
-/// pair) are always redacted; a long ambiguous blob is low-confidence and, by
-/// default, only flagged. Hand-rolled (no regex) so this module stays
-/// dependency-free for Kani.
-pub(crate) fn classify_value_secret(text: &str) -> ValueSecretClass {
-    if contains_bearer_token(text)
-        || contains_vendor_token(text)
-        || contains_pem_block(text)
-        || contains_jwt(text)
-        || contains_sensitive_url_param(text)
-        || next_quoted_sensitive_value(text, 0, false).is_some()
-        || contains_sensitive_name_value_pair(text)
-    {
-        ValueSecretClass::High
-    } else if contains_ambiguous_long_blob(text) {
-        ValueSecretClass::Low
-    } else {
-        ValueSecretClass::None
-    }
-}
-
-/// High-confidence: a token whose normalized form is a sensitive name
-/// ([`is_sensitive_name`]), followed by an `=` or `:` separator, followed by a
-/// value of length >= 8 that is not a bare path (no `/` in its first segment).
-/// Mirrors the `?`/`&`-anchored URL-parameter matcher but for free-form
-/// `name=secret` / `name: secret` pairs embedded in a value (e.g. a `command`
-/// value quoting `Authorization: Bearer …`, or a `config` blob
-/// `accessToken=…`). Reuses [`is_sensitive_name`] so this stays in lockstep
-/// with key-name matching.
-///
-/// Limitation (shared with [`contains_sensitive_url_param`]): [`is_sensitive_name`]
-/// checks the built-in default keyword set + allowlist, NOT a source's custom
-/// `RedactionConfig.extra_keywords`/`allowlist`. A name allowlisted via config is
-/// therefore still redacted when it appears inside a value string. Threading the
-/// policy allowlist into the value matchers is follow-on work.
-fn contains_sensitive_name_value_pair(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if !is_value_name_byte(bytes[index]) || index > 0 && is_value_name_byte(bytes[index - 1]) {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len() && is_value_name_byte(bytes[index]) {
-            index += 1;
-        }
-        // ASCII-only run => slicing on byte boundaries is char-safe.
-        let name = &text[start..index];
-        if !is_sensitive_name(name) {
-            continue;
-        }
-        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-            index += 1;
-        }
-        if index >= bytes.len() || !matches!(bytes[index], b'=' | b':') {
-            continue;
-        }
-        index += 1;
-        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-            index += 1;
-        }
-        let value_start = index;
-        while index < bytes.len()
-            && !matches!(
-                bytes[index],
-                b' ' | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b'"'
-                    | b'\''
-                    | b'<'
-                    | b'>'
-                    | b','
-                    | b'}'
-                    | b']'
-                    | b')'
-            )
-        {
-            index += 1;
-        }
-        // Idempotency: a value that is itself an already-redacted marker (e.g.
-        // a text-redacted `name=[REDACTED:observed_text_secret]`) is not a
-        // secret and must not be reclassified or re-redacted.
-        if text[value_start..].starts_with("[REDACTED") {
-            continue;
-        }
-        // Value must be at least 8 bytes and not look like a bare path.
-        if index < value_start + 8 {
-            continue;
-        }
-        if text.as_bytes()[value_start..index].contains(&b'/') {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-fn is_value_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-}
-
 /// Low-confidence: a contiguous run of >= 40 base64/JWT-like characters
 /// (`[A-Za-z0-9+/=_-]`) that is not itself a JWT. Genuinely ambiguous (could
 /// be a hash, an image payload, or a secret), so it is observed-and-flagged
-/// rather than silently redacted by default. Bearer/PEM/JWT shapes are caught
-/// as [`ValueSecretClass::High`] first, so they never reach here.
+/// rather than silently redacted by default. Recognizable credentials are
+/// already replaced when this runs.
 fn contains_ambiguous_long_blob(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0usize;
@@ -1097,10 +896,7 @@ fn contains_ambiguous_long_blob(text: &str) -> bool {
             index += 1;
         }
         if index - start >= 40 {
-            let run = &text[start..index];
-            if !contains_jwt(run) {
-                return true;
-            }
+            return true;
         }
     }
     false
@@ -1110,97 +906,32 @@ fn is_blob_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
 }
 
-fn contains_bearer_token(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    for pos in lower.match_indices("bearer ").map(|(index, _)| index) {
-        let rest = &lower[pos + "bearer ".len()..];
-        let token_len = rest
-            .bytes()
-            .take_while(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+' | b'=')
-            })
-            .count();
-        if token_len >= 16 {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_pem_block(text: &str) -> bool {
-    text.contains("-----BEGIN ")
-        && (text.contains("KEY-----")
-            || text.contains("CERTIFICATE-----")
-            || text.contains("PARAMS-----"))
-}
-
-fn contains_jwt(text: &str) -> bool {
-    for pos in text.match_indices("eyJ").map(|(index, _)| index) {
-        let rest = &text[pos..];
-        let Some(seg1_end) = rest.bytes().position(|byte| byte == b'.') else {
-            continue;
-        };
-        let after1 = &rest[seg1_end + 1..];
-        if !after1.starts_with("eyJ") {
-            continue;
-        }
-        let Some(seg2_end) = after1.bytes().position(|byte| byte == b'.') else {
-            continue;
-        };
-        let after2 = &after1[seg2_end + 1..];
-        let sig_len = after2
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'='))
-            .count();
-        if sig_len >= 8 {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_sensitive_url_param(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    for sep in *b"?&" {
-        for pos in lower
-            .bytes()
-            .enumerate()
-            .filter(|(_, byte)| *byte == sep)
-            .map(|(index, _)| index)
-        {
-            let rest = &lower[pos + 1..];
-            let Some(eq_pos) = rest.bytes().position(|byte| byte == b'=') else {
-                continue;
-            };
-            let name = &rest[..eq_pos];
-            if name.is_empty()
-                || name.len() > 64
-                || name
-                    .bytes()
-                    .any(|byte| matches!(byte, b'&' | b'?' | b'/' | b' ' | b'#'))
-            {
-                continue;
-            }
-            if !is_sensitive_name(name) {
-                continue;
-            }
-            let value = &rest[eq_pos + 1..];
-            let value_len = value
-                .bytes()
-                .take_while(|byte| !matches!(*byte, b'&' | b' ' | b'"' | b'\'' | b'<' | b'>'))
-                .count();
-            if value_len >= 8 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[derive(Debug, PartialEq)]
+    enum ValueSecretClass {
+        High,
+        Low,
+        None,
+    }
+
+    fn classify_value_secret(text: &str) -> ValueSecretClass {
+        let (redacted, found) = redact_value_string(text, &DEFAULT_NAMES);
+        if found > 0 {
+            ValueSecretClass::High
+        } else if contains_ambiguous_long_blob(&redacted) {
+            ValueSecretClass::Low
+        } else {
+            ValueSecretClass::None
+        }
+    }
+
+    fn contains_sensitive_name_value_pair(text: &str) -> bool {
+        redact_value_string(text, &DEFAULT_NAMES).1 > 0
+    }
 
     /// No vendor rule fires on this repository's own code, docs, fixtures,
     /// or lenses: real-world text full of hashes, ids, and base64 is not
@@ -1232,7 +963,7 @@ mod tests {
                 continue;
             };
             scanned_bytes += text.len();
-            if !vendor_token_ranges(&text).is_empty() {
+            if !scan::vendor_token_ranges(&text).is_empty() {
                 hits.push(file.display().to_string());
             }
         }
@@ -1361,7 +1092,10 @@ mod tests {
             detail.value["blob"],
             json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
         );
-        assert_eq!(detail.value["note"], json!("[REDACTED:value_secret]"));
+        assert_eq!(
+            detail.value["note"],
+            json!("accessToken=[REDACTED:value_secret]")
+        );
     }
 
     #[test]
@@ -1426,7 +1160,7 @@ mod tests {
         assert!(paths.contains(&"/password".to_string()));
         assert!(paths.contains(&"/note".to_string()));
         assert_eq!(redacted["password"], json!("[REDACTED:secret_field]"));
-        assert_eq!(redacted["note"], json!("[REDACTED:value_secret]"));
+        assert_eq!(redacted["note"], json!("password: [REDACTED:value_secret]"));
     }
 
     #[test]

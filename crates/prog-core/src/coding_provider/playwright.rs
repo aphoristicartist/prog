@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::js_test::strip_ansi;
 use super::verification::Completion;
 use super::{
-    CodingProviderResult, InputLine, MAX_PROVIDER_ITEMS, NormalizedTest, bounded_text,
+    CodingProviderResult, InputLine, MAX_PROVIDER_TESTS, NormalizedTest, bounded_text,
     provider_result,
 };
 use crate::SelectionCoverage;
@@ -194,7 +194,7 @@ impl Parsed {
             self.repeated = true;
             return;
         }
-        if self.records.len() >= MAX_PROVIDER_ITEMS {
+        if self.records.len() >= MAX_PROVIDER_TESTS {
             self.bound_hit = true;
             return;
         }
@@ -833,6 +833,7 @@ pub(super) fn normalize(
         .iter()
         .map(|(id, record)| NormalizedTest {
             node_id: id.clone(),
+            harness: None,
             status: record.status.as_str().to_string(),
             message: record.message.clone(),
             evidence_stream: record.stream,

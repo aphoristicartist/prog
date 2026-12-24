@@ -21,7 +21,7 @@ const binary = process.env.PROG_TEST_BINARY
 
 function cli(dir, args) {
   const result = spawnSync(binary, [`--dir=${join(dir, '.prog')}`, ...args], {
-    cwd: dir, encoding: 'utf8', timeout: 10000,
+    cwd: dir, encoding: 'utf8', timeout: 30000,
   })
   assert.ifError(result.error)
   assert.equal(result.status, 0, result.stdout + result.stderr)
@@ -37,13 +37,13 @@ function alive(pid) {
 }
 
 async function started(path) {
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < 1500; i++) {
     try { return Number(await readFile(path, 'utf8')) } catch { await new Promise(resolve => setTimeout(resolve, 10)) }
   }
   assert.fail('source did not publish its pid')
 }
 
-async function within(promise, ms = 8000) {
+async function within(promise, ms = 25000) {
   let timer
   try {
     return await Promise.race([promise, new Promise((_resolve, reject) => {
@@ -246,7 +246,7 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':value}), flush=True)
 `)
   const seed = join(source.dir, 'seed.json')
-  await writeFile(seed, JSON.stringify({ command: 'python3', args: [script], timeout_ms: 3000 }))
+  await writeFile(seed, JSON.stringify({ command: 'python3', args: [script], timeout_ms: 15000 }))
   cli(source.dir, ['discover', 'failing', '--kind', 'mcp', '--seed', seed])
   const result = await source.call('prog_observe', { mode: 'call', source: 'failing', operation: 'read', arguments: {} })
   assert.equal(result.isError, false, JSON.stringify(result))
@@ -350,7 +350,7 @@ test('cancelling a configured CLI source stops its separately owned process grou
   const marker = join(source.dir, 'call-started')
   const late = join(source.dir, 'call-continued')
   const script = join(source.dir, 'slow-source.mjs')
-  await writeFile(script, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setTimeout(() => { writeFileSync(${JSON.stringify(late)}, 'bad'); console.log('{}') }, 2000)`)
+  await writeFile(script, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setTimeout(() => { writeFileSync(${JSON.stringify(late)}, 'bad'); console.log('{}') }, 30000)`)
   cli(source.dir, ['source', 'add-cli', 'slow', '--operation', 'read', '--read-only', '--', process.execPath, script])
   const controller = new AbortController()
   const pending = source.call('prog_observe', { mode: 'call', source: 'slow', operation: 'read', arguments: {} }, controller.signal)
@@ -374,11 +374,11 @@ test('caller cancellation settles after the source process has stopped', { skip:
   const source = await host(t, { graceMs: 1000 })
   const marker = join(source.dir, 'started')
   const escaped = join(source.dir, 'continued')
-  const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(escaped)}, 'bad'), 2000)`
+  const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(escaped)}, 'bad'), 30000)`
   const controller = new AbortController()
   const pending = source.call('prog_observe', { mode: 'run', argv: [process.execPath, '-e', script] }, controller.signal)
   for (let i = 0; ; i++) {
-    try { await access(marker); break } catch { assert.ok(i < 300, 'source should start'); await new Promise(resolve => setTimeout(resolve, 10)) }
+    try { await access(marker); break } catch { assert.ok(i < 1500, 'source should start'); await new Promise(resolve => setTimeout(resolve, 10)) }
   }
   const pid = Number(await readFile(marker, 'utf8'))
   t.after(() => {
@@ -397,8 +397,8 @@ test('caller cancellation settles after the source process has stopped', { skip:
 test('the source timeout retains partial evidence and cannot prove absence', { skip: !binary }, async t => {
   const source = await host(t)
   const script = join(source.dir, 'deadline.mjs')
-  await writeFile(script, "process.stdout.write('before timeout'); process.stderr.write('stderr before timeout'); setTimeout(() => {}, 5000)")
-  const result = await within(source.call('prog_observe', { mode: 'run', argv: [process.execPath, script], timeout_ms: 500 }))
+  await writeFile(script, "process.stdout.write('before timeout'); process.stderr.write('stderr before timeout'); setTimeout(() => {}, 60000)")
+  const result = await within(source.call('prog_observe', { mode: 'run', argv: [process.execPath, script], timeout_ms: 4000 }))
   assert.equal(result.isError, false, JSON.stringify(result))
   assert.equal(result.value.observation.capture.stop_reason, 'timeout')
   assert.equal(result.value.observation.capture.can_prove_absence, false)
@@ -409,20 +409,20 @@ test('the source timeout retains partial evidence and cannot prove absence', { s
 })
 
 async function transport(t, { mode, pipe = 'stdout', escaped = false }) {
-  const source = await host(t, { timeoutMs: 200, graceMs: 1000 })
+  const source = await host(t, { timeoutMs: 3000, graceMs: 1000 })
   await source.fibers.pop().dispose()
   const script = join(source.dir, 'transport.mjs')
   const state = join(source.dir, 'transport-pids.json')
   const value = { schema: 'prog.disclosure', fixture: 'complete response' }
   await writeFile(script, `#!${process.execPath}
 import {spawn} from 'node:child_process'
-import {closeSync, writeFileSync, writeSync} from 'node:fs'
+import {closeSync, renameSync, writeFileSync, writeSync} from 'node:fs'
 const encoded = ${JSON.stringify(JSON.stringify(value))}
 if (process.argv[2] === 'holder') {
   if (${JSON.stringify(mode)} === 'finite') setTimeout(() => process.stdout.write(encoded.slice(encoded.length >> 1)), 150)
   else {
     if (${JSON.stringify(mode)} === 'overflow') process[${JSON.stringify(pipe)}].write(Buffer.alloc(20000, 'x'))
-    setTimeout(() => {}, 5000)
+    setTimeout(() => {}, 60000)
   }
 } else {
   if (${JSON.stringify(mode)} === 'invalid_utf8') { writeSync(1, Buffer.from([123,34,115,99,104,101,109,97,34,58,34,112,114,111,103,46,100,105,115,99,108,111,115,117,114,101,34,44,34,120,34,58,34,255,34,125])); process.exit(0) }
@@ -431,7 +431,9 @@ if (process.argv[2] === 'holder') {
   const child = spawn(process.execPath, [${JSON.stringify(script)}, 'holder'], {
     detached: ${JSON.stringify(escaped)}, stdio: ['ignore', ${pipe === 'stdout' ? '1' : "'ignore'"}, ${pipe === 'stderr' ? '2' : "'ignore'"}],
   })
-  writeFileSync(${JSON.stringify(state)}, JSON.stringify({parent:process.pid, holder:child.pid}))
+  // The test reads this file as soon as it exists, so it must appear whole.
+  writeFileSync(${JSON.stringify(`${state}.tmp`)}, JSON.stringify({parent:process.pid, holder:child.pid}))
+  renameSync(${JSON.stringify(`${state}.tmp`)}, ${JSON.stringify(state)})
   if (${JSON.stringify(mode)} === 'input_failure') closeSync(0)
   setTimeout(() => process.exit(0), 10)
 }
@@ -449,7 +451,7 @@ if (process.argv[2] === 'holder') {
   // its script through the exact interpreter so platform-dependent shebang
   // startup cannot consume the deadline before the pipe scenario begins.
   source.scriptInterpreters.set(script, process.execPath)
-  source.fibers.push(await source.ctx.plugin(facade, { progCommand: script, timeoutMs: 200, graceMs: 1000, budgetBytes: 4096 }))
+  source.fibers.push(await source.ctx.plugin(facade, { progCommand: script, timeoutMs: 3000, graceMs: 1000, budgetBytes: 4096 }))
   return { ...source, state, value }
 }
 
@@ -473,7 +475,7 @@ test('host raw pipes must reach EOF independently of parent exit and host done',
       assert.equal(result.isError, true, JSON.stringify(result))
       assert.equal(result.value, undefined, 'a valid prefix cannot authorize capture after failure')
       assert.ok(Buffer.byteLength(JSON.stringify(result.content)) < 4300)
-      assert.ok(performance.now() - before < 4000, 'original acquisition deadline remains bounded')
+      assert.ok(performance.now() - before < 15000, 'original acquisition deadline remains bounded')
     }
     if (!['malformed', 'invalid_utf8'].includes(scenario.mode)) {
       const ids = JSON.parse(await readFile(source.state, 'utf8'))

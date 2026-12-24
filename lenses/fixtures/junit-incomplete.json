@@ -1,0 +1,61 @@
+{
+ "byte_count": 123,
+ "counts": {
+  "passed": 1,
+  "failed": 0,
+  "errors": 0,
+  "skipped": 0,
+  "incomplete": 1
+ },
+ "format": "junit_xml",
+ "head": [
+  "<testsuite tests=\"3\" failures=\"0\">",
+  "<testcase name=\"a\" classname=\"t\"/>",
+  "<testcase name=\"b\" classname=\"t\">",
+  "<system-out>working"
+ ],
+ "line_count": 4,
+ "lines": [
+  {
+   "number": 1,
+   "text": "<testsuite tests=\"3\" failures=\"0\">"
+  },
+  {
+   "number": 2,
+   "text": "<testcase name=\"a\" classname=\"t\"/>"
+  },
+  {
+   "number": 3,
+   "text": "<testcase name=\"b\" classname=\"t\">"
+  },
+  {
+   "number": 4,
+   "text": "<system-out>working"
+  }
+ ],
+ "tail": [],
+ "testcase_count": 2,
+ "testcases": [
+  {
+   "name": "a",
+   "classname": "t",
+   "time": null,
+   "status": "passed",
+   "failure": null,
+   "error": null,
+   "line_start": 2,
+   "line_end": 2
+  },
+  {
+   "name": "b",
+   "classname": "t",
+   "time": null,
+   "status": "incomplete",
+   "failure": null,
+   "error": null,
+   "line_start": 3,
+   "line_end": 4
+  }
+ ],
+ "utf8_valid": true
+}

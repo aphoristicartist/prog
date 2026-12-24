@@ -54,7 +54,9 @@ export async function invokeProg(ctx, exec, config, request) {
   try {
     const command = await ctx.subprocess.resolveExecutable(config.progCommand, env, signal)
     signal.throwIfAborted()
-    const argv = [command, `--dir=${request.store(policy.workspaceRoot)}`, `--budget-bytes=${config.budgetBytes}`, ...request.args]
+    // Responses are recognized by `schema`, which an ambient
+    // PROG_FORMAT=compact would remove.
+    const argv = [command, `--dir=${request.store(policy.workspaceRoot)}`, `--budget-bytes=${config.budgetBytes}`, '--format=full', ...request.args]
     const confinement = policy.mode === 'danger-full-access' ? undefined
       : ctx.get('sandbox')?.confine(argv, policy)
     if (policy.mode !== 'danger-full-access' && confinement === undefined) {

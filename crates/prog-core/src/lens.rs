@@ -1,16 +1,19 @@
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, ops::RangeInclusive};
 
 use serde_json::{Map, Value, json};
 
 use crate::{
     CoreError, ExpandablePayload, ExpansionScope, Extra, Finding, FindingCommandHints,
-    FindingIdentityContext, FindingOptions, LENS_MANIFEST_SCHEMA, LensFindingRule, LensManifest,
-    LensOmission, NextAction, OmittedRegion, PreviewPolicy, Projection, RedactionPolicy,
-    RedactionState, Result, ScopedSlice, SliceRequest,
+    FindingIdentityContext, FindingOptions, FindingScan, LENS_MANIFEST_SCHEMA, LensFindingRule,
+    LensManifest, LensOmission, NextAction, OmissionReason, OmittedRegion, PreviewPolicy,
+    Projection, RedactionPolicy, RedactionState, Result, ScopedSlice, SliceRequest,
+    absence::{is_absent_value, is_passing_test_line, reports_term},
     disclosure::{expand, project},
-    extract_source_spans_with_workspace_root, fingerprint_finding,
-    pointer::{get, is_within, parse},
-    ranked_findings,
+    extract_source_spans_with_workspace_root, finding_kind_matches,
+    findings::dismissed_sarif_results,
+    fingerprint_finding,
+    pointer::{array_index, get, is_within, parse, push},
+    scan_findings,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +21,10 @@ pub struct LensProjection {
     pub projection: Projection,
     pub next_actions: Vec<NextAction>,
 }
+
+/// Each field is read from every record of the view, so their number decides
+/// how long a large payload takes.
+const MAX_VIEW_FIELDS: usize = 256;
 
 pub fn validate_lens_manifest(manifest: &LensManifest) -> Result<()> {
     if manifest.schema != LENS_MANIFEST_SCHEMA {
@@ -44,6 +51,15 @@ pub fn validate_lens_manifest(manifest: &LensManifest) -> Result<()> {
     if let Some(root) = &manifest.view.root {
         validate_pointer(root, false, manifest, "view.root")?;
     }
+    if manifest.view.fields.len() > MAX_VIEW_FIELDS {
+        return Err(lens_error(
+            manifest,
+            format!(
+                "view.fields allows at most {MAX_VIEW_FIELDS} fields, got {}",
+                manifest.view.fields.len()
+            ),
+        ));
+    }
     for (name, selector) in &manifest.view.fields {
         if name.trim().is_empty() {
             return Err(lens_error(
@@ -69,36 +85,64 @@ pub fn validate_lens_manifest(manifest: &LensManifest) -> Result<()> {
     Ok(())
 }
 
-/// Merge deterministic generic findings with declarative lens-provided
-/// candidates. Lens rules only select paths that exist in the redacted payload;
-/// they never execute code or replace generic ranking wholesale.
+/// Ranked findings of [`scan_findings_with_lens`] only.
 pub fn ranked_findings_with_lens(
     payload: &Value,
     options: &FindingOptions,
     manifest: Option<&LensManifest>,
 ) -> Result<Vec<Finding>> {
-    let mut findings = ranked_findings(payload, options)?;
+    Ok(scan_findings_with_lens(payload, options, manifest)?.findings)
+}
+
+/// Merge deterministic generic findings with declarative lens-provided
+/// candidates. Lens rules only select paths that exist in the redacted payload;
+/// they never execute code or replace generic ranking wholesale.
+pub fn scan_findings_with_lens(
+    payload: &Value,
+    options: &FindingOptions,
+    manifest: Option<&LensManifest>,
+) -> Result<FindingScan> {
     let Some(manifest) = manifest else {
-        return Ok(findings);
+        return scan_findings(payload, options);
     };
     validate_lens_manifest(manifest)?;
-    let scope = options.scope_path.as_deref().unwrap_or("");
-    // Validate the scope once, here, so the infallible containment check inside
-    // the scan cannot silently turn a malformed scope into "zero findings".
-    parse(scope)?;
+    let scope = parse(options.scope_path.as_deref().unwrap_or(""))?;
+    if options.limit == 0 {
+        return Ok(FindingScan::default());
+    }
+    // The kind filter and the limit apply to the merged result. Applying them
+    // to generic findings alone would drop evidence the lens ranks higher, and
+    // would show a generic kind for a path the lens classifies differently.
+    let FindingScan {
+        findings: generic,
+        mut gaps,
+        ..
+    } = scan_findings(
+        payload,
+        &FindingOptions {
+            kind: None,
+            limit: usize::MAX,
+            ..options.clone()
+        },
+    )?;
+
+    // A lens is the domain-specific classifier for an evidence path, so it
+    // gives one diagnosis per path.
+    let mut by_lens = BTreeMap::<String, Finding>::new();
     for rule in &manifest.findings {
-        // Select by *content*, not by position. Resolving candidate paths first
-        // and matching afterwards made a wildcard rule blind to everything past
-        // the cap, in document order — so a root cause late in a long log could
-        // never be classified by its lens. The match limit now bounds accepted
-        // findings; a separate, much larger visit budget bounds the traversal
-        // itself so the work stays finite on adversarial payloads.
-        let mut scan = RuleScan::new(scope, rule);
-        resolve_rule_paths(payload, &parse(&rule.path)?, "", &mut scan);
+        let mut scan = RuleScan::new(&scope, rule)?;
+        scan.resolve(payload, &parse(&rule.path)?, 0, "");
+        gaps.extend(scan.gap());
         for (path, value) in scan.matches {
+            if by_lens
+                .get(&path)
+                .is_some_and(|existing| existing.confidence >= rule.confidence)
+            {
+                continue;
+            }
             let (primary_span, related_spans) =
                 extract_source_spans_with_workspace_root(value, options.workspace_root.as_deref());
-            findings.push(Finding {
+            let finding = Finding {
                 occurrence_id: None,
                 fingerprint: lens_fingerprint(manifest, rule, value, primary_span.as_ref()),
                 rank: 0,
@@ -121,27 +165,69 @@ pub fn ranked_findings_with_lens(
                 redaction_state: redaction_state(value),
                 commands: lens_command_hints(options, &path, &rule.kind),
                 extra: sanitize_manifest_extra(&rule.extra),
-            });
+            };
+            by_lens.insert(path, finding);
         }
     }
 
-    // A lens is the domain-specific classifier for an evidence path. Keep one
-    // diagnosis per path so its finding supersedes a generic classification
-    // instead of presenting the same evidence as multiple root causes.
-    let mut best = BTreeMap::<String, Finding>::new();
-    for finding in findings {
-        let key = finding.path.clone();
-        match best.get(&key) {
-            Some(existing)
-                if existing.confidence > finding.confidence
-                    || (existing.confidence == finding.confidence
-                        && existing.lens_id.is_some()) => {}
-            _ => {
-                best.insert(key, finding);
+    // A result that SARIF itself marks as suppressed, passed, or gone is not
+    // brought back by the words a rule matches.
+    for path in dismissed_sarif_results(payload) {
+        by_lens.remove(&path);
+    }
+
+    // Where both classify a path, only the more confident one is shown instead
+    // of presenting the same evidence as two root causes. The same goes for a
+    // line of text that a lens finding already contains. Everything else keeps
+    // all its generic findings.
+    let mut lines_of = BTreeMap::<String, Vec<(RangeInclusive<u64>, String)>>::new();
+    for path in by_lens.keys() {
+        if let Some(value) = get(payload, path)?
+            && let Some((text_path, lines)) = contained_lines(path, value)
+        {
+            lines_of
+                .entry(text_path)
+                .or_default()
+                .push((lines, path.clone()));
+        }
+    }
+    let mut findings = Vec::new();
+    for finding in generic {
+        match by_lens.get(&finding.path) {
+            Some(lens) if lens.confidence >= finding.confidence => {}
+            Some(_) => {
+                by_lens.remove(&finding.path);
+                findings.push(finding);
+            }
+            None => {
+                let line = finding.line_range.as_ref().map(|range| range.start);
+                let contained = line.is_some_and(|line| {
+                    lines_of
+                        .get(&finding.path)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(lines, _)| lines.contains(&line))
+                        .filter_map(|(_, path)| by_lens.get(path))
+                        .any(|lens| {
+                            lens.confidence >= finding.confidence
+                                && severity_priority(&lens.severity)
+                                    >= severity_priority(&finding.severity)
+                        })
+                });
+                if !contained {
+                    findings.push(finding);
+                }
             }
         }
     }
-    let mut findings = best.into_values().collect::<Vec<_>>();
+    findings.extend(by_lens.into_values());
+    if let Some(kind) = options.kind.as_deref() {
+        findings.retain(|finding| {
+            finding_kind_matches(&finding.kind, finding.severity.as_deref(), kind)
+        });
+    }
+    let total = findings.len();
+
     // Goal affinity is deliberately ranked *below* confidence and severity: the
     // caller's goal may reorder equally-strong evidence, but it must never
     // promote weaker evidence above stronger. Asking for one thing does not
@@ -155,6 +241,7 @@ pub fn ranked_findings_with_lens(
     let terms = goal_terms(goal);
     let lexical = goal_lexical_scores(payload, &findings, &terms);
     let lexical_of = |path: &str| lexical.get(path).copied().unwrap_or(0.0);
+    let line_of = |finding: &Finding| finding.line_range.as_ref().map(|range| range.start);
     findings.sort_by(|left, right| {
         right
             .confidence
@@ -175,13 +262,34 @@ pub fn ranked_findings_with_lens(
             })
             .then_with(|| left.path.cmp(&right.path))
             .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| line_of(left).cmp(&line_of(right)))
     });
     findings.truncate(options.limit);
     for (index, finding) in findings.iter_mut().enumerate() {
         finding.rank = index as u64 + 1;
         finding.occurrence_id = Some(format!("fo_{:08}", index + 1));
     }
-    Ok(findings)
+    Ok(FindingScan {
+        findings,
+        total,
+        gaps,
+    })
+}
+
+/// The text that a classified value repeats, with the lines it takes from it:
+/// a numbered log line holds its own text, and a failure section of a run
+/// quotes lines of one stream.
+fn contained_lines(path: &str, value: &Value) -> Option<(String, RangeInclusive<u64>)> {
+    let map = value.as_object()?;
+    if map.get("number").is_some_and(Value::is_u64) && map.get("text").is_some_and(Value::is_string)
+    {
+        return Some((push(path, "text"), 0..=u64::MAX));
+    }
+    let stream = map.get("stream").and_then(Value::as_str)?;
+    let (run, _) = path.rsplit_once("/failure_sections/")?;
+    let stream_path = push(run, stream);
+    let lines = object_line_range(value)?;
+    Some((push(&stream_path, "text"), lines.start..=lines.end))
 }
 
 fn lens_fingerprint(
@@ -222,6 +330,19 @@ pub fn lens_slice_request(
     })
 }
 
+/// The view root of a lens when `payload` has nothing there. A clean report
+/// often omits the very list a lens starts from, so callers then show the whole
+/// document instead of failing.
+pub fn missing_view_root<'m>(
+    manifest: Option<&'m LensManifest>,
+    payload: &Value,
+) -> Result<Option<&'m str>> {
+    let Some(root) = manifest.and_then(|manifest| manifest.view.root.as_deref()) else {
+        return Ok(None);
+    };
+    Ok(get(payload, root)?.is_none().then_some(root))
+}
+
 pub fn project_with_lens(
     payload: &impl ExpandablePayload,
     root_path: &str,
@@ -246,30 +367,82 @@ pub fn project_with_lens(
         effective_policy.depth = depth;
     }
 
-    let projection = if manifest.view.fields.is_empty() {
+    let value = payload.expansion_value();
+    // Selectors are relative to the root, so they mean nothing without it.
+    let whole =
+        manifest.view.fields.is_empty() || missing_view_root(Some(manifest), value)?.is_some();
+    let mut selectors = BTreeMap::new();
+    if !whole {
+        for (name, selector) in &manifest.view.fields {
+            selectors.insert(name.as_str(), parse(selector)?);
+        }
+    }
+    let projection = if whole {
         let scoped = ScopedSlice::new(ExpansionScope::new(root_path)?, slice.clone())?;
         expand(payload, &scoped, &effective_policy)?
     } else {
-        let value = payload.expansion_value();
         let target = get(value, root_path)?.ok_or_else(|| CoreError::PathNotFound {
             path: root_path.to_string(),
             hint: crate::pointer::siblings_hint(value, root_path),
         })?;
-        let selected = select_fields_with_pointers(target, &manifest.view.fields)?;
-        project(&selected, &effective_policy, root_path)
+        let selected = select_fields(target, &selectors);
+        let mut projection = project(&selected, &effective_policy, root_path);
+        for region in &mut projection.omitted {
+            if let Some(path) = stored_path(target, &selectors, root_path, &region.path) {
+                region.path = path;
+            }
+        }
+        projection
     };
 
     let mut omitted = projection.omitted;
-    omitted.extend(manifest_omissions(manifest));
-    dedupe_omitted(&mut omitted);
+    if !whole {
+        omitted.extend(manifest_omissions(manifest, value)?);
+        dedupe_omitted(&mut omitted);
+        if omitted.is_empty()
+            && get(value, root_path)?.is_some_and(|target| !view_covers(target, &selectors))
+        {
+            omitted.push(OmittedRegion {
+                path: root_path.to_string(),
+                reason: OmissionReason::ManyFields,
+                detail: Some(
+                    "lens view shows only its selected fields; expand the path for the rest"
+                        .to_string(),
+                ),
+                extra: Extra::new(),
+            });
+        }
+    }
 
     Ok(LensProjection {
         projection: Projection {
             preview: projection.preview,
             omitted,
         },
-        next_actions: manifest.next_actions.clone(),
+        next_actions: manifest
+            .next_actions
+            .iter()
+            .filter(|action| leads_somewhere(action, value))
+            .cloned()
+            .collect(),
     })
+}
+
+/// Whether a suggested action fits this payload. `/error` needs an error, and
+/// `/items/{index}/body` needs items.
+fn leads_somewhere(action: &NextAction, payload: &Value) -> bool {
+    let Some(path) = action.path.as_deref() else {
+        return true;
+    };
+    let (start, is_template) = match path.find("/{") {
+        Some(position) => (&path[..position], true),
+        None => (path, false),
+    };
+    match get(payload, start) {
+        Ok(Some(value)) => !is_template || !is_absent_value(value),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 fn validate_pointer(
@@ -356,6 +529,16 @@ fn validate_finding_rule(manifest: &LensManifest, rule: &LensFindingRule) -> Res
             "findings[].contains_any allows at most 32 non-empty terms of at most 128 characters",
         ));
     }
+    if rule.contains_in.len() > 16 || (rule.contains_any.is_empty() && !rule.contains_in.is_empty())
+    {
+        return Err(lens_error(
+            manifest,
+            "findings[].contains_in allows at most 16 pointers and needs contains_any terms",
+        ));
+    }
+    for pointer in &rule.contains_in {
+        validate_pointer(pointer, true, manifest, "findings[].contains_in")?;
+    }
     if rule.identity_selectors.len() > 4
         || rule.identity_selectors.iter().any(|(component, pointer)| {
             !matches!(
@@ -410,148 +593,188 @@ fn sanitize_manifest_extra(extra: &Extra) -> Extra {
 }
 
 /// Maximum lens findings accepted from one rule. Bounds the *output*.
-const LENS_RULE_MATCH_LIMIT: usize = 1_000;
+const LENS_RULE_MATCH_LIMIT: usize = 10_000;
 
-/// Maximum candidate leaves a single rule may test. Bounds the *work*.
-/// Captures are already capped at 1 MiB per adapter, so this is far above any
-/// real payload; it exists so an adversarial deeply-nested value cannot make
-/// rule resolution unbounded.
-const LENS_RULE_VISIT_BUDGET: usize = 200_000;
+/// Maximum values a single rule may examine, candidates and the values inside
+/// them together. Bounds the *work* on adversarial deeply nested payloads.
+const LENS_RULE_VISIT_BUDGET: usize = 1_000_000;
+
+/// Nesting below a matched value that a rule reads for its terms.
+const LENS_VALUE_DEPTH: usize = 64;
 
 /// Content-directed scan state for one lens finding rule.
 ///
-/// Both bounds sit far above `FindingOptions::limit`, so a scan that stops
-/// early has already collected more candidates than ranking will surface. That
-/// is why nothing here reports scan completeness: it is not observable in the
-/// output. If a bound is ever lowered near the display limit, that stops being
-/// true and the truncation has to become visible to the caller.
+/// Rules select by content, not by position: a root cause late in a long log
+/// must still be classified. Reaching a bound is therefore reported to the
+/// caller through [`RuleScan::gap`].
 struct RuleScan<'a, 'r> {
-    scope: &'r str,
+    scope: &'r [String],
     rule: &'r LensFindingRule,
+    terms: Vec<String>,
+    contains_in: Vec<Vec<String>>,
     matches: Vec<(String, &'a Value)>,
     visited: usize,
+    /// First path not examined because a bound was reached.
+    stopped_at: Option<String>,
+    /// First path holding values too deeply nested to read.
+    too_deep_at: Option<String>,
 }
 
 impl<'a, 'r> RuleScan<'a, 'r> {
-    fn new(scope: &'r str, rule: &'r LensFindingRule) -> Self {
-        Self {
+    fn new(scope: &'r [String], rule: &'r LensFindingRule) -> Result<Self> {
+        Ok(Self {
             scope,
             rule,
+            terms: rule
+                .contains_any
+                .iter()
+                .map(|term| term.to_lowercase())
+                .collect(),
+            contains_in: rule
+                .contains_in
+                .iter()
+                .map(|pointer| parse(pointer))
+                .collect::<Result<_>>()?,
             matches: Vec::new(),
             visited: 0,
-        }
+            stopped_at: None,
+            too_deep_at: None,
+        })
     }
 
-    fn exhausted(&self) -> bool {
-        self.matches.len() >= LENS_RULE_MATCH_LIMIT || self.visited >= LENS_RULE_VISIT_BUDGET
+    fn gap(&self) -> Option<String> {
+        let Some(path) = self.stopped_at.as_deref() else {
+            return self.too_deep_at.as_deref().map(|path| {
+                format!(
+                    "lens rule '{}' did not read values nested more than {LENS_VALUE_DEPTH} levels below '{path}'",
+                    self.rule.kind
+                )
+            });
+        };
+        let bound = if self.matches.len() >= LENS_RULE_MATCH_LIMIT {
+            format!("{LENS_RULE_MATCH_LIMIT} matches")
+        } else {
+            format!("{LENS_RULE_VISIT_BUDGET} values")
+        };
+        Some(format!(
+            "lens rule '{}' stopped after {bound} at '{path}'; narrow --path to check the rest",
+            self.rule.kind
+        ))
     }
 
-    /// Test one resolved leaf and keep it only when the rule actually matches.
-    fn offer(&mut self, path: &str, value: &'a Value) {
-        self.visited = self.visited.saturating_add(1);
-        if !is_within(self.scope, path).unwrap_or(false) {
+    /// Walk to every value the rule path selects inside the scope.
+    fn resolve(&mut self, value: &'a Value, segments: &[String], depth: usize, path: &str) {
+        if self.stopped_at.is_some() {
             return;
         }
-        if !rule_matches_value(self.rule, value) {
+        let Some((head, tail)) = segments.split_first() else {
+            if depth >= self.scope.len() {
+                self.offer(path, value);
+            }
+            return;
+        };
+        // Above the scope only the scope's own branch can lead to a match.
+        let scoped = self.scope.get(depth);
+        let head = if head == "*" { scoped } else { Some(head) };
+        if let (Some(head), Some(scoped)) = (head, scoped)
+            && head != scoped
+        {
             return;
         }
-        self.matches.push((path.to_string(), value));
-    }
-}
-
-fn resolve_rule_paths<'a>(
-    value: &'a Value,
-    segments: &[String],
-    path: &str,
-    scan: &mut RuleScan<'a, '_>,
-) {
-    if scan.exhausted() {
-        return;
-    }
-    let Some((head, tail)) = segments.split_first() else {
-        scan.offer(path, value);
-        return;
-    };
-    if head == "*" {
-        match value {
-            Value::Array(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    resolve_rule_paths(
-                        item,
-                        tail,
-                        &crate::pointer::push(path, &index.to_string()),
-                        scan,
-                    );
-                    if scan.exhausted() {
-                        break;
-                    }
+        match (value, head) {
+            (_, Some(key)) => {
+                if let Some(child) = child(value, key) {
+                    self.resolve(child, tail, depth + 1, &push(path, key));
                 }
             }
-            Value::Object(map) => {
+            (Value::Array(items), None) => {
+                for (index, item) in items.iter().enumerate() {
+                    self.resolve(item, tail, depth + 1, &push(path, &index.to_string()));
+                }
+            }
+            (Value::Object(map), None) => {
                 let mut keys = map.keys().collect::<Vec<_>>();
                 keys.sort();
                 for key in keys {
-                    resolve_rule_paths(&map[key], tail, &crate::pointer::push(path, key), scan);
-                    if scan.exhausted() {
-                        break;
-                    }
+                    self.resolve(&map[key], tail, depth + 1, &push(path, key));
                 }
             }
             _ => {}
         }
-        return;
     }
-    match value {
-        Value::Object(map) => {
-            if let Some(child) = map.get(head) {
-                resolve_rule_paths(child, tail, &crate::pointer::push(path, head), scan);
-            }
+
+    /// Test one resolved value and keep it only when the rule actually matches.
+    fn offer(&mut self, path: &str, value: &'a Value) {
+        let matched = !is_absent_value(value)
+            && (self.terms.is_empty()
+                || if self.contains_in.is_empty() {
+                    self.contains_term(path, value, 0)
+                } else {
+                    let pointers = std::mem::take(&mut self.contains_in);
+                    let matched = pointers
+                        .iter()
+                        .any(|segments| self.contains_term_at(path, value, segments));
+                    self.contains_in = pointers;
+                    matched
+                });
+        self.visited += 1;
+        let full = self.matches.len() >= LENS_RULE_MATCH_LIMIT;
+        if (matched && full) || (!matched && self.visited > LENS_RULE_VISIT_BUDGET) {
+            self.stopped_at = Some(path.to_string());
+        } else if matched {
+            self.matches.push((path.to_string(), value));
         }
-        Value::Array(items) => {
-            if let Some(child) = head
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| items.get(index))
-            {
-                resolve_rule_paths(child, tail, &crate::pointer::push(path, head), scan);
-            }
+    }
+
+    fn contains_term_at(&mut self, path: &str, value: &Value, segments: &[String]) -> bool {
+        let Some((head, tail)) = segments.split_first() else {
+            return self.contains_term(path, value, 0);
+        };
+        match (value, head.as_str()) {
+            (Value::Array(items), "*") => items
+                .iter()
+                .any(|item| self.contains_term_at(path, item, tail)),
+            (Value::Object(map), "*") => map
+                .values()
+                .any(|item| self.contains_term_at(path, item, tail)),
+            _ => child(value, head).is_some_and(|child| self.contains_term_at(path, child, tail)),
         }
-        _ => {}
+    }
+
+    /// Whether any string inside `value` reports one of the rule's terms. Field
+    /// names are structure, not evidence: every JUnit case has a `failures`
+    /// count, and that must not make every case a failure.
+    fn contains_term(&mut self, path: &str, value: &Value, depth: usize) -> bool {
+        if depth > LENS_VALUE_DEPTH {
+            self.too_deep_at.get_or_insert_with(|| path.to_string());
+            return false;
+        }
+        if self.visited > LENS_RULE_VISIT_BUDGET {
+            return false;
+        }
+        self.visited += 1;
+        match value {
+            Value::String(text) => {
+                let lower = text.to_lowercase();
+                !is_passing_test_line(text)
+                    && self.terms.iter().any(|term| reports_term(&lower, term))
+            }
+            Value::Array(items) => items
+                .iter()
+                .any(|item| self.contains_term(path, item, depth + 1)),
+            Value::Object(map) => map
+                .values()
+                .any(|value| self.contains_term(path, value, depth + 1)),
+            _ => false,
+        }
     }
 }
 
-fn rule_matches_value(rule: &LensFindingRule, value: &Value) -> bool {
-    if rule.contains_any.is_empty() {
-        return true;
-    }
-    let terms = rule
-        .contains_any
-        .iter()
-        .map(|term| term.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    let mut visited = 0usize;
-    value_contains_any(value, &terms, 0, &mut visited)
-}
-
-fn value_contains_any(value: &Value, terms: &[String], depth: usize, visited: &mut usize) -> bool {
-    if *visited >= 10_000 || depth > 64 {
-        return false;
-    }
-    *visited += 1;
+fn child<'v>(value: &'v Value, segment: &str) -> Option<&'v Value> {
     match value {
-        Value::String(text) => {
-            let text = text.to_ascii_lowercase();
-            terms.iter().any(|term| text.contains(term))
-        }
-        Value::Array(items) => items
-            .iter()
-            .any(|item| value_contains_any(item, terms, depth + 1, visited)),
-        Value::Object(map) => map.iter().any(|(key, value)| {
-            let key = key.to_ascii_lowercase();
-            terms.iter().any(|term| key.contains(term))
-                || value_contains_any(value, terms, depth + 1, visited)
-        }),
-        _ => false,
+        Value::Object(map) => map.get(segment),
+        Value::Array(items) => array_index(segment).and_then(|index| items.get(index)),
+        _ => None,
     }
 }
 
@@ -684,7 +907,7 @@ fn goal_lexical_scores(
         if scores.contains_key(&finding.path) {
             continue;
         }
-        let score = crate::pointer::get(payload, &finding.path)
+        let score = get(payload, &finding.path)
             .ok()
             .flatten()
             .map_or(0.0, |value| goal_overlap(value, terms));
@@ -695,15 +918,13 @@ fn goal_lexical_scores(
 
 fn goal_overlap(value: &Value, terms: &[String]) -> f64 {
     let text = match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => Cow::Borrowed(text.as_str()),
+        other => Cow::Owned(other.to_string()),
     };
-    let cut = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|index| *index <= GOAL_TEXT_SCAN_BYTES)
-        .last()
-        .unwrap_or(0);
+    let mut cut = text.len().min(GOAL_TEXT_SCAN_BYTES);
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
     let text = text[..cut].to_ascii_lowercase();
     let hits = terms
         .iter()
@@ -737,95 +958,174 @@ fn truncate_chars(value: &str, limit: usize) -> String {
     output
 }
 
-fn select_fields_with_pointers(value: &Value, fields: &BTreeMap<String, String>) -> Result<Value> {
-    match value {
-        Value::Array(items) => Ok(Value::Array(
-            items
+/// Parsed view fields: shown name to stored location below the view root.
+type Selectors<'m> = BTreeMap<&'m str, Vec<String>>;
+
+fn select_fields(value: &Value, selectors: &Selectors<'_>) -> Value {
+    let select = |item: &Value| {
+        Value::Object(
+            selectors
                 .iter()
-                .map(|item| select_object_fields_with_pointers(item, fields))
-                .collect::<Result<Vec<_>>>()?,
-        )),
-        _ => select_object_fields_with_pointers(value, fields),
-    }
-}
-
-fn select_object_fields_with_pointers(
-    value: &Value,
-    fields: &BTreeMap<String, String>,
-) -> Result<Value> {
-    let mut selected = Map::new();
-    for (name, selector) in fields {
-        if let Some(field_value) = select_pointer_with_wildcards(value, selector)? {
-            selected.insert(name.clone(), field_value);
-        }
-    }
-    Ok(Value::Object(selected))
-}
-
-fn select_pointer_with_wildcards(value: &Value, pointer: &str) -> Result<Option<Value>> {
-    let segments = parse(pointer)?;
-    select_segments(value, &segments)
-}
-
-fn select_segments(value: &Value, segments: &[String]) -> Result<Option<Value>> {
-    let Some((head, tail)) = segments.split_first() else {
-        return Ok(Some(value.clone()));
+                .filter_map(|(name, segments)| {
+                    Some((name.to_string(), select_segments(item, segments)?))
+                })
+                .collect::<Map<_, _>>(),
+        )
     };
-
-    if head == "*" {
-        let mut selected = Vec::new();
-        match value {
-            Value::Array(items) => {
-                for item in items {
-                    if let Some(value) = select_segments(item, tail)? {
-                        selected.push(value);
-                    }
-                }
-            }
-            Value::Object(map) => {
-                for item in map.values() {
-                    if let Some(value) = select_segments(item, tail)? {
-                        selected.push(value);
-                    }
-                }
-            }
-            _ => return Ok(None),
-        }
-        return Ok(Some(Value::Array(selected)));
-    }
-
     match value {
-        Value::Object(map) => match map.get(head) {
-            Some(next) => select_segments(next, tail),
-            None => Ok(None),
-        },
-        Value::Array(items) => match head
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| items.get(index))
-        {
-            Some(next) => select_segments(next, tail),
-            None => Ok(None),
-        },
-        _ => Ok(None),
+        Value::Array(items) => Value::Array(items.iter().map(select).collect()),
+        _ => select(value),
     }
 }
 
-fn manifest_omissions(manifest: &LensManifest) -> Vec<OmittedRegion> {
-    manifest
-        .omit
-        .iter()
-        .map(|omission| {
-            let mut extra = omission.extra.clone();
-            extra.insert("expandable".to_string(), json!(omission.expandable));
-            OmittedRegion {
-                path: omission.path.clone(),
-                reason: omission.reason,
-                detail: omission.detail.clone(),
-                extra,
+/// Resolve one selector. A `*` yields one entry per element, `null` where the
+/// element has no such value, so columns selected from the same array stay
+/// aligned. A column that no element has is left out like any missing field.
+fn select_segments(value: &Value, segments: &[String]) -> Option<Value> {
+    let Some((head, tail)) = segments.split_first() else {
+        return Some(value.clone());
+    };
+    if head != "*" {
+        return select_segments(child(value, head)?, tail);
+    }
+    let selected = match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| select_segments(item, tail))
+            .collect::<Vec<_>>(),
+        Value::Object(map) => map
+            .values()
+            .map(|item| select_segments(item, tail))
+            .collect(),
+        _ => return None,
+    };
+    (selected.is_empty() || selected.iter().any(Option::is_some)).then(|| {
+        Value::Array(
+            selected
+                .into_iter()
+                .map(|value| value.unwrap_or(Value::Null))
+                .collect(),
+        )
+    })
+}
+
+/// Translate a path inside the lens view (`/items/0/messages/2`) to where the
+/// value is stored (`/items/0/status/conditions/2/message`), which is the only
+/// address navigation commands accept. `None` when the path is not below a
+/// selected field, because such a path is already a stored one.
+fn stored_path(
+    target: &Value,
+    selectors: &Selectors<'_>,
+    root_path: &str,
+    shown: &str,
+) -> Option<String> {
+    let depth = parse(root_path).ok()?.len();
+    let segments = parse(shown).ok()?;
+    let mut rest = segments.get(depth..)?.iter();
+    let mut path = root_path.to_string();
+    let mut value = target;
+    if target.is_array() {
+        let index = rest.next()?;
+        path = push(&path, index);
+        value = child(target, index)?;
+    }
+    for segment in selectors.get(rest.next()?.as_str())? {
+        let key = if segment == "*" {
+            let Some(shown_index) = rest.next() else {
+                // The column as a whole: its values live in this container.
+                return Some(path);
+            };
+            match value {
+                Value::Object(map) => map.keys().nth(array_index(shown_index)?)?,
+                _ => shown_index,
             }
-        })
-        .collect()
+        } else {
+            segment
+        };
+        path = push(&path, key);
+        value = child(value, key)?;
+    }
+    for segment in rest {
+        path = push(&path, segment);
+    }
+    Some(path)
+}
+
+/// Whether the selected fields show everything stored below the view root.
+fn view_covers(target: &Value, selectors: &Selectors<'_>) -> bool {
+    fn covers(value: &Value, selectors: &[&[String]]) -> bool {
+        if selectors.iter().any(|segments| segments.is_empty()) {
+            return true;
+        }
+        let below = |key: &str| {
+            selectors
+                .iter()
+                .filter(|segments| segments[0] == "*" || segments[0] == key)
+                .map(|segments| &segments[1..])
+                .collect::<Vec<_>>()
+        };
+        match value {
+            _ if selectors.is_empty() => false,
+            Value::Object(map) => map.iter().all(|(key, child)| covers(child, &below(key))),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .all(|(index, child)| covers(child, &below(&index.to_string()))),
+            _ => false,
+        }
+    }
+    let selectors = selectors.values().map(Vec::as_slice).collect::<Vec<_>>();
+    match target {
+        Value::Array(items) => items.iter().all(|item| covers(item, &selectors)),
+        _ => covers(target, &selectors),
+    }
+}
+
+/// The declared omissions that this payload actually has. A pattern such as
+/// `/items/*/body` keeps its form and names its first match as `example`,
+/// because only a concrete path can be expanded.
+fn manifest_omissions(manifest: &LensManifest, payload: &Value) -> Result<Vec<OmittedRegion>> {
+    let mut omitted = Vec::new();
+    for omission in &manifest.omit {
+        let Some(example) = first_match(payload, &parse(&omission.path)?, "") else {
+            continue;
+        };
+        let mut extra = omission.extra.clone();
+        extra.insert("expandable".to_string(), json!(omission.expandable));
+        if example != omission.path {
+            extra.insert("example".to_string(), json!(example));
+        }
+        omitted.push(OmittedRegion {
+            path: omission.path.clone(),
+            reason: omission.reason,
+            detail: omission.detail.clone(),
+            extra,
+        });
+    }
+    Ok(omitted)
+}
+
+/// The first stored path that `segments` select. `*` stands for any item.
+fn first_match(value: &Value, segments: &[String], path: &str) -> Option<String> {
+    let Some((head, tail)) = segments.split_first() else {
+        return Some(path.to_string());
+    };
+    if head != "*" {
+        return first_match(child(value, head)?, tail, &push(path, head));
+    }
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| first_match(item, tail, &push(path, &index.to_string()))),
+        Value::Object(map) => {
+            let mut keys = map.keys().collect::<Vec<_>>();
+            keys.sort();
+            keys.into_iter()
+                .find_map(|key| first_match(&map[key], tail, &push(path, key)))
+        }
+        _ => None,
+    }
 }
 
 fn dedupe_omitted(omitted: &mut Vec<OmittedRegion>) {

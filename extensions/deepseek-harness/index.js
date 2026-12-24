@@ -33,7 +33,9 @@ function looksLikeProgResult(text) {
   if (!trimmed.startsWith('{')) return false
   try {
     const value = JSON.parse(trimmed)
-    return typeof value?.schema === 'string' && value.schema.startsWith('prog.')
+    if (typeof value?.schema === 'string' && value.schema.startsWith('prog.')) return true
+    // `--format compact` leaves out `schema` but keeps the cursor.
+    return typeof value?.cursor === 'string' && /^pc1_[0-9a-f]{32}$/.test(value.cursor)
   } catch {
     return false
   }
@@ -147,6 +149,8 @@ async function capture(text, exec, config) {
   const args = [
     ...(config.storeDir ? ['--dir', String(config.storeDir)] : []),
     '--budget-bytes', String(budgetBytes),
+    // An ambient PROG_FORMAT=compact would leave out the fields read below.
+    '--format', 'full',
     'observe', '--stdin', '--mime', 'text/plain',
     '--name', `harness:${exec.name}`,
     '--comparison-family', `harness-tool:${exec.name}`,

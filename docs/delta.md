@@ -49,7 +49,13 @@ trustworthy even when the finding list itself is cut short.
 following hold:
 
 - **`invocation_match`** — both observations share a canonical invocation
-  fingerprint. Two different commands are not a before/after pair.
+  fingerprint. Two different commands are not a before/after pair. The flags
+  that only change how much pytest, unittest, or `go test` prints about each
+  test (`-v`, `-q`, `--verbose`, `--quiet`) are left out of it, so `pytest`
+  fails, fix, `pytest -v` proves the fix. A flag that can select, order,
+  retry, or stop tests, or a cluster that contains one (`-xv`), makes it
+  another command. `cargo test -q` stays another command than `cargo test`:
+  its output does not name the test binaries.
 - **`comparison_family`** matches on both sides.
 - **`subject_identity` is `same`** — same `source_id` and `operation`.
 - **`scope_relationship` is `equal` or `superset`** — the subject covered at
@@ -101,7 +107,18 @@ following hold:
   baseline-failing test must have run again and passed by name: a test that is
   missing, skipped, or ignored in the subject blocks the proof. Deleting or
   skipping the failing test produces exactly the clean output of a real fix, so
-  it can never be reported as `resolved`.
+  it can never be reported as `resolved`. A Cargo test is named together with
+  its test binary, so a same-named test of another crate does not count
+  (see [coding-providers.md](coding-providers.md)). A test file or module that
+  could not be imported (pytest, unittest, Jest, Vitest) counts as passed when
+  a test inside it passes.
+- **The files the baseline's errors are in still exist** — a compile error
+  disappears when its file is deleted. When a Cargo or Go build fails, prog
+  keeps the existing files its errors point at, and looks for them again when
+  the next run of that command is recorded. A file that is gone by then blocks
+  the proof (`tests/bad.rs had the error and no longer exists`). A file that
+  is kept but no longer compiled (`#![cfg(any())]`, a Go build tag, a target
+  removed from the manifest) is not noticed.
 - **Each baseline failure is named, and its pass is named too** — quiet output
   (`pytest -q`, `cargo test -q`) names only failures. "The failing test now
   passes" and "the failing test was deleted and a new passing test took its
@@ -125,18 +142,12 @@ hashed profile change tokens, or equal hashed MCP modification annotations.
 Cache age alone never supplies this proof; see
 [source-state evidence](source-state.md).
 
-`prog run`'s per-line finding derivation only examines the first and last 10
-lines of stdout/stderr, even though the full output is captured and stored. A
-finding whose evidence lies outside that head/tail window — for example, an
-error line that moved from line 5 to line 15 across two runs — forces
-`can_prove_absence: false` rather than a false `resolved`, even though the
-full output is captured and retrievable via `prog evidence`. This does not
-yet reclassify such a finding as `persisting`; that requires deriving
-findings from the full text and is tracked as future work.
+`prog run` derives findings from every stored line of stdout and stderr, so an
+error line that moved from line 5 to line 20 across two runs is `persisting`.
 
-The same fail-closed rule applies to registered CLI/MCP text adapters that
-retain only head/tail lines and to payloads that reach the generic finding
-traversal's node or depth bound. Those observations record
+Absence fails closed for payloads beyond the proof bound of 10,000 values and
+lines or 64 levels. Findings are still searched for far beyond that bound; only
+the claim that something is missing is not made. Those observations record
 `derivation_windowed`, so a missing finding becomes `unknown`, never
 `resolved`. Within the traversal bound, delta derives every candidate before
 applying its separate 100-entry disclosure cap; the cap can shorten the

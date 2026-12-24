@@ -1,0 +1,62 @@
+{
+ "byte_count": 375,
+ "format": "text",
+ "head": [
+  "2026-01-01 INFO service started",
+  "2026-01-01 INFO run finished: 0 errors, 0 failed",
+  "2026-01-01 DEBUG entering critical section",
+  "2026-01-01 INFO retry aborted=false",
+  "2026-01-01 INFO no exception raised",
+  "2026-01-01 INFO non-fatal notice handled",
+  "2026-01-01 INFO ignored exceptions: 0",
+  "2026-01-01 INFO warnings=0",
+  "level=info msg=\"error handler ready\"",
+  "2026-01-01 INFO panic mode disabled"
+ ],
+ "line_count": 10,
+ "lines": [
+  {
+   "number": 1,
+   "text": "2026-01-01 INFO service started"
+  },
+  {
+   "number": 2,
+   "text": "2026-01-01 INFO run finished: 0 errors, 0 failed"
+  },
+  {
+   "number": 3,
+   "text": "2026-01-01 DEBUG entering critical section"
+  },
+  {
+   "number": 4,
+   "text": "2026-01-01 INFO retry aborted=false"
+  },
+  {
+   "number": 5,
+   "text": "2026-01-01 INFO no exception raised"
+  },
+  {
+   "number": 6,
+   "text": "2026-01-01 INFO non-fatal notice handled"
+  },
+  {
+   "number": 7,
+   "text": "2026-01-01 INFO ignored exceptions: 0"
+  },
+  {
+   "number": 8,
+   "text": "2026-01-01 INFO warnings=0"
+  },
+  {
+   "number": 9,
+   "text": "level=info msg=\"error handler ready\""
+  },
+  {
+   "number": 10,
+   "text": "2026-01-01 INFO panic mode disabled"
+  }
+ ],
+ "repeated_stack_traces": 0,
+ "tail": [],
+ "utf8_valid": true
+}

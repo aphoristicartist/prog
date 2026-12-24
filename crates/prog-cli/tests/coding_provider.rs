@@ -255,6 +255,7 @@ fn malformed_cargo_provider_keeps_raw_bytes_and_generic_findings() {
         cargo.to_str().unwrap(),
         "test",
         "--lib",
+        "--message-format=json",
     ]);
     assert!(output.status.success(), "{}", stdout(&output));
     let output: Value = serde_json::from_slice(&output.stdout).unwrap();

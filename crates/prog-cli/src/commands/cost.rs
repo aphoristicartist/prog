@@ -1,11 +1,17 @@
 //! Cost-report command family.
 
+use crate::commands::{
+    expand::expand_cursor, navigation::cursor_context, observe::observe_artifact,
+    paths::paths_cursor,
+};
 use crate::*;
 
 struct CostFlowEstimate {
     observe_tokens: u64,
     paths_tokens: u64,
     expansion_tokens: u64,
+    /// The requested expansions together show every value of the artifact.
+    expansions_show_everything: bool,
     warnings: Vec<String>,
 }
 
@@ -22,7 +28,7 @@ pub(crate) struct CostScenarioInput {
     pub(crate) notes: Vec<String>,
 }
 
-pub(crate) fn cost_report(args: &CostArgs) -> Result<CostReport> {
+pub(crate) async fn cost_report(args: &CostArgs, ctx: &InvocationContext) -> Result<CostReport> {
     if args.repeated_inspections == 0 {
         return Err(CoreError::BadArgs {
             operation: "cost".to_string(),
@@ -65,7 +71,7 @@ pub(crate) fn cost_report(args: &CostArgs) -> Result<CostReport> {
         .unwrap_or_else(|| sniff_mime_from_bytes(&raw).to_string());
     let raw_bytes = raw.len().try_into().unwrap_or(u64::MAX);
     let raw_tokens = approx_tokens_for_bytes(raw_bytes);
-    let flow = estimate_prog_cost_flow(&raw, &mime, &args.expand_paths)?;
+    let flow = measure_prog_cost_flow(args, &mime, raw_bytes, ctx).await?;
     let output_tokens = args.estimated_output_tokens;
     let raw_single_cost = token_cost(raw_tokens, output_tokens, input_price, output_price);
     let truncation_tokens = raw_tokens.min(profile.context_window_tokens);
@@ -137,7 +143,7 @@ pub(crate) fn cost_report(args: &CostArgs) -> Result<CostReport> {
             input_price,
             output_price,
             context_window_tokens: profile.context_window_tokens,
-            lossless: !args.expand_paths.is_empty(),
+            lossless: flow.expansions_show_everything,
             notes: vec![
                 "bounded observation plus path listing and requested exact expansions".to_string(),
             ],
@@ -151,7 +157,7 @@ pub(crate) fn cost_report(args: &CostArgs) -> Result<CostReport> {
             input_price,
             output_price,
             context_window_tokens: profile.context_window_tokens,
-            lossless: !args.expand_paths.is_empty(),
+            lossless: flow.expansions_show_everything,
             notes: vec![format!(
                 "models {} repeated inspections as one capture plus cached paths/expansions",
                 args.repeated_inspections
@@ -172,6 +178,18 @@ pub(crate) fn cost_report(args: &CostArgs) -> Result<CostReport> {
     if output_tokens > targeted_tokens.max(1) {
         warnings.push(
             "estimated output tokens dominate this scenario; input-token savings may not control total cost".to_string(),
+        );
+    }
+    if input_price == 0.0 && output_price == 0.0 {
+        warnings.push(
+            "both model prices are zero, so every savings ratio is 1; compare input_tokens instead"
+                .to_string(),
+        );
+    }
+    if !args.expand_paths.is_empty() && !flow.expansions_show_everything {
+        warnings.push(
+            "the requested expansions show only part of the artifact, so their scenarios are not lossless"
+                .to_string(),
         );
     }
     if args.expand_paths.is_empty() {
@@ -212,87 +230,106 @@ pub(crate) fn cost_report(args: &CostArgs) -> Result<CostReport> {
     })
 }
 
-fn estimate_prog_cost_flow(
-    raw: &[u8],
+/// Run the modelled flow through the real commands against a private temporary
+/// store and count what they would print. Hand-built stand-ins drift from the
+/// envelopes an agent actually pays for.
+async fn measure_prog_cost_flow(
+    args: &CostArgs,
     mime: &str,
-    expand_paths: &[String],
+    raw_bytes: u64,
+    ctx: &InvocationContext,
 ) -> Result<CostFlowEstimate> {
-    let normalized = normalize_observation(raw, mime)?;
-    let redacted = RawPayload::new(normalized.payload).redact(&RedactionPolicy::default());
-    let redacted_paths = redacted.redacted_paths;
-    let redacted = redacted.payload;
-    let redacted_bytes = canonical_json(redacted.as_value())?;
-    let payload_bytes = redacted_bytes.len().try_into().unwrap_or(u64::MAX);
-    let projection = project(redacted.as_value(), &PreviewPolicy::default(), "");
-    let observe_envelope = json!({
-        "schema": DISCLOSURE_SCHEMA,
-        "source_id": "observe",
-        "operation": "cost",
-        "summary": {
-            "kind": value_kind(redacted.as_value()),
-            "payload_bytes": payload_bytes,
-            "approx_tokens": approx_tokens_for_bytes(payload_bytes)
+    let directory = tempfile::tempdir()?;
+    let store = Store::open_silently(directory.path())?;
+    let mut ctx = InvocationContext::new(ctx.disclosure.clone()).with_view(ctx.view);
+    let observed = observe_artifact(
+        &store,
+        None,
+        &ObserveArgs {
+            file: Some(args.raw_file.clone()),
+            stdin: false,
+            max_input_bytes: Some(raw_bytes.max(1)),
+            timeout_ms: None,
+            mime: Some(mime.to_string()),
+            name: Some("cost".to_string()),
+            lens: None,
+            comparison_family: None,
+            selection_scopes: Vec::new(),
+            selection_exhaustive: false,
+            ttl_seconds: 3_600,
+            invocation_identity: None,
+            generated_by: None,
         },
-        "data_preview": projection.preview,
-        "omitted": projection.omitted,
-        "cursor": "pc1_cost_example",
-        "warnings": normalized.warnings,
-        "redacted_paths": redacted_paths.len()
-    });
-    let observe_tokens = approx_tokens_for_json(&observe_envelope)?;
+        &mut ctx,
+    )
+    .await?;
+    let observe_tokens = response_tokens(&observed, &ctx)?;
+    let cursor = observed
+        .cursor
+        .clone()
+        .ok_or_else(|| CoreError::Storage("the cost estimate could not be cached".to_string()))?;
 
-    let mut paths = Vec::new();
-    let truncated = collect_paths(redacted.as_value(), "", 6, 200, &mut paths);
-    let root_projection = project(redacted.as_value(), &PreviewPolicy::default(), "");
-    annotate_path_omissions(&mut paths, &root_projection.omitted);
-    append_missing_omitted_paths(&mut paths, &root_projection.omitted, 200);
-    let paths_doc = json!({
-        "schema": DISCLOSURE_SCHEMA,
-        "cursor": "pc1_cost_example",
-        "prefix": "",
-        "paths": paths,
-        "omitted": root_projection.omitted,
-        "truncated": truncated
-    });
-    let paths_tokens = approx_tokens_for_json(&paths_doc)?;
+    let paths = paths_cursor(
+        &store,
+        &PathsArgs {
+            cursor: cursor.clone(),
+            prefix: String::new(),
+            reason: None,
+            field: Vec::new(),
+            omitted_only: false,
+            expandable_only: false,
+            limit: 200,
+            depth: 6,
+        },
+        &ctx,
+    )?;
+    let paths_tokens = response_tokens(&paths, &ctx)?;
 
     let mut expansion_tokens = 0u64;
-    for path in expand_paths {
-        let slice = SliceRequest {
-            path: Some(path.clone()),
-            limit: None,
-            depth: None,
-            fields: Vec::new(),
-            omit: Vec::new(),
-            extra: Extra::new(),
-        };
-        let scoped = ScopedSlice::root(slice)?;
-        let (target_path, selected) = slice_value(&redacted, &scoped)?;
-        let expansion = project(&selected, &PreviewPolicy::default(), &target_path);
-        let expansion_envelope = json!({
-            "schema": DISCLOSURE_SCHEMA,
-            "source_id": "observe",
-            "operation": "cost",
-            "data_preview": expansion.preview,
-            "omitted": expansion.omitted,
-            "cursor": "pc1_cost_example",
-            "evidence_ref": {
-                "schema": "prog.evidence_ref",
-                "path": target_path
-            }
-        });
-        expansion_tokens =
-            expansion_tokens.saturating_add(approx_tokens_for_json(&expansion_envelope)?);
+    let mut shown_whole = BTreeSet::new();
+    for path in &args.expand_paths {
+        let expansion = expand_cursor(
+            &store,
+            &ExpandArgs {
+                cursor: cursor.clone(),
+                path: path.clone(),
+                limit: None,
+                offset: None,
+                depth: None,
+                fields: Vec::new(),
+                out: None,
+            },
+            &ctx,
+        )?;
+        expansion_tokens = expansion_tokens.saturating_add(response_tokens(&expansion, &ctx)?);
+        if let Some(observation) = &expansion.observation
+            && observation.completeness.status == "complete"
+        {
+            shown_whole.insert(observation.completeness.root_path.clone());
+        }
     }
 
+    let parser_is_lossy = observed
+        .observation
+        .as_ref()
+        .and_then(|observation| observation.extra.get("parser"))
+        .is_some_and(|parser| parser.get("lossy") == Some(&Value::Bool(true)));
+    let payload = cursor_context(&store, &cursor, "")?.payload;
     let mut warnings = Vec::new();
-    if truncated {
-        warnings.push("estimated path listing reached the default path limit".to_string());
+    if paths
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("path listing"))
+    {
+        warnings.push("estimated path listing reached the default path limits".to_string());
     }
-    if !redacted_paths.is_empty() {
+    let redacted_paths = observed
+        .observation
+        .as_ref()
+        .map_or(0, |observation| observation.completeness.redacted_count);
+    if redacted_paths > 0 {
         warnings.push(format!(
-            "cost estimate uses redacted payload; {} sensitive path(s) were removed before estimates",
-            redacted_paths.len()
+            "cost estimate uses redacted payload; {redacted_paths} sensitive path(s) were removed before estimates"
         ));
     }
 
@@ -300,8 +337,36 @@ fn estimate_prog_cost_flow(
         observe_tokens,
         paths_tokens,
         expansion_tokens,
+        expansions_show_everything: !parser_is_lossy
+            && redacted_paths == 0
+            && shows_everything(payload.as_value(), "", &shown_whole),
         warnings,
     })
+}
+
+/// Tokens of a response exactly as it would be printed.
+fn response_tokens<T: Serialize>(response: &T, ctx: &InvocationContext) -> Result<u64> {
+    let rendered = render_budgeted_json(serde_json::to_value(response)?, false, ctx)?;
+    Ok(approx_tokens_for_bytes(rendered.len() as u64 + 1))
+}
+
+/// Whether the fully shown paths together cover every value at or below `path`.
+fn shows_everything(value: &Value, path: &str, shown_whole: &BTreeSet<String>) -> bool {
+    if shown_whole.contains(path) {
+        return true;
+    }
+    match value {
+        Value::Array(items) if !items.is_empty() => {
+            items.iter().enumerate().all(|(index, item)| {
+                let path = prog_core::pointer::push(path, &index.to_string());
+                shows_everything(item, &path, shown_whole)
+            })
+        }
+        Value::Object(map) if !map.is_empty() => map.iter().all(|(key, item)| {
+            shows_everything(item, &prog_core::pointer::push(path, key), shown_whole)
+        }),
+        _ => false,
+    }
 }
 
 pub(crate) fn cost_scenario(input: CostScenarioInput) -> CostScenario {
@@ -318,7 +383,16 @@ pub(crate) fn cost_scenario(input: CostScenarioInput) -> CostScenario {
         total_estimated_cost_usd: total,
         baseline_input_tokens: input.baseline_input_tokens,
         baseline_estimated_cost_usd: input.baseline_cost,
-        savings_ratio: ratio(input.baseline_cost, total),
+        // From the exact cost: a flow of a few tokens can round to zero.
+        savings_ratio: ratio(
+            input.baseline_cost,
+            exact_token_cost(
+                input.input_tokens,
+                input.output_tokens,
+                input.input_price,
+                input.output_price,
+            ),
+        ),
         fits_context: input.input_tokens <= input.context_window_tokens,
         lossless: input.lossless,
         notes: input.notes,
@@ -363,14 +437,6 @@ pub(crate) fn validate_nonnegative_price(price: f64, field: &str) -> Result<()> 
     }
 }
 
-pub(crate) fn approx_tokens_for_json(value: &Value) -> Result<u64> {
-    let bytes = serde_json::to_vec(value)?
-        .len()
-        .try_into()
-        .unwrap_or(u64::MAX);
-    Ok(approx_tokens_for_bytes(bytes))
-}
-
 pub(crate) fn approx_tokens_for_bytes(bytes: u64) -> u64 {
     bytes.saturating_add(3) / 4
 }
@@ -381,13 +447,29 @@ pub(crate) fn token_cost(
     input_price: f64,
     output_price: f64,
 ) -> f64 {
-    round_usd(
-        (input_tokens as f64 * input_price / 1_000_000.0)
-            + (output_tokens as f64 * output_price / 1_000_000.0),
-    )
+    round_usd(exact_token_cost(
+        input_tokens,
+        output_tokens,
+        input_price,
+        output_price,
+    ))
+}
+
+fn exact_token_cost(
+    input_tokens: u64,
+    output_tokens: u64,
+    input_price: f64,
+    output_price: f64,
+) -> f64 {
+    (input_tokens as f64 * input_price / 1_000_000.0)
+        + (output_tokens as f64 * output_price / 1_000_000.0)
 }
 
 pub(crate) fn ratio(baseline: f64, candidate: f64) -> f64 {
+    // Free against free costs the same.
+    if candidate <= 0.0 && baseline <= 0.0 {
+        return 1.0;
+    }
     if candidate <= 0.0 {
         return f64::INFINITY;
     }

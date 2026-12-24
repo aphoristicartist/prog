@@ -1,0 +1,57 @@
+{
+ "combined": [
+  {
+   "index": 0,
+   "stream": "stdout",
+   "text": "building\n0 errors, 0 warnings",
+   "byte_count": 30
+  }
+ ],
+ "command": {
+  "capture_id": "passing_run.failures",
+  "argv": [
+   "make",
+   "test"
+  ],
+  "argv_count": 2,
+  "cwd": "/work/repo",
+  "started_at": "2026-07-06T12:00:00.000Z",
+  "ended_at": "2026-07-06T12:00:00.000Z",
+  "duration_ms": 100,
+  "success": true,
+  "exit_code": 0,
+  "signal": null,
+  "timed_out": false,
+  "cancelled": false,
+  "spawn_error": null,
+  "out": null
+ },
+ "failure_sections": [],
+ "format": "run",
+ "provider": null,
+ "stderr": {
+  "format": "text",
+  "text": "",
+  "head": [],
+  "tail": [],
+  "line_count": 0,
+  "byte_count": 0,
+  "captured_bytes": 0,
+  "truncated": false,
+  "utf8_valid": true
+ },
+ "stdout": {
+  "format": "text",
+  "text": "building\n0 errors, 0 warnings",
+  "head": [
+   "building",
+   "0 errors, 0 warnings"
+  ],
+  "tail": [],
+  "line_count": 2,
+  "byte_count": 30,
+  "captured_bytes": 30,
+  "truncated": false,
+  "utf8_valid": true
+ }
+}

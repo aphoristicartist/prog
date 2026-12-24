@@ -29,5 +29,5 @@
     {"kind": "evidence", "path": "/records/{index}", "reason": "cite the selected log record"}
   ],
   "invariants": ["severity_comes_from_severitytext", "attributes_remain_expandable", "record_preview_is_bounded"],
-  "fixtures": {"positive": ["fixtures/otel-ndjson-normalized.json"], "negative": ["fixtures/counterexamples/text-log-normalized.json"]}
+  "fixtures": {"positive": ["fixtures/otel-ndjson-normalized.json"], "negative": ["fixtures/passing/otel-ndjson.json", "fixtures/counterexamples/text-log-normalized.json"]}
 }

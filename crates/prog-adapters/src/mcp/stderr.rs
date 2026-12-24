@@ -162,6 +162,22 @@ pub(super) fn normalize_text_capture(capture: &Capture) -> Value {
     })
 }
 
+/// The last diagnostics, short enough to quote in an error message.
+pub(super) fn excerpt(capture: &Capture) -> Option<String> {
+    const LINES: usize = 8;
+    const CHARS: usize = 600;
+    let (text, _) = redact_sensitive_text(&String::from_utf8_lossy(&capture.bytes));
+    let lines = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let tail = lines[lines.len().saturating_sub(LINES)..].join(" | ");
+    let skip = tail.chars().count().saturating_sub(CHARS);
+    let tail = tail.chars().skip(skip).collect::<String>();
+    (!tail.is_empty()).then_some(tail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,37 @@
+{
+ "byte_count": 284,
+ "format": "text",
+ "head": [
+  "2026-08-18T14:02:11.1Z ##[group]Run cargo test",
+  "2026-08-18T14:02:12.1Z test reports_error_when_login_failed ... ok",
+  "2026-08-18T14:02:12.2Z test result: ok. 12 passed; 0 failed; 0 ignored",
+  "2026-08-18T14:02:12.3Z Process completed with exit code 0",
+  "2026-08-18T14:02:12.4Z Post job cleanup."
+ ],
+ "line_count": 5,
+ "lines": [
+  {
+   "number": 1,
+   "text": "2026-08-18T14:02:11.1Z ##[group]Run cargo test"
+  },
+  {
+   "number": 2,
+   "text": "2026-08-18T14:02:12.1Z test reports_error_when_login_failed ... ok"
+  },
+  {
+   "number": 3,
+   "text": "2026-08-18T14:02:12.2Z test result: ok. 12 passed; 0 failed; 0 ignored"
+  },
+  {
+   "number": 4,
+   "text": "2026-08-18T14:02:12.3Z Process completed with exit code 0"
+  },
+  {
+   "number": 5,
+   "text": "2026-08-18T14:02:12.4Z Post job cleanup."
+  }
+ ],
+ "repeated_stack_traces": 0,
+ "tail": [],
+ "utf8_valid": true
+}

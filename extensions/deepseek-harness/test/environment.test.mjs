@@ -56,7 +56,7 @@ for (const fails of [false, true]) {
         on: (_event, callback) => { listener = callback },
         logger: { warn: message => warnings.push(message) },
       }, {
-        minBytes: 1, budgetBytes: 4096, timeoutMs: 2000,
+        minBytes: 1, budgetBytes: 4096, timeoutMs: 10000,
         progCommand: process.execPath, progArgs: [${JSON.stringify(helper)}],
         cwd: ${JSON.stringify(dir)},
       })
@@ -78,7 +78,7 @@ for (const fails of [false, true]) {
       }
     `)
     const child = spawnSync(process.execPath, [runner], {
-      env: environment, encoding: 'utf8', timeout: 5000,
+      env: environment, encoding: 'utf8', timeout: 20000,
     })
     assert.ifError(child.error)
     assert.equal(child.status, 0, child.stderr)

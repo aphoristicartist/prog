@@ -1,0 +1,20 @@
+{
+ "items": [
+  {
+   "number": 1,
+   "title": "Improve error messages",
+   "state": "open",
+   "user": {
+    "login": "octo"
+   },
+   "labels": [
+    {
+     "name": "docs"
+    }
+   ],
+   "comments": 0,
+   "html_url": "https://github.com/example/prog/issues/1",
+   "body": "Errors are vague."
+  }
+ ]
+}

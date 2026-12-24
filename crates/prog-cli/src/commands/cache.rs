@@ -8,6 +8,60 @@ struct CacheGetOutput {
     projection: prog_core::Projection,
 }
 
+/// Room for the budget reports and the page fields around the items.
+const PAGE_OVERHEAD_BYTES: usize = 1_024;
+
+/// Keep the leading items that fit the disclosure budget and point
+/// `next_offset` at the first one left out. One item is always kept, so a page
+/// makes progress; if that item alone is too large, the budget error says so.
+fn end_page_at_budget<T: Serialize>(
+    items: &mut Vec<T>,
+    next_offset: &mut Option<usize>,
+    offset: usize,
+    max_envelope_bytes: usize,
+) -> Result<()> {
+    let budget = max_envelope_bytes.saturating_sub(PAGE_OVERHEAD_BYTES);
+    let mut used = 0usize;
+    let mut fits = 0usize;
+    for item in items.iter() {
+        used = used.saturating_add(serde_json::to_vec(item)?.len() + 1);
+        if used > budget && fits > 0 {
+            break;
+        }
+        fits += 1;
+    }
+    if fits < items.len() {
+        items.truncate(fits);
+        *next_offset = Some(offset + fits);
+    }
+    Ok(())
+}
+
+/// A page has room for this many records, or for all when there are fewer.
+const RECORDS_PER_PAGE: usize = 8;
+
+/// A capture remembers every changed file of its repository. Leave out the
+/// last ones when the record would take more than `room`, and say how many.
+fn shorten_workspace(record: &mut prog_core::ObservationRecord, room: usize) -> Result<()> {
+    let mut used = serde_json::to_vec(record)?.len();
+    let Some(workspace) = &mut record.workspace_state else {
+        return Ok(());
+    };
+    let mut omitted = 0usize;
+    while used > room
+        && let Some(path) = workspace.dirty.pop()
+    {
+        used = used.saturating_sub(serde_json::to_vec(&path)?.len() + 1);
+        omitted += 1;
+    }
+    if omitted > 0 {
+        workspace
+            .extra
+            .insert("dirty_omitted".to_string(), json!(omitted));
+    }
+    Ok(())
+}
+
 pub(crate) fn cache_command(
     store: &Store,
     command: &CacheCommand,
@@ -15,12 +69,31 @@ pub(crate) fn cache_command(
     ctx: &mut InvocationContext,
 ) -> Result<ExitCode> {
     match command {
-        CacheCommand::List => {
-            write_success(&store.list_entries(100)?, pretty, ctx)?;
+        CacheCommand::List(args) => {
+            let mut list = store.list_entries_page(args.offset, args.limit)?;
+            end_page_at_budget(
+                &mut list.entries,
+                &mut list.next_offset,
+                args.offset,
+                ctx.max_envelope_bytes(),
+            )?;
+            write_success(&list, pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
         CacheCommand::Observations(args) => {
-            write_success(&store.list_observations(args.limit)?, pretty, ctx)?;
+            let mut list = store.list_observations_page(args.offset, args.limit)?;
+            let records = list.observations.len().clamp(1, RECORDS_PER_PAGE);
+            let page = ctx.max_envelope_bytes().saturating_sub(PAGE_OVERHEAD_BYTES);
+            for record in &mut list.observations {
+                shorten_workspace(record, page / records)?;
+            }
+            end_page_at_budget(
+                &mut list.observations,
+                &mut list.next_offset,
+                args.offset,
+                ctx.max_envelope_bytes(),
+            )?;
+            write_success(&list, pretty, ctx)?;
             Ok(ExitCode::SUCCESS)
         }
         CacheCommand::Get(args) => {

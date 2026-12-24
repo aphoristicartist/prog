@@ -632,6 +632,110 @@ fn storage_budget_persists_and_enforces_independent_age_and_byte_limits() {
 }
 
 #[test]
+fn extreme_ttls_never_panic_and_stay_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let hash = store.put_payload(&redacted(json!({"kept": true}))).unwrap();
+    for (key, ttl) in [
+        ("max", i64::MAX),
+        ("large", 9_000_000_000_000),
+        ("min", i64::MIN),
+    ] {
+        let entry = entry(key, &hash, ttl);
+        // Whatever was asked for, the stored time must parse again.
+        chrono::DateTime::parse_from_rfc3339(&entry.expires_at).unwrap();
+        store.put_entry(key, &entry).unwrap();
+        let cursor = store.create_cursor(key, "s", "o", "", ttl).unwrap();
+        assert_eq!(store.get_cursor(&cursor).is_ok(), ttl > 0, "{key}");
+        assert_eq!(store.get_entry(key).unwrap().is_some(), ttl > 0, "{key}");
+    }
+    assert_eq!(store.purge_expired(Utc::now()).unwrap().purged_entries, 1);
+}
+
+#[test]
+fn unreadable_expiry_counts_as_expired_and_can_be_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let hash = store.put_payload(&redacted(json!({"old": true}))).unwrap();
+    let mut entry = entry("odd", &hash, 60);
+    // Written by an earlier version for a very large --ttl-seconds.
+    entry.expires_at = "+287396-10-12T08:59:59Z".to_string();
+    store.put_entry("odd", &entry).unwrap();
+    assert!(store.get_entry("odd").unwrap().is_none());
+    assert_eq!(store.purge_expired(Utc::now()).unwrap().purged_entries, 1);
+}
+
+#[test]
+fn a_saved_out_of_range_retention_age_keeps_everything_and_blocks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let budget = |max_age_seconds| StorageBudget {
+        source: BudgetSource::StorePolicy,
+        max_age_seconds: Some(max_age_seconds),
+        ..StorageBudget::default()
+    };
+    store.set_storage_budget(&budget(3600)).unwrap();
+    for age in [
+        prog_core::MAX_LIFETIME_SECONDS + 1,
+        9_999_999_999_999,
+        u64::MAX,
+    ] {
+        let error = store.set_storage_budget(&budget(age)).unwrap_err();
+        assert_eq!(error.kind(), "bad_args");
+        assert_eq!(store.storage_budget().unwrap().max_age_seconds, Some(3600));
+    }
+    // A version without the check could save any value.
+    for age in [9_999_999_999_999, u64::MAX] {
+        store.release().unwrap();
+        write_raw_storage_budget(dir.path(), &budget(age));
+        let hash = store.put_payload(&redacted(json!({"n": 1}))).unwrap();
+        assert!(store.put_entry("kept", &entry("kept", &hash, 60)).unwrap());
+    }
+}
+
+/// Write a policy the way a version without range checks would have.
+fn write_raw_storage_budget(dir: &std::path::Path, budget: &StorageBudget) {
+    let db = redb::Database::create(dir.join("cache/data.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    {
+        let mut state = write
+            .open_table(redb::TableDefinition::<&str, &[u8]>::new("state"))
+            .unwrap();
+        let bytes = serde_json::to_vec(budget).unwrap();
+        state.insert("storage_budget", bytes.as_slice()).unwrap();
+    }
+    write.commit().unwrap();
+}
+
+#[test]
+fn profiles_reject_new_out_of_range_ttls_but_keep_working_with_a_saved_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let with_ttl = |current: Option<SourceProfile>, ttl| {
+        let mut profile = add_operation(current, "op");
+        profile.cache.ttl_seconds = Some(ttl);
+        profile
+    };
+    assert_eq!(
+        store
+            .update_profile("demo", |current| with_ttl(current, u64::MAX))
+            .unwrap_err()
+            .kind(),
+        "bad_args"
+    );
+    store
+        .update_profile("demo", |current| with_ttl(current, 60))
+        .unwrap();
+    let path = dir.path().join("profiles/demo.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["cache"]["ttl_seconds"] = json!(u64::MAX);
+    fs::write(&path, saved.to_string()).unwrap();
+    store
+        .update_profile("demo", |current| add_operation(current, "second"))
+        .unwrap();
+}
+
+#[test]
 fn observations_are_immutable_redacted_and_metadata_survive_payload_purge() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
@@ -821,6 +925,36 @@ fn store_uses_private_permissions() {
     );
 }
 
+/// `--dir .` must not lock other users out of a project directory.
+#[cfg(unix)]
+#[test]
+fn an_existing_directory_keeps_its_permissions_and_the_data_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("logs")).unwrap();
+    for path in [&project, &project.join("logs")] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let store = Store::open(&project).unwrap();
+    store
+        .put_payload(&redacted(json!({"value": "private"})))
+        .unwrap();
+    let mode = |path: &str| {
+        std::fs::metadata(project.join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(""), 0o755);
+    assert_eq!(mode("logs"), 0o755);
+    assert_eq!(mode("cache"), 0o700);
+    assert_eq!(mode("profiles"), 0o700);
+    assert_eq!(mode("cache/data.redb"), 0o600);
+}
+
 proptest! {
     #[test]
     fn persistence_redaction_is_idempotent_and_removes_secret_values(secret in "[A-Z0-9]{8,32}") {
@@ -944,4 +1078,127 @@ fn add_operation(current: Option<SourceProfile>, id: &str) -> SourceProfile {
         });
     }
     profile
+}
+
+/// A store can come from somewhere else (`./.prog` in a cloned repository), so
+/// a link in it must never make prog write or delete outside it.
+#[cfg(unix)]
+mod links {
+    use std::{fs, os::unix::fs::symlink, path::Path};
+
+    use chrono::{TimeDelta, Utc};
+    use prog_core::{SourceProfile, Store};
+
+    /// The names prog gives to results it keeps outside the database.
+    fn kept_name(digit: char) -> String {
+        format!("{}.json", digit.to_string().repeat(64))
+    }
+
+    fn victims(dir: &Path) -> Vec<String> {
+        let names = vec!["notes.txt".to_string(), kept_name('a')];
+        for name in &names {
+            fs::write(dir.join(name), "keep me").unwrap();
+        }
+        names
+    }
+
+    #[test]
+    fn purge_does_not_follow_a_linked_directory() {
+        let outside = tempfile::tempdir().unwrap();
+        let names = victims(outside.path());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        symlink(outside.path(), dir.path().join("cache/unsaved")).unwrap();
+        store
+            .purge_expired(Utc::now() + TimeDelta::days(30))
+            .unwrap();
+        store.purge_all().unwrap();
+        for name in names {
+            assert!(outside.path().join(&name).exists(), "{name} was deleted");
+        }
+    }
+
+    #[test]
+    fn purge_removes_only_results_that_prog_kept() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("target"), "keep me").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let unsaved = dir.path().join("cache/unsaved");
+        fs::create_dir(&unsaved).unwrap();
+        victims(&unsaved);
+        fs::write(unsaved.join(format!("{}.tmp", kept_name('b'))), "half").unwrap();
+        fs::create_dir(unsaved.join(kept_name('c'))).unwrap();
+        symlink(outside.path().join("target"), unsaved.join(kept_name('d'))).unwrap();
+        store.purge_all().unwrap();
+        assert!(unsaved.join("notes.txt").exists());
+        assert!(!unsaved.join(kept_name('a')).exists());
+        assert!(!unsaved.join(format!("{}.tmp", kept_name('b'))).exists());
+        assert!(unsaved.join(kept_name('c')).is_dir());
+        assert_eq!(fs::read(outside.path().join("target")).unwrap(), b"keep me");
+    }
+
+    /// An entry that cannot be read must not stop the database from being
+    /// erased.
+    #[test]
+    fn purge_erases_the_database_when_kept_results_cannot_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        fs::write(dir.path().join("cache/unsaved"), "not a directory").unwrap();
+        store.purge_all().unwrap();
+    }
+
+    #[test]
+    fn a_linked_database_file_is_refused_and_its_target_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        let empty = outside.path().join("empty");
+        fs::write(&empty, "").unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o644)).unwrap();
+        for target in [empty.clone(), outside.path().join("missing")] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("cache")).unwrap();
+            symlink(&target, dir.path().join("cache/data.redb")).unwrap();
+            let Err(error) = Store::open(dir.path()) else {
+                panic!("a link was followed");
+            };
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+        }
+        assert_eq!(fs::read(&empty).unwrap(), b"");
+        let mode = fs::metadata(&empty).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert!(!outside.path().join("missing").exists());
+    }
+
+    #[test]
+    fn a_linked_store_directory_is_used_but_a_linked_part_of_it_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        for part in ["cache", "profiles", "logs"] {
+            let dir = tempfile::tempdir().unwrap();
+            symlink(outside.path(), dir.path().join(part)).unwrap();
+            let Err(error) = Store::open(dir.path()) else {
+                panic!("a link was followed");
+            };
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{part}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        symlink(outside.path(), dir.path().join("store")).unwrap();
+        Store::open(dir.path().join("store")).unwrap();
+        assert!(outside.path().join("cache/data.redb").exists());
+    }
+
+    #[test]
+    fn a_linked_profile_lock_creates_nothing_outside_the_store() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("missing");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        symlink(&target, dir.path().join("profiles/demo.lock")).unwrap();
+        let profile: SourceProfile =
+            serde_json::from_str(include_str!("fixtures/cli_source_profile.json")).unwrap();
+        let result = store.update_profile("demo", |_| profile.clone());
+        assert!(result.is_err());
+        assert!(!target.exists());
+    }
 }

@@ -7,9 +7,9 @@
   "findings": [
     {"kind": "ci_error", "path": "/lines/*", "confidence": 0.97, "reason": "GitHub Actions log line carries a workflow command error annotation", "title": "GitHub Actions error", "severity": "error", "contains_any": ["##[error]"]},
     {"kind": "ci_warning", "path": "/lines/*", "confidence": 0.74, "reason": "GitHub Actions log line carries a workflow command warning annotation", "title": "GitHub Actions warning", "severity": "warning", "contains_any": ["##[warning]"]},
-    {"kind": "ci_failed_step", "path": "/lines/*", "confidence": 0.9, "reason": "GitHub Actions log line reports a step that exited nonzero", "title": "failed CI step", "severity": "error", "contains_any": ["process completed with exit code"]}
+    {"kind": "ci_failed_step", "path": "/lines/*", "confidence": 0.9, "reason": "GitHub Actions log line reports a step that exited nonzero", "title": "failed CI step", "severity": "error", "contains_any": ["process completed with exit code 1", "process completed with exit code 2", "process completed with exit code 3", "process completed with exit code 4", "process completed with exit code 5", "process completed with exit code 6", "process completed with exit code 7", "process completed with exit code 8", "process completed with exit code 9"]}
   ],
   "next_actions": [{"kind": "evidence", "path": "/lines/{index}", "reason": "cite the exact redacted workflow log line"}],
   "invariants": ["annotations_reference_existing_lines", "full_workflow_log_remains_expandable", "redaction_precedes_lens_projection"],
-  "fixtures": {"positive": ["fixtures/gh-actions-log-normalized.json"], "negative": ["fixtures/counterexamples/json-items.json"]}
+  "fixtures": {"positive": ["fixtures/gh-actions-log-normalized.json"], "negative": ["fixtures/passing/gh-actions-log.json", "fixtures/counterexamples/json-items.json"]}
 }

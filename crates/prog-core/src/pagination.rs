@@ -1,7 +1,7 @@
 //! Upstream auto-pagination helpers.
 //!
 //! Pure (no I/O): canonical pagination-shape detection from a page body and a
-//! `Link` header, deriving the next-page target, parsing an RFC 5980
+//! `Link` header, deriving the next-page target, parsing an RFC 8288
 //! `Link: rel="next"` header, merging page shapes monotonically (I5), and the
 //! page/byte/time cap types. The async fetch loop lives in the CLI, which
 //! composes these with the adapter so the pure decisions stay testable.
@@ -21,9 +21,42 @@ const CURSOR_FAMILY: &[&str] = &[
     "continuation",
     "continuation_token",
     "nextPageToken",
+    "next_page_token",
+    "nextCursor",
     "next_page",
     "starting_after",
     "after",
+];
+
+/// Response fields that name the *next* page. An explicit `null`, `false`, or
+/// empty value in one of these is the source saying there is no next page; the
+/// other cursor-family names may only echo the request.
+const NEXT_FAMILY: &[&str] = &[
+    "next",
+    "next_cursor",
+    "next_token",
+    "nextPageToken",
+    "next_page_token",
+    "nextCursor",
+    "next_page",
+];
+
+/// Request parameters that carry a cursor token, in the order they are tried.
+const CURSOR_PARAMS: &[&str] = &[
+    "cursor",
+    "page_token",
+    "next_token",
+    "starting_after",
+    "continuation_token",
+    "after",
+    "pageToken",
+    "nextToken",
+    "next_page_token",
+    "nextPageToken",
+    "next_cursor",
+    "nextCursor",
+    "continuation",
+    "continuationToken",
 ];
 
 /// Scan order for a cursor token inside an already-built hints object. The
@@ -66,7 +99,7 @@ pub enum PageTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
-    /// No next page was reported.
+    /// The source reported no next page.
     NoMore,
     /// The page-count cap was reached.
     PageCap,
@@ -74,6 +107,14 @@ pub enum StopReason {
     ByteCap,
     /// The wall-clock cap was reached.
     TimeCap,
+    /// A next page exists but could not be retrieved: timeout, transport
+    /// failure, refused link, or rejected arguments.
+    FetchFailed,
+    /// The next page was retrieved but the source answered with an error.
+    PageError,
+    /// The source says or may say more exists, but the request for it could not
+    /// be derived.
+    Unresolved,
 }
 
 impl StopReason {
@@ -83,69 +124,109 @@ impl StopReason {
             Self::PageCap => "page_cap",
             Self::ByteCap => "byte_cap",
             Self::TimeCap => "time_cap",
+            Self::FetchFailed => "fetch_failed",
+            Self::PageError => "page_error",
+            Self::Unresolved => "unresolved",
         }
     }
 
-    /// True when there is no remaining page to surface a resume action for.
+    /// True only when the chain is known to have ended. Every other reason
+    /// leaves pages unread, so callers must not treat the result as complete.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::NoMore)
     }
 }
 
 /// Detect canonical pagination hints from a page `body` and (optionally) an
-/// RFC 5980 `Link` header value. Pure: performs no I/O. The HTTP adapter is a
+/// RFC 8288 `Link` header value. Pure: performs no I/O. The HTTP adapter is a
 /// one-line caller; this is the single testable source of truth for "how does
 /// this page advertise its next page".
 ///
 /// The returned object is the hint shape consumed by [`next_args_from_hints`].
 /// All keys are optional:
-/// - `link_rel_next`: raw `Link` header value when it carries `rel="next"`.
-/// - `next_cursor`: a string-valued, non-URL continuation token, normalized
-///   from the first present member of the cursor family.
+/// - `link_rel_next`: `Link` header value when it carries `rel="next"`. The
+///   target may be relative here; the adapter that knows the request URL makes
+///   it absolute.
+/// - `next_cursor`: a non-empty, non-URL continuation token (string or
+///   integer), normalized from the first present member of the cursor family.
 /// - `cursor_param`: the response field name that supplied `next_cursor`.
-/// - `next_url`: a full-URL `next` field.
-/// - `has_more`: boolean "more pages exist" flag (`has_more` or `hasMore`).
+/// - `next_url`: a `next` field holding a URL or a path with a query.
+/// - `has_more`: "more pages exist" flag (`has_more` or `hasMore`). Without
+///   one: `false` when a `next*` field is present but explicitly empty, `true`
+///   when it names a next page in a form that cannot be followed.
 /// - `page_strategy`: `"page_number"` (body echoes `page` + `per_page` /
 ///   `page_size`) or `"offset_limit"` (body echoes `offset` + `limit`).
+/// - `page_limit`: the `limit` echoed next to `offset`.
+///
+/// Next links and tokens are read from the top level and from the places where
+/// Slack (`response_metadata.next_cursor`), OData (`@odata.nextLink`), JSON:API
+/// (`links.next`), and HAL (`_links.next`) keep them.
 pub fn extract_pagination_hints(body: &Value, link_header: Option<&str>) -> Option<Value> {
     let mut hints = Map::new();
 
     if let Some(link) = link_header
-        && link.to_ascii_lowercase().contains("rel=\"next\"")
+        && parse_link_rel_next(link).is_some()
     {
         hints.insert("link_rel_next".to_string(), Value::String(link.to_string()));
     }
 
     if let Value::Object(map) = body {
-        // Cursor family: first string-valued, non-URL member wins (priority order).
+        // Cursor family: first usable token wins (priority order).
         for &field in CURSOR_FAMILY {
-            if let Some(value) = map.get(field)
-                && let Some(token) = value.as_str()
-                && !is_url(token)
+            // An integer is only a token under a `next*` name; elsewhere it is
+            // usually a position echo, and `cursor: 0` often means "done".
+            if let Some(token) = map
+                .get(field)
+                .filter(|value| !value.is_number() || NEXT_FAMILY.contains(&field))
+                .and_then(token_value)
             {
-                hints.insert("next_cursor".to_string(), Value::String(token.to_string()));
+                hints.insert("next_cursor".to_string(), token);
                 hints.insert("cursor_param".to_string(), Value::String(field.to_string()));
                 break;
             }
         }
 
-        // `next` field: URL-valued -> next_url; non-URL string -> cursor token.
-        if let Some(next) = map.get("next").and_then(Value::as_str)
-            && !hints.contains_key("next_cursor")
-        {
-            if is_url(next) {
-                hints.insert("next_url".to_string(), Value::String(next.to_string()));
-            } else {
-                hints.insert("next_cursor".to_string(), Value::String(next.to_string()));
+        // `next` field: URL-valued -> next_url; otherwise a cursor token.
+        if let Some(next) = map.get("next") {
+            if let Some(url) = next.as_str().filter(|next| is_url_reference(next)) {
+                hints.insert("next_url".to_string(), Value::String(url.to_string()));
+            } else if !hints.contains_key("next_cursor")
+                && let Some(token) = token_value(next)
+            {
+                hints.insert("next_cursor".to_string(), token);
                 hints.insert(
                     "cursor_param".to_string(),
                     Value::String("next".to_string()),
                 );
             }
-        } else if let Some(next) = map.get("next").and_then(Value::as_str)
-            && is_url(next)
-        {
-            hints.insert("next_url".to_string(), Value::String(next.to_string()));
+        }
+
+        let mut declared_next = NEXT_FAMILY
+            .iter()
+            .filter_map(|field| map.get(*field))
+            .map(|value| match value {
+                Value::Null | Value::Bool(false) => NextField::End,
+                Value::String(text) if text.is_empty() => NextField::End,
+                Value::String(_) => NextField::Followable,
+                value if token_value(value).is_some() => NextField::Followable,
+                _ => NextField::Unusable,
+            })
+            .collect::<Vec<_>>();
+        for (key, target) in styled_next(map) {
+            declared_next.push(match target {
+                Ok(target) => {
+                    // A token is preferred over a link, and the top level over
+                    // the places below it.
+                    if !hints.contains_key("next_cursor") && !hints.contains_key("next_url") {
+                        if key == "next_cursor" {
+                            hints.insert("cursor_param".to_string(), Value::from(key));
+                        }
+                        hints.insert(key.to_string(), target);
+                    }
+                    NextField::Followable
+                }
+                Err(field) => field,
+            });
         }
 
         // has_more / hasMore.
@@ -153,6 +234,16 @@ pub fn extract_pagination_hints(body: &Value, link_header: Option<&str>) -> Opti
             if let Some(value) = map.get(key).and_then(Value::as_bool) {
                 hints.insert("has_more".to_string(), Value::Bool(value));
                 break;
+            }
+        }
+        if !["has_more", "next_cursor", "next_url"]
+            .iter()
+            .any(|key| hints.contains_key(*key))
+        {
+            if declared_next.contains(&NextField::Unusable) {
+                hints.insert("has_more".to_string(), Value::Bool(true));
+            } else if declared_next.contains(&NextField::End) {
+                hints.insert("has_more".to_string(), Value::Bool(false));
             }
         }
 
@@ -170,6 +261,9 @@ pub fn extract_pagination_hints(body: &Value, link_header: Option<&str>) -> Opti
                 "page_strategy".to_string(),
                 Value::String("offset_limit".to_string()),
             );
+            if let Some(limit) = map.get("limit").filter(|limit| limit.is_u64()) {
+                hints.insert("page_limit".to_string(), limit.clone());
+            }
         }
     }
 
@@ -180,24 +274,131 @@ pub fn extract_pagination_hints(body: &Value, link_header: Option<&str>) -> Opti
     }
 }
 
-/// Parse a `rel="next"` target URL from an RFC 5980 Link header value
-/// (case-insensitive `rel`). Returns the first `next` URL, if any.
+/// What one `next*` field says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextField {
+    /// There is no next page.
+    End,
+    /// The next page is named by a token or a link.
+    Followable,
+    /// The next page is named in a form that cannot be turned into a request.
+    Unusable,
+}
+
+/// The next page as common API styles name it outside the top-level fields:
+/// the hint key it belongs to, and its target or why there is none.
+fn styled_next(body: &Map<String, Value>) -> Vec<(&'static str, Result<Value, NextField>)> {
+    let token = body
+        .get("response_metadata")
+        .and_then(|metadata| metadata.get("next_cursor"))
+        .map(|value| match value {
+            Value::Null => Err(NextField::End),
+            Value::String(text) if text.is_empty() => Err(NextField::End),
+            value => token_value(value).ok_or(NextField::Unusable),
+        });
+    let links = [
+        body.get("@odata.nextLink"),
+        body.get("links").and_then(|links| links.get("next")),
+        body.get("_links").and_then(|links| links.get("next")),
+    ];
+    token
+        .map(|token| ("next_cursor", token))
+        .into_iter()
+        .chain(
+            links
+                .into_iter()
+                .flatten()
+                .map(|link| ("next_url", link_target(link))),
+        )
+        .collect()
+}
+
+/// A link written as a URL reference or as an object with an `href`.
+fn link_target(link: &Value) -> Result<Value, NextField> {
+    // A templated link needs values that only the caller knows.
+    if link.get("templated") == Some(&Value::Bool(true)) {
+        return Err(NextField::Unusable);
+    }
+    match link.get("href").unwrap_or(link) {
+        Value::Null => Err(NextField::End),
+        Value::String(url) if url.is_empty() => Err(NextField::End),
+        Value::String(url) => Ok(Value::String(url.clone())),
+        _ => Err(NextField::Unusable),
+    }
+}
+
+/// The number of records on a page: the length of the only array at the top
+/// level or, when there is none, directly below it. With several arrays there
+/// is no telling which one holds the records.
+pub fn page_record_count(body: &Value) -> Option<usize> {
+    fn only_array<'v>(values: impl Iterator<Item = &'v Value>) -> Option<Option<usize>> {
+        let mut arrays = values.filter_map(Value::as_array);
+        let first = arrays.next()?;
+        Some(arrays.next().is_none().then_some(first.len()))
+    }
+    match body {
+        Value::Array(records) => Some(records.len()),
+        Value::Object(map) => only_array(map.values())
+            .or_else(|| {
+                only_array(
+                    map.values()
+                        .filter_map(Value::as_object)
+                        .flat_map(Map::values),
+                )
+            })
+            .flatten(),
+        _ => None,
+    }
+}
+
+/// Parse the `rel="next"` target from an RFC 8288 Link header value. Relation
+/// names are case-insensitive, may be unquoted, and may share one `rel` with
+/// other relations; targets and quoted parameters may contain commas. The
+/// target is returned as written, so it can be a relative reference.
 pub fn parse_link_rel_next(link_header: &str) -> Option<String> {
-    for section in link_header.split(',') {
-        let lower = section.to_ascii_lowercase();
-        if !(lower.contains("rel=\"next\"") || lower.contains("rel=next")) {
-            continue;
+    let mut rest = link_header;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let end = after.find('>')?;
+        let target = after[..end].trim();
+        let params = &after[end + 1..];
+        let params_end = link_params_end(params);
+        if link_params_have_next(&params[..params_end]) && !target.is_empty() {
+            return Some(target.to_string());
         }
-        let Some(start) = section.find('<') else {
-            continue;
-        };
-        let after = &section[start + 1..];
-        let Some(end) = after.find('>') else {
-            continue;
-        };
-        return Some(after[..end].trim().to_string());
+        rest = &params[params_end..];
     }
     None
+}
+
+/// Byte offset of the comma that ends one link's parameters, ignoring commas
+/// inside quoted strings.
+fn link_params_end(params: &str) -> usize {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in params.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => return index,
+            _ => {}
+        }
+    }
+    params.len()
+}
+
+fn link_params_have_next(params: &str) -> bool {
+    params.split(';').any(|param| {
+        param.split_once('=').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("rel")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|relation| relation.eq_ignore_ascii_case("next"))
+        })
+    })
 }
 
 /// Derive the next-page target from a page's pagination `hints` (the shape
@@ -205,69 +406,131 @@ pub fn parse_link_rel_next(link_header: &str) -> Option<String> {
 /// this page.
 ///
 /// Resolution order: a cursor token (written to the caller's existing
-/// cursor-ish param, or `page_token`), then a page-number increment, then an
-/// offset/limit increment, then a Link `rel="next"` URL, then a normalized
-/// `next_url`. Cursor/page are tried FIRST because the follow loop can chase
-/// them directly; URL continuation requires the adapter `execute_url` path, so
-/// it is only chosen when no followable cursor/page is present (otherwise a
-/// Link header would silently preempt a usable cursor). Returns `None` when
-/// there is no next page.
+/// cursor-ish param, or `page_token`), then a Link `rel="next"` URL, then a
+/// normalized `next_url`, then a page-number increment, then an offset/limit
+/// increment. What the source names comes before what is only computed: a
+/// server that returns fewer records than the caller's `limit` names the right
+/// next page, while adding `limit` to `offset` would skip records.
+/// `has_more: false` rules out every derived request; only an explicit next
+/// link outranks it. Returns `None` when there is no next page.
 pub fn next_args_from_hints(hints: &Value, current_args: &Value) -> Option<PageTarget> {
-    let base = match current_args {
+    next_target(hints, current_args, None, PagePosition::Arguments(None))
+}
+
+/// Like [`next_args_from_hints`], for an operation whose accepted argument
+/// names are known. A token is only written to a parameter the operation
+/// accepts, so an optional cursor argument omitted on page 1 still receives it.
+pub fn next_target_for_operation(
+    hints: &Value,
+    current_args: &Value,
+    declared_args: &[String],
+    position: PagePosition,
+) -> Option<PageTarget> {
+    next_target(hints, current_args, Some(declared_args), position)
+}
+
+/// What tells where the current page is in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagePosition {
+    /// The arguments; the page holds this many records, when that is known
+    /// (see [`page_record_count`]).
+    Arguments(Option<usize>),
+    /// A followed link, so nothing can be computed from the arguments.
+    Link,
+}
+
+/// True when the page says how far the next offset is: by the records it holds
+/// or by the limit it applied. Without that, adding the caller's `limit` to
+/// `offset` may skip the records a lower server limit left out.
+pub fn offset_step_is_known(hints: &Value, records: Option<usize>) -> bool {
+    records.is_some() || hints.get("page_limit").is_some_and(Value::is_u64)
+}
+
+/// True when the source named the next page by a token or a link. Such a source
+/// ends the chain with a page that names none. A bare "more pages exist" flag
+/// has no such convention: a later page without the flag proves nothing.
+pub fn names_next_page(hints: &Value) -> bool {
+    ["next_cursor", "next_url", "link_rel_next"]
+        .iter()
+        .any(|key| hints.get(*key).is_some())
+}
+
+/// True when the hints do not prove the chain ended: the source says more
+/// exists, names a next page, or describes paging without saying whether this
+/// was the last page. A chain must not be called finished while this holds.
+pub fn chain_may_continue(hints: &Value) -> bool {
+    match hints.get("has_more").and_then(Value::as_bool) {
+        Some(more) => more,
+        None => ["next_cursor", "next_url", "link_rel_next", "page_strategy"]
+            .iter()
+            .any(|key| hints.get(*key).is_some()),
+    }
+}
+
+fn next_target(
+    hints: &Value,
+    current_args: &Value,
+    declared_args: Option<&[String]>,
+    position: PagePosition,
+) -> Option<PageTarget> {
+    let mut next_args = match current_args {
         Value::Object(map) => map.clone(),
         _ => Map::new(),
     };
+    let ended = hints.get("has_more") == Some(&Value::Bool(false));
 
     // 1. A cursor token (URL-valued `next` is excluded here).
-    if let Some(token) = cursor_token_from_hints(hints) {
-        let param = cursor_param(&base).unwrap_or_else(|| "page_token".to_string());
-        let mut next_args = base;
-        next_args.insert(param, Value::String(token));
-        return Some(PageTarget::Args(Value::Object(next_args)));
-    }
-
-    let has_more = hints
-        .get("has_more")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let page_strategy = hints.get("page_strategy").and_then(Value::as_str);
-
-    // 2. Page-number increment.
-    if (has_more || page_strategy == Some("page_number") || base.contains_key("page"))
-        && let Some(page) = base.get("page").and_then(Value::as_u64)
+    if !ended
+        && let Some(token) = cursor_token_from_hints(hints)
+        && let Some(param) = cursor_param(&next_args, hints, declared_args)
     {
-        let mut next_args = base;
-        next_args.insert("page".to_string(), Value::from(page.saturating_add(1)));
+        next_args.insert(param, token);
         return Some(PageTarget::Args(Value::Object(next_args)));
     }
 
-    // 3. Offset/limit increment: offset advances by `limit`.
-    let wants_offset = page_strategy == Some("offset_limit")
-        || (base.contains_key("offset") && base.contains_key("limit"));
-    if wants_offset
-        && let (Some(offset), Some(limit)) = (
-            base.get("offset").and_then(Value::as_u64),
-            base.get("limit").and_then(Value::as_u64),
-        )
-    {
-        let mut next_args = base;
-        next_args.insert(
-            "offset".to_string(),
-            Value::from(offset.saturating_add(limit)),
-        );
-        return Some(PageTarget::Args(Value::Object(next_args)));
-    }
-
-    // 4. Link rel="next" URL.
+    // 2. Link rel="next" URL.
     if let Some(link) = hints.get("link_rel_next").and_then(Value::as_str)
         && let Some(url) = parse_link_rel_next(link)
     {
         return Some(PageTarget::Url(url));
     }
 
-    // 5. Normalized next_url.
+    // 3. Normalized next_url.
     if let Some(url) = hints.get("next_url").and_then(Value::as_str) {
         return Some(PageTarget::Url(url.to_string()));
+    }
+
+    let PagePosition::Arguments(records) = position else {
+        return None;
+    };
+    if ended {
+        return None;
+    }
+    let argument = |name: &str| next_args.get(name).and_then(Value::as_u64);
+
+    // 4. Page-number increment. `has_more`, a page strategy, or the caller's
+    // own `page` argument all identify page-number paging.
+    if let Some(page) = argument("page") {
+        next_args.insert("page".to_string(), Value::from(page.saturating_add(1)));
+        return Some(PageTarget::Args(Value::Object(next_args)));
+    }
+
+    // 5. Offset/limit increment, by no more than the page is known to hold.
+    if let (Some(offset), Some(limit)) = (argument("offset"), argument("limit")) {
+        let known = [
+            hints.get("page_limit").and_then(Value::as_u64),
+            records.and_then(|records| u64::try_from(records).ok()),
+        ];
+        let step = known
+            .into_iter()
+            .flatten()
+            .filter(|step| *step > 0)
+            .fold(limit, u64::min);
+        next_args.insert(
+            "offset".to_string(),
+            Value::from(offset.saturating_add(step)),
+        );
+        return Some(PageTarget::Args(Value::Object(next_args)));
     }
 
     None
@@ -292,36 +555,59 @@ pub fn pagination_allowed(effects: &crate::EffectSet) -> bool {
     effects.read_only && !effects.mutating && !effects.shell && !effects.sensitive
 }
 
-fn cursor_param(args: &Map<String, Value>) -> Option<String> {
-    for candidate in [
-        "cursor",
-        "page_token",
-        "next_token",
-        "starting_after",
-        "continuation_token",
-        "after",
-    ] {
-        if args.contains_key(candidate) {
-            return Some(candidate.to_string());
-        }
+/// The request parameter that should carry the token: one the caller already
+/// uses, then one the operation declares, then the generic default when the
+/// operation's parameters are unknown.
+fn cursor_param(
+    args: &Map<String, Value>,
+    hints: &Value,
+    declared_args: Option<&[String]>,
+) -> Option<String> {
+    let response_field = hints.get("cursor_param").and_then(Value::as_str);
+    // A response `next_page` value is the next value of a `page` argument.
+    let candidates = response_field
+        .filter(|field| *field == "next_page")
+        .map(|_| "page")
+        .into_iter()
+        .chain(CURSOR_PARAMS.iter().copied())
+        .chain(response_field);
+    let mut candidates = candidates.collect::<Vec<_>>();
+    if let Some(found) = candidates.iter().find(|name| args.contains_key(**name)) {
+        return Some((*found).to_string());
     }
-    None
+    let Some(declared) = declared_args else {
+        return Some("page_token".to_string());
+    };
+    candidates.retain(|name| declared.iter().any(|declared| declared == name));
+    candidates.first().map(|name| (*name).to_string())
 }
 
-fn cursor_token_from_hints(hints: &Value) -> Option<String> {
+fn cursor_token_from_hints(hints: &Value) -> Option<Value> {
     let map = hints.as_object()?;
-    for &field in CURSOR_TOKEN_PRIORITY {
-        if let Some(token) = map.get(field).and_then(Value::as_str)
-            && !is_url(token)
-        {
-            return Some(token.to_string());
-        }
-    }
-    None
+    CURSOR_TOKEN_PRIORITY
+        .iter()
+        .find_map(|field| map.get(*field).and_then(token_value))
 }
 
-fn is_url(value: &str) -> bool {
-    value.starts_with("http://") || value.starts_with("https://")
+/// A usable continuation token: a non-empty string that is not a URL, or an
+/// integer.
+fn token_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(token) if !token.is_empty() && !is_url_reference(token) => {
+            Some(value.clone())
+        }
+        Value::Number(number) if number.is_u64() || number.is_i64() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// An absolute http(s) URL, or a rooted or query-only relative reference with a
+/// query. A bare leading `/` is not enough: base64 tokens may start with one.
+fn is_url_reference(value: &str) -> bool {
+    value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with('?')
+        || (value.starts_with('/') && value.contains('?'))
 }
 
 #[cfg(test)]
@@ -330,7 +616,7 @@ mod tests {
     use crate::shape::infer;
 
     #[test]
-    fn parses_rfc5980_link_rel_next_case_insensitively() {
+    fn parses_rfc8288_link_rel_next_case_insensitively() {
         let link = "<https://api.example.com/page2>; rel=\"next\", <https://api.example.com/last>; rel=\"last\"";
         assert_eq!(
             parse_link_rel_next(link).as_deref(),
@@ -343,6 +629,250 @@ mod tests {
         );
         // No next rel.
         assert!(parse_link_rel_next("<https://x/p1>; rel=\"prev\"").is_none());
+    }
+
+    #[test]
+    fn link_targets_with_commas_shared_relations_and_unquoted_rels_are_found() {
+        for (header, expected) in [
+            (
+                "<https://x/i?ids=1,2>; rel=\"next\"",
+                Some("https://x/i?ids=1,2"),
+            ),
+            ("<https://x/2>; rel=next", Some("https://x/2")),
+            (
+                "<https://x/2>; title=\"a, b\"; rel=\"next last\"",
+                Some("https://x/2"),
+            ),
+            (
+                "<https://x/1>; rel=\"prev\", </2>; rel=\"next\"",
+                Some("/2"),
+            ),
+            // `next` outside a rel value, or as part of another word, is not a relation.
+            ("<https://x/1>; title=\"next\"; rel=\"prev\"", None),
+            ("<https://x/1>; rel=\"nextish\"", None),
+            ("<>; rel=\"next\"", None),
+            ("https://x/2; rel=\"next\"", None),
+        ] {
+            assert_eq!(parse_link_rel_next(header).as_deref(), expected, "{header}");
+        }
+    }
+
+    #[test]
+    fn explicit_end_markers_outrank_derived_requests_but_not_a_next_link() {
+        // `has_more: false` beats the page and offset arguments and an echoed cursor.
+        for (body, args) in [
+            (json!({"has_more": false}), json!({"page": 1})),
+            (
+                json!({"hasMore": false, "offset": 0, "limit": 5}),
+                json!({"offset": 0, "limit": 5}),
+            ),
+            (
+                json!({"has_more": false, "cursor": "echo"}),
+                json!({"cursor": "echo"}),
+            ),
+            (
+                json!({"next": null, "page": 3, "per_page": 5}),
+                json!({"page": 3}),
+            ),
+            (json!({"next_cursor": ""}), json!({"cursor": "start"})),
+            (json!({"nextPageToken": null}), json!({"page": 1})),
+        ] {
+            let hints = extract_pagination_hints(&body, None).unwrap();
+            assert_eq!(next_args_from_hints(&hints, &args), None, "{body}");
+            assert!(!chain_may_continue(&hints), "{body}");
+        }
+        let hints =
+            extract_pagination_hints(&json!({"has_more": false}), Some("</2>; rel=\"next\""))
+                .unwrap();
+        assert_eq!(
+            next_args_from_hints(&hints, &json!({"page": 1})),
+            Some(PageTarget::Url("/2".to_string()))
+        );
+        // A null echo of the request cursor is not an end marker.
+        assert_eq!(
+            extract_pagination_hints(&json!({"cursor": null}), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_chain_without_a_proven_end_may_continue() {
+        for body in [
+            json!({"has_more": true}),
+            json!({"next_cursor": "t"}),
+            json!({"page": 1, "per_page": 20}),
+        ] {
+            let hints = extract_pagination_hints(&body, None).unwrap();
+            assert!(chain_may_continue(&hints), "{body}");
+        }
+    }
+
+    #[test]
+    fn tokens_go_only_to_parameters_the_operation_accepts() {
+        let hints = extract_pagination_hints(&json!({"nextPageToken": "t"}), None).unwrap();
+        let declared = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            next_target_for_operation(
+                &hints,
+                &json!({}),
+                &declared(&["q", "pageToken"]),
+                PagePosition::Arguments(None)
+            ),
+            Some(PageTarget::Args(json!({"pageToken": "t"})))
+        );
+        assert_eq!(
+            next_target_for_operation(
+                &hints,
+                &json!({}),
+                &declared(&["q"]),
+                PagePosition::Arguments(None)
+            ),
+            None
+        );
+        let hints = extract_pagination_hints(&json!({"next_page": 2}), None).unwrap();
+        assert_eq!(
+            next_target_for_operation(
+                &hints,
+                &json!({}),
+                &declared(&["page"]),
+                PagePosition::Arguments(None)
+            ),
+            Some(PageTarget::Args(json!({"page": 2})))
+        );
+        assert_eq!(extract_pagination_hints(&json!({"cursor": 0}), None), None);
+    }
+
+    #[test]
+    fn next_pages_below_the_top_level_are_named_ended_or_unusable() {
+        let hints = |body: Value| extract_pagination_hints(&body, None);
+        for (body, key, expected) in [
+            (
+                json!({"response_metadata": {"next_cursor": "c2"}}),
+                "next_cursor",
+                json!("c2"),
+            ),
+            (
+                json!({"@odata.nextLink": "Items?$skiptoken=2"}),
+                "next_url",
+                json!("Items?$skiptoken=2"),
+            ),
+            (
+                json!({"links": {"next": "/items?page=2"}}),
+                "next_url",
+                json!("/items?page=2"),
+            ),
+            (
+                json!({"links": {"next": {"href": "/items/2"}}}),
+                "next_url",
+                json!("/items/2"),
+            ),
+            (
+                json!({"_links": {"next": {"href": "/items/2", "templated": false}}}),
+                "next_url",
+                json!("/items/2"),
+            ),
+            // Explicit ends.
+            (
+                json!({"response_metadata": {"next_cursor": ""}}),
+                "has_more",
+                json!(false),
+            ),
+            (json!({"links": {"next": null}}), "has_more", json!(false)),
+            (json!({"next": false}), "has_more", json!(false)),
+            // A next page nobody can ask for is still a next page.
+            (
+                json!({"_links": {"next": {"href": "/i{?p}", "templated": true}}}),
+                "has_more",
+                json!(true),
+            ),
+            (json!({"links": {"next": 2}}), "has_more", json!(true)),
+            (json!({"next": {"page": 2}}), "has_more", json!(true)),
+            // The top level wins, and an explicit flag stays as it is.
+            (
+                json!({"next_cursor": "top", "links": {"next": "/i?p=2"}}),
+                "next_cursor",
+                json!("top"),
+            ),
+            (
+                json!({"has_more": true, "links": {"next": null}}),
+                "has_more",
+                json!(true),
+            ),
+        ] {
+            let found = hints(body.clone()).unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(found[key], expected, "{body}");
+        }
+        // The absence of a link in a page that has other links is no statement
+        // on its own.
+        assert_eq!(hints(json!({"_links": {"self": "/items"}})), None);
+    }
+
+    #[test]
+    fn offsets_advance_by_what_is_known_of_the_page() {
+        let next = |body: Value| {
+            let hints = extract_pagination_hints(&body, None).unwrap();
+            let records = page_record_count(&body);
+            let target = next_target_for_operation(
+                &hints,
+                &json!({"offset": 0, "limit": 1000}),
+                &[],
+                PagePosition::Arguments(records),
+            );
+            let Some(PageTarget::Args(args)) = target else {
+                panic!("{body}");
+            };
+            (
+                args["offset"].as_u64().unwrap(),
+                offset_step_is_known(&hints, records),
+            )
+        };
+        for (body, expected) in [
+            (json!({"items": [1, 2], "has_more": true}), (2, true)),
+            (
+                json!({"data": {"rows": [1, 2]}, "has_more": true}),
+                (2, true),
+            ),
+            (json!({"offset": 0, "limit": 100}), (100, true)),
+            // A server that echoes the request but returns less.
+            (
+                json!({"items": [1, 2], "offset": 0, "limit": 1000}),
+                (2, true),
+            ),
+            // An empty page must not stop the chain in place.
+            (json!({"items": [], "has_more": true}), (1000, true)),
+            (
+                json!({"items": [1, 2], "errors": [], "has_more": true}),
+                (1000, false),
+            ),
+        ] {
+            assert_eq!(next(body.clone()), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_page_reached_by_a_link_is_not_counted_from_the_arguments() {
+        let hints = json!({"has_more": true});
+        let declared = ["page".to_string()];
+        let target =
+            |position| next_target_for_operation(&hints, &json!({"page": 1}), &declared, position);
+        assert_eq!(
+            target(PagePosition::Arguments(None)),
+            Some(PageTarget::Args(json!({"page": 2})))
+        );
+        assert_eq!(target(PagePosition::Link), None);
+    }
+
+    #[test]
+    fn relative_next_fields_are_urls_but_slash_led_tokens_are_not() {
+        let hints = extract_pagination_hints(&json!({"next": "/items?page=2"}), None).unwrap();
+        assert_eq!(hints["next_url"], "/items?page=2");
+        let hints = extract_pagination_hints(&json!({"next": "/9j/4AAQ=="}), None).unwrap();
+        assert_eq!(hints["next_cursor"], "/9j/4AAQ==");
     }
 
     #[test]

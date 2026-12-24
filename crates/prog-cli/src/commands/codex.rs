@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::commands::shim::{default_shim_dir, project_store_dir, shim_install};
+use crate::commands::shim::{default_shim_dir, project_store_dir, refresh_default_shims};
 use crate::*;
 
 /// Replace this process with `codex`. Returns only on failure.
@@ -40,10 +40,7 @@ pub(crate) fn codex_launch(args: &CodexArgs) -> CoreError {
 
 fn prepare(args: &CodexArgs) -> Result<std::process::Command> {
     let shims = default_shim_dir();
-    shim_install(&ShimInstallArgs {
-        dir: Some(shims.clone()),
-        tools: Vec::new(),
-    })?;
+    refresh_default_shims(&shims)?;
     let explicit_store = std::env::var_os("PROG_DIR").filter(|dir| !dir.is_empty());
     let store = match &explicit_store {
         Some(dir) => PathBuf::from(dir),

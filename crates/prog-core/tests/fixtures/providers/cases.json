@@ -344,7 +344,7 @@
   },
   {
     "name": "cargo-malformed-fallback",
-    "argv": ["cargo", "test", "--lib"],
+    "argv": ["cargo", "test", "--lib", "--message-format=json"],
     "stdout": "{malformed}\ntest module::case ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n",
     "stderr": "",
     "capture_complete": true,

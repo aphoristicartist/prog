@@ -13,7 +13,9 @@ use crate::Extra;
 
 const DEFAULT_DIRTY_FILE_CAP: usize = 128;
 const MAX_HASH_BYTES: u64 = 1_048_576;
-const WORKSPACE_HASH_ALGORITHM: &str = "sha256-v1-max-1048576-no-symlink";
+/// Key in `WorkspacePathState::extra`, present only for executable files.
+const EXECUTABLE: &str = "executable";
+const WORKSPACE_HASH_ALGORITHM: &str = "sha256-mode-v2-max-1048576-no-symlink";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -176,6 +178,11 @@ pub fn capture_workspace_with_cap(path: &Path, dirty_file_cap: usize) -> Workspa
         if let Some(reason) = reason {
             extra.insert("hash_omitted_reason".to_string(), reason.into());
         }
+        // Status and digest are the same before and after a mode change of an
+        // already modified file.
+        if sha256.is_some() && is_executable(&file) {
+            extra.insert(EXECUTABLE.to_string(), true.into());
+        }
         if let Some(rename_from) = rename_from {
             extra.insert("rename_from".to_string(), rename_from.into());
         }
@@ -255,6 +262,9 @@ pub fn compare_workspace(
             extra: Extra::new(),
         };
     }
+    if captured.algorithm != current.algorithm {
+        reasons.push("workspace snapshot format changed".to_string());
+    }
     for (label, before, after) in [
         ("worktree root", &captured.root, &current.root),
         ("Git directory", &captured.git_dir, &current.git_dir),
@@ -318,7 +328,7 @@ pub fn compare_workspace_content(
     let Some(root) = current.root.as_deref().map(Path::new) else {
         return unknown("workspace root is unknown".to_string());
     };
-    // Content per path: `Some(digest)` for a file, `None` for a deletion.
+    // Content per path: digest and Git file mode, or `None` for a deletion.
     let content_map = |state: &WorkspaceState| {
         let mut map = std::collections::BTreeMap::new();
         for entry in &state.dirty {
@@ -329,7 +339,18 @@ pub fn compare_workspace_content(
             {
                 map.insert(from.to_string(), None);
             }
-            map.insert(entry.path.clone(), entry.sha256.clone());
+            let mode = if entry.extra.contains_key(EXECUTABLE) {
+                "100755"
+            } else {
+                "100644"
+            };
+            map.insert(
+                entry.path.clone(),
+                entry
+                    .sha256
+                    .clone()
+                    .map(|digest| (digest, mode.to_string())),
+            );
         }
         map
     };
@@ -389,34 +410,64 @@ pub fn compare_workspace_content(
     }
 }
 
-/// The digest of `path` as committed at `head`, in the same format as dirty
-/// entries; `None` when the commit has no such file.
+/// The digest and Git file mode of `path` as committed at `head`, in the same
+/// form as dirty entries; `None` when the commit has no such file.
 fn committed_content(
     root: &Path,
     head: Option<&str>,
     path: &str,
-) -> std::result::Result<Option<String>, String> {
+) -> std::result::Result<Option<(String, String)>, String> {
     let Some(head) = head else {
         return Ok(None);
     };
-    let object = format!("{head}:{path}");
-    let kind = match git(root, ["cat-file", "-t", object.as_str()]) {
-        Ok(kind) => kind,
-        // The commit exists (diff succeeded or HEAD is current) but has no
-        // such path: the file was absent.
-        Err(_) => return Ok(None),
+    // `--literal-pathspecs`: a path such as `a[1].txt` is not a pattern.
+    let listing = git_bytes(
+        root,
+        [
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            head,
+            "--",
+            path,
+        ],
+    )?;
+    // `<mode> <type> <object>\t<path>`; an absent path lists nothing.
+    let listing = String::from_utf8_lossy(&listing).into_owned();
+    let mut fields = listing.split([' ', '\t']);
+    let (Some(mode), Some(kind), Some(object)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(None);
     };
-    if kind != "blob" {
-        return Err(format!("{path} is a {kind} at {head}"));
+    if kind != "blob" || !matches!(mode, "100644" | "100755" | "120000") {
+        return Err(format!("{path} is a {kind} with mode {mode} at {head}"));
     }
-    let size = git(root, ["cat-file", "-s", object.as_str()])?
+    let size = git(root, ["cat-file", "-s", object])?
         .parse::<u64>()
         .map_err(|error| error.to_string())?;
     if size > MAX_HASH_BYTES {
         return Err(format!("{path} exceeds the hash cap at {head}"));
     }
-    let bytes = git_bytes(root, ["cat-file", "blob", object.as_str()])?;
-    Ok(Some(format!("sha256:{:x}", Sha256::digest(bytes))))
+    let bytes = git_bytes(root, ["cat-file", "blob", object])?;
+    Ok(Some((
+        format!("sha256:{:x}", Sha256::digest(bytes)),
+        mode.to_string(),
+    )))
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Git tracks the owner's bit only.
+        fs::symlink_metadata(path).is_ok_and(|file| file.permissions().mode() & 0o100 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn workspace_equivalent(captured: &WorkspaceState, current: &WorkspaceState) -> bool {

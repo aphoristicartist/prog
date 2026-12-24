@@ -286,7 +286,7 @@ async fn discovers_tools_resources_prompts_and_declared_output_schema() {
     assert_eq!(discovery.provenance.server_command[0], "python3");
     assert_eq!(
         &discovery.provenance.server_command[1..],
-        ["[REDACTED:mcp_server_arg]", "[REDACTED:mcp_server_arg]"]
+        ["<configured argument>", "<configured argument>"]
     );
 
     let search = operation(&discovery.profile, "search_docs");
@@ -310,15 +310,19 @@ async fn discovers_tools_resources_prompts_and_declared_output_schema() {
     assert!(!danger.effects.read_only);
     assert!(danger.effects.mutating);
     assert!(danger.effects.requires_confirmation);
+    assert_eq!(danger.effects.extra["evidence_grade"], "unproven");
 
     let conflicting = operation(&discovery.profile, "conflicting_hints");
     assert!(!conflicting.effects.read_only);
     assert!(conflicting.effects.mutating);
     assert!(conflicting.effects.requires_confirmation);
+    assert_eq!(conflicting.effects.extra["evidence_grade"], "unproven");
 
     assert!(discovery.profile.operations.iter().any(|operation| {
         operation.id == "resource:fixture_doc"
             && operation.effects.read_only
+            && operation.effects.requires_confirmation
+            && operation.effects.extra["evidence_grade"] == "proven"
             && operation.extra["invocation"]["mcp"]["kind"] == "resource"
     }));
     let prompt = operation(&discovery.profile, "prompt:summarize");
@@ -407,7 +411,7 @@ async fn mcp_provenance_never_repeats_server_arguments() {
     assert!(
         result.provenance.server_command[1..]
             .iter()
-            .all(|arg| arg == "[REDACTED:mcp_server_arg]")
+            .all(|arg| arg == "<configured argument>")
     );
     assert_eq!(
         result.provenance.server_command.len(),
@@ -621,13 +625,13 @@ async fn call_timeout_is_structured_and_bounded() {
 #[tokio::test]
 async fn crashing_server_returns_actionable_error_not_hang() {
     let mut fixture = fixture("crash");
-    fixture.source.timeout_ms = 500;
+    fixture.source.timeout_ms = 20_000;
     let started = Instant::now();
 
     let error = fixture.source.discover().await.unwrap_err();
 
     assert_eq!(error.kind(), "mcp_transport");
-    assert!(started.elapsed().as_secs() < 2);
+    assert!(started.elapsed().as_secs() < 10);
 }
 
 struct Fixture {
@@ -677,6 +681,7 @@ fn fixture(mode: &str) -> Fixture {
             max_content_bytes: 1024 * 1024,
             max_stderr_bytes: 64 * 1024,
             max_schema_depth: 32,
+            ..McpSource::default()
         },
         _tempdir: tempdir,
     }

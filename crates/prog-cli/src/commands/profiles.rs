@@ -2,13 +2,182 @@
 
 use crate::*;
 
+/// The fields a seed sets itself. Every other value of the profile built from
+/// it is a default, which must not replace a stored choice.
+pub(crate) fn declared_fields(seed: &Value) -> BTreeSet<String> {
+    let adapters = seed
+        .get("adapter")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values);
+    std::iter::once(seed)
+        .chain(adapters)
+        .filter_map(Value::as_object)
+        .flat_map(Map::keys)
+        .cloned()
+        .collect()
+}
+
+/// Where the calls of a source go; `None` for commands, and while no server is
+/// known.
+fn endpoint(profile: &SourceProfile) -> Option<Value> {
+    let adapter = profile.extra.get("adapter")?;
+    match profile.kind {
+        prog_core::SourceKind::Http => adapter["http"]["base_url"]
+            .as_str()
+            .map(|url| url.trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+            .map(|url| json!(url)),
+        prog_core::SourceKind::Mcp => match &adapter["mcp"] {
+            Value::Object(server) if server.contains_key("url") => Some(server["url"].clone()),
+            server => Some(json!([server["command"], server["args"]])),
+        },
+        prog_core::SourceKind::Cli => None,
+    }
+}
+
+/// Stored operations that `authored` does not define again are kept, and use
+/// the one kind and server of the source. Refuse a profile that would send
+/// them somewhere else.
+fn check_kept_operations(current: &SourceProfile, authored: &SourceProfile) -> Result<()> {
+    let kept = current.operations.iter().find(|existing| {
+        !is_schema_only(existing)
+            && !authored
+                .operations
+                .iter()
+                .any(|operation| operation.id == existing.id)
+    });
+    let Some(kept) = kept else {
+        return Ok(());
+    };
+    let (stored, new) = (endpoint(current), endpoint(authored));
+    let change = if current.kind != authored.kind {
+        format!(
+            "is {} and not {}",
+            kind_name(current.kind),
+            kind_name(authored.kind)
+        )
+    } else if stored.is_none()
+        || stored == new
+        // Another command line for the same server is an ordinary update.
+        || [&stored, &new]
+            .iter()
+            .all(|endpoint| endpoint.as_ref().is_some_and(Value::is_array))
+    {
+        return Ok(());
+    } else {
+        let name = |endpoint: Option<Value>| match endpoint {
+            Some(Value::String(url)) => format!("'{}'", prog_core::redact_sensitive_text(&url).0),
+            Some(_) => "a local command".to_string(),
+            None => "no server".to_string(),
+        };
+        format!("uses {} and not {}", name(stored), name(new))
+    };
+    Err(CoreError::BadArgs {
+        operation: "discover".to_string(),
+        reason: format!(
+            "source '{}' {change}, and its operation '{}' would change with it; use another source id for the new operations",
+            current.id, kept.id
+        ),
+    })
+}
+
+fn kind_name(kind: prog_core::SourceKind) -> &'static str {
+    match kind {
+        prog_core::SourceKind::Http => "http",
+        prog_core::SourceKind::Cli => "cli",
+        prog_core::SourceKind::Mcp => "mcp",
+    }
+}
+
+/// Keep the credentials and adapter settings that `authored` does not mention.
+/// They belong to one server, so they never follow a source to another.
+fn keep_connection_settings(
+    current: &SourceProfile,
+    authored: &mut SourceProfile,
+    declared: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let same_endpoint = current.kind == authored.kind && endpoint(current) == endpoint(authored);
+    if !declared.contains("auth") && !declared.contains("auth_refs") {
+        if same_endpoint && authored.auth.is_empty() {
+            authored.auth = current.auth.clone();
+        }
+        for dropped in current
+            .auth
+            .iter()
+            .filter(|stored| !authored.auth.iter().any(|auth| auth.name == stored.name))
+        {
+            warnings.push(format!(
+                "the stored auth '{}', which sends the variable {}, was not kept because {}; declare it in a seed if it is still needed",
+                dropped.name,
+                dropped.env,
+                if same_endpoint {
+                    "the document declares its own"
+                } else {
+                    "the source now has another server"
+                }
+            ));
+        }
+    }
+    let kind = kind_name(authored.kind);
+    if same_endpoint
+        && let Some(stored) = current
+            .extra
+            .get("adapter")
+            .and_then(|adapter| adapter[kind].as_object())
+        && let Some(adapter) = authored
+            .extra
+            .get_mut("adapter")
+            .and_then(|adapter| adapter.get_mut(kind))
+            .and_then(Value::as_object_mut)
+    {
+        for (field, value) in stored {
+            if field != "base_url" && !declared.contains(field) {
+                adapter.insert(field.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Merge a newly built profile into the stored one. `declared` names the
+/// fields its seed sets (see [`declared_fields`]).
 pub(crate) fn merge_profiles(
     current: Option<SourceProfile>,
     mut authored: SourceProfile,
-) -> SourceProfile {
+    declared: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<SourceProfile> {
     let Some(current) = current else {
-        return authored;
+        return Ok(authored);
     };
+    check_kept_operations(&current, &authored)?;
+    keep_connection_settings(&current, &mut authored, declared, warnings);
+
+    // Discovery always authors the default. A stricter choice made since then
+    // must survive running it again.
+    authored.trust.auto_upgrade &= current.trust.auto_upgrade;
+    // With nothing to call yet, `false` was not a choice.
+    let had_calls = !current.operations.iter().all(is_schema_only);
+    if had_calls && authored.trust.allow_network && !current.trust.allow_network {
+        authored.trust.allow_network = false;
+        warnings.push(format!(
+            "trust.allow_network is false in the stored profile and stays false, so network calls are refused; to allow them, set it to true in profiles/{}.json in the prog data directory",
+            current.id
+        ));
+    }
+    if authored.redaction == prog_core::RedactionConfig::default() {
+        authored.redaction = current.redaction.clone();
+    }
+    if authored.cache == CachePolicy::default() {
+        authored.cache = current.cache.clone();
+    }
+    if authored.effect_defaults == EffectSet::default() {
+        authored.effect_defaults = current.effect_defaults.clone();
+    }
+    if authored.description.is_none() {
+        authored.description = current.description.clone();
+    }
 
     if authored.disclosure_budget.is_none() {
         authored.disclosure_budget = current.disclosure_budget.clone();
@@ -53,7 +222,7 @@ pub(crate) fn merge_profiles(
     for (key, value) in current.extra {
         authored.extra.entry(key).or_insert(value);
     }
-    authored
+    Ok(authored)
 }
 
 pub(crate) fn build_hints_document(
@@ -88,7 +257,7 @@ pub(crate) fn build_hints_document(
         "revision": profile.revision,
         "operation_count": profile.operations.len(),
         "operations": operations,
-        "suggested_next_calls": selected.iter().take(10).map(|operation| {
+        "suggested_next_calls": selected.iter().filter(|operation| !is_schema_only(operation)).take(10).map(|operation| {
             json!({"kind": "call", "operation": operation.id, "reason": "operation is available in the source profile"})
         }).collect::<Vec<_>>()
     }))
@@ -127,6 +296,21 @@ fn operation_hint(operation: &OperationProfile, effects: &EffectSet, cache: &Cac
         .into_iter()
         .collect::<Vec<_>>();
 
+    let mut risk_notes = risk_notes(effects);
+    let mut next_actions = Vec::new();
+    if is_schema_only(operation) {
+        risk_notes.push("schema-only: there is no request or command to call".to_string());
+    } else {
+        next_actions.push(NextAction {
+            kind: "call".to_string(),
+            operation: Some(operation.id.clone()),
+            path: None,
+            reason: Some("run this operation with JSON args".to_string()),
+            extra: Extra::new(),
+            ..NextAction::default()
+        });
+    }
+
     json!({
         "id": operation.id,
         "description": operation.description,
@@ -141,17 +325,8 @@ fn operation_hint(operation: &OperationProfile, effects: &EffectSet, cache: &Cac
         "expandable_regions": expandable_regions,
         "effects": effects,
         "cache": cache,
-        "risk_notes": risk_notes(effects),
-        "next_actions": [
-            NextAction {
-                kind: "call".to_string(),
-                operation: Some(operation.id.clone()),
-                path: None,
-                reason: Some("run this operation with JSON args".to_string()),
-                extra: Extra::new(),
-                ..NextAction::default()
-            }
-        ],
+        "risk_notes": risk_notes,
+        "next_actions": next_actions,
     })
 }
 
@@ -296,7 +471,9 @@ pub(crate) fn operation_id(value: &Value) -> Result<String> {
         })
 }
 
-pub(crate) fn input_schema(value: &Value) -> Result<Value> {
+/// The arguments an operation accepts: a declared schema, the `args` shorthand,
+/// or, when neither is given, exactly the placeholders its templates use.
+pub(crate) fn input_schema(value: &Value, placeholders: &BTreeSet<String>) -> Result<Value> {
     if let Some(schema) = value
         .get("input_schema")
         .or_else(|| value.get("inputSchema"))
@@ -304,7 +481,17 @@ pub(crate) fn input_schema(value: &Value) -> Result<Value> {
         return Ok(schema.clone());
     }
     let Some(args) = value.get("args").and_then(Value::as_object) else {
-        return Ok(json!({"type": "object", "properties": {}}));
+        let mut schema = json!({
+            "type": "object",
+            "properties": placeholders
+                .iter()
+                .map(|name| (name.clone(), json!({"description": "used by the request template"})))
+                .collect::<Map<_, _>>()
+        });
+        if !placeholders.is_empty() {
+            schema["required"] = json!(placeholders);
+        }
+        return Ok(schema);
     };
     let mut properties = Map::new();
     for (name, value) in args {
@@ -319,6 +506,54 @@ pub(crate) fn input_schema(value: &Value) -> Result<Value> {
         "required": args.keys().cloned().collect::<Vec<_>>(),
         "properties": properties
     }))
+}
+
+/// Placeholders no caller could ever fill, because the declared schema does not
+/// accept them.
+pub(crate) fn undeclared_placeholders(
+    schema: &Value,
+    placeholders: &BTreeSet<String>,
+) -> Vec<String> {
+    let open = matches!(
+        schema
+            .get("additionalProperties")
+            .or_else(|| schema.get("additional_properties")),
+        Some(Value::Bool(true) | Value::Object(_))
+    );
+    if open || schema.is_null() {
+        return Vec::new();
+    }
+    placeholders
+        .iter()
+        .filter(|name| {
+            schema
+                .get("properties")
+                .and_then(|properties| properties.get(name.as_str()))
+                .is_none()
+        })
+        .cloned()
+        .collect()
+}
+
+/// Required arguments with nothing to base an example on. Probing with invented
+/// values would call the source with a request nobody described.
+pub(crate) fn arguments_without_examples(schema: &Value) -> Vec<String> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| {
+            let property = schema
+                .get("properties")
+                .and_then(|properties| properties.get(*name));
+            !property.is_some_and(|property| {
+                property.get("type").is_some() || property.get("default").is_some()
+            })
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 pub(crate) fn auth_refs(seed: &Value) -> Result<Vec<AuthRef>> {
@@ -454,6 +689,20 @@ pub(crate) fn write_success<T: Serialize>(
     ctx: &InvocationContext,
 ) -> Result<()> {
     let rendered = render_budgeted_json(serde_json::to_value(value)?, pretty, ctx)?;
-    println!("{rendered}");
+    print_response(&rendered)?;
     Ok(())
+}
+
+/// Write one response line to stdout. A reader that went away (`| head`) is
+/// its own decision, not a failure of the command; any other write error is.
+pub(crate) fn print_response(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush());
+    match written {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
 }

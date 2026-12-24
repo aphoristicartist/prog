@@ -5,6 +5,7 @@
 //! verbatim source leaf (I1). Fields keep first-seen order, top-level fields
 //! before nested ones, so the same payload always yields the same overview.
 
+use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -295,6 +296,21 @@ enum Bounds {
     Mixed,
 }
 
+/// Order two JSON numbers. Integers are compared as integers, because
+/// identifiers above 2^53 lose their last digits as floating point.
+fn compare_numbers(left: &Value, right: &Value) -> Option<Ordering> {
+    let integer = |value: &Value| {
+        value
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| value.as_u64().map(i128::from))
+    };
+    match (integer(left), integer(right)) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        _ => left.as_f64()?.partial_cmp(&right.as_f64()?),
+    }
+}
+
 impl Bounds {
     fn observe(&mut self, value: &Value) {
         if value.is_null() {
@@ -306,10 +322,9 @@ impl Bounds {
                 min: value.clone(),
                 max: value.clone(),
             },
-            (Self::Numbers { min, max }, Value::Number(number)) => {
-                let current = number.as_f64().unwrap_or(f64::NAN);
-                let below = current < min.as_f64().unwrap_or(f64::NAN);
-                let above = current > max.as_f64().unwrap_or(f64::NAN);
+            (Self::Numbers { min, max }, Value::Number(_)) => {
+                let below = compare_numbers(value, &min) == Some(Ordering::Less);
+                let above = compare_numbers(value, &max) == Some(Ordering::Greater);
                 Self::Numbers {
                     min: if below { value.clone() } else { min },
                     max: if above { value.clone() } else { max },
@@ -383,10 +398,10 @@ fn key_hash(value: &Value) -> Option<u64> {
     Some(hasher.finish())
 }
 
-/// A string usable as a record key: non-empty, short, and not a redaction
+/// A string usable as a record key: non-empty, short, and without a redaction
 /// marker (two redacted keys would compare equal while hiding real values).
 pub fn is_key_string(text: &str) -> bool {
-    !text.is_empty() && text.chars().count() <= KEY_MAX_CHARS && !text.starts_with("[REDACTED")
+    !text.is_empty() && text.chars().count() <= KEY_MAX_CHARS && !text.contains("[REDACTED")
 }
 
 pub(crate) fn kind_name(value: &Value) -> &'static str {
@@ -487,6 +502,12 @@ mod tests {
         );
         assert!(!overview.key_candidates.contains(&"/state".to_string()));
         assert!(!overview.key_candidates.contains(&"/user/login".to_string()));
+    }
+
+    #[test]
+    fn partly_redacted_strings_never_become_keys() {
+        assert!(!is_key_string("db-[REDACTED:value_secret]"));
+        assert!(is_key_string("db-1"));
     }
 
     #[test]

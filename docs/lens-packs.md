@@ -44,6 +44,17 @@ CI validates that:
 - projected fixtures do not expose unredacted `plain-secret` counterexamples
 - declarative finding paths cannot escape `view.root`
 - wildcard finding rules emit only for paths that exist in the redacted payload
+- every lens reports a failing artifact of its own format and reports nothing on
+  a healthy one, through the real commands (`tests/lens_audit.rs`)
+- every concrete `expand` or `evidence` path suggested for those artifacts can be
+  opened as given
+
+`lenses/fixtures/passing/` holds the healthy payloads. They were produced by
+prog's own parsers. Unrelated JSON is not enough as a counterexample: it cannot
+show that a rule fires on every report of its format.
+
+The build itself fails when `lenses/` and `crates/prog-cli/assets/lenses/`
+differ. Edit `lenses/`, then copy the manifests over.
 
 CLI tests also exercise real `run`, `observe`, and `call` flows with first-party
 lenses and expansion from the redacted cache.

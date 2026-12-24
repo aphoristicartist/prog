@@ -17,7 +17,7 @@ const MAX_OMITTED: usize = 8;
 /// Findings listed in a compact envelope.
 const MAX_FINDINGS: usize = 5;
 /// Items kept in a data preview whose collection is described by an overview.
-const OVERVIEW_PREVIEW_ITEMS: usize = 2;
+pub const OVERVIEW_PREVIEW_ITEMS: usize = 2;
 /// Comparability reasons listed in a compact delta.
 const MAX_REASONS: usize = 6;
 
@@ -111,12 +111,17 @@ fn compact_disclosure(full: &Map<String, Value>) -> Map<String, Value> {
     if let Some(data) = full.get("data_preview") {
         let mut data = data.clone();
         drop_run_duplicates(&mut data);
-        if let Some(path) = overview.and_then(|o| o.get("path")).and_then(Value::as_str)
+        if !full.contains_key("offset")
+            && let Some(path) = overview.and_then(|o| o.get("path")).and_then(Value::as_str)
             && let Some(note) = trim_described_collection(&mut data, root, path)
         {
             omitted.insert(0, json!(note));
         }
         out.insert("data".to_string(), data);
+    }
+    // An explicitly requested page: where it starts and where the next one does.
+    for key in ["offset", "total", "next_offset"] {
+        copy(full, &mut out, key);
     }
     if !omitted.is_empty() {
         out.insert("omitted".to_string(), Value::Array(omitted));
@@ -140,6 +145,7 @@ fn compact_disclosure(full: &Map<String, Value>) -> Map<String, Value> {
                 json!(findings.len() - MAX_FINDINGS),
             );
         }
+        copy(full, &mut out, "findings_total");
     }
     if let Some(changes) = full.get("changes_since").and_then(Value::as_object) {
         out.insert(
@@ -331,7 +337,7 @@ fn compact_evidence(full: &Map<String, Value>) -> Map<String, Value> {
 
 fn compact_search(full: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for key in ["cursor", "query", "kind", "scope_path"] {
+    for key in ["cursor", "query", "kind", "scope_path", "matched"] {
         copy(full, &mut out, key);
     }
     out.retain(|_, value| !value.is_null());
@@ -365,7 +371,7 @@ fn compact_search(full: &Map<String, Value>) -> Map<String, Value> {
 
 fn compact_inspect(full: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    for key in ["cursor", "goal", "scope_path"] {
+    for key in ["cursor", "goal", "scope_path", "findings_total"] {
         copy(full, &mut out, key);
     }
     out.retain(|_, value| !value.is_null());
@@ -601,6 +607,9 @@ fn disclosure_caveats(full: &Map<String, Value>) -> Vec<Value> {
             .get("stop_reason")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // `derivation_windowed` only means that a missing finding proves
+        // nothing in a later comparison. What this view did not check is named
+        // by the finding scan itself, in `warnings`.
         if !matches!(stop, "complete" | "derivation_windowed" | "redacted" | "") {
             caveats.push(json!(format!("capture incomplete: {stop}")));
         }

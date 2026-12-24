@@ -62,7 +62,11 @@ prog paths pc1_... --prefix /items --limit 50 --depth 4
 ## Invariants
 
 - Paths are deterministic JSON Pointers.
-- Path discovery is bounded by `--limit` and `--depth`.
+- Path discovery is bounded by `--limit`, `--depth`, and the disclosure budget.
+  A warning names the bound that cut the listing short.
+- Filters run before `--limit`, so matching paths are not crowded out.
+- For a wildcard omission such as `/items/*/body`, `next_actions` uses a concrete
+  path that exists.
 - Cursor root boundaries are enforced before path resolution.
 - Redacted paths remain redacted in `paths`, `next_actions`, and `expand`.
 - Expansion reads cache only; refresh requires rerunning the original call or

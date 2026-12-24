@@ -49,6 +49,7 @@ pub(crate) async fn run_recipe(
                 selection_exhaustive: args.selection_exhaustive,
                 ttl_seconds: args.ttl_seconds,
                 invocation_identity: None,
+                generated_by: None,
             };
             (
                 observe_artifact(store, lens_dir, &observe, ctx).await?,
@@ -138,6 +139,13 @@ pub(crate) async fn run_recipe(
                         "argv": source_command,
                         "cwd": cwd.to_string_lossy()
                     })),
+                    generated_by: Some(Box::new(generated_by(
+                        store,
+                        report.tool,
+                        &envelope,
+                        &source_command,
+                        &cwd,
+                    )?)),
                 };
                 expanded_commands.push(json!([
                     "prog",
@@ -277,12 +285,19 @@ pub(crate) async fn run_recipe(
     Ok(envelope)
 }
 
+/// The command a recipe runs when none is given. pytest and Go name each test
+/// only when asked to; without the names, no rerun could prove a fix.
 fn default_recipe_command(recipe: RecipeKind) -> Vec<String> {
     match recipe {
         RecipeKind::CargoTest => vec!["cargo".to_string(), "test".to_string()],
-        RecipeKind::Pytest => vec!["pytest".to_string()],
+        RecipeKind::Pytest => vec!["pytest".to_string(), "-v".to_string()],
         RecipeKind::NpmTest => vec!["npm".to_string(), "test".to_string()],
-        RecipeKind::GoTest => vec!["go".to_string(), "test".to_string(), "./...".to_string()],
+        RecipeKind::GoTest => vec![
+            "go".to_string(),
+            "test".to_string(),
+            "-v".to_string(),
+            "./...".to_string(),
+        ],
         RecipeKind::Vitest => vec!["vitest".to_string(), "run".to_string()],
         RecipeKind::Playwright => vec!["playwright".to_string(), "test".to_string()],
         RecipeKind::BunTest => vec!["bun".to_string(), "test".to_string()],
@@ -303,6 +318,7 @@ fn default_recipe_command(recipe: RecipeKind) -> Vec<String> {
 
 #[derive(Clone, Copy)]
 struct ReportRecipeSpec {
+    tool: prog_core::ReportTool,
     format: &'static str,
     file_name: &'static str,
     mime: &'static str,
@@ -328,12 +344,19 @@ fn report_recipe_spec(recipe: RecipeKind) -> ReportRecipeSpec {
         | RecipeKind::Playwright
         | RecipeKind::BunTest
         | RecipeKind::DenoTest => ReportRecipeSpec {
+            tool: match recipe {
+                RecipeKind::Playwright => prog_core::ReportTool::Playwright,
+                RecipeKind::BunTest => prog_core::ReportTool::Bun,
+                RecipeKind::DenoTest => prog_core::ReportTool::Deno,
+                _ => prog_core::ReportTool::Vitest,
+            },
             format: "JUnit XML",
             file_name: "report.xml",
             mime: "application/junit+xml",
             lens: "junit",
         },
         RecipeKind::Ruff | RecipeKind::Biome | RecipeKind::Semgrep => ReportRecipeSpec {
+            tool: prog_core::ReportTool::Linter,
             format: "SARIF",
             file_name: "report.sarif",
             mime: "application/sarif+json",
@@ -437,6 +460,56 @@ fn reject_conflicting_report_options(recipe: RecipeKind, command: &[String]) -> 
         });
     }
     Ok(())
+}
+
+/// How the reporting command ended, read back from its own capture. The
+/// capture id and times are left out, so equal reports stay equal.
+fn generated_by(
+    store: &Store,
+    tool: prog_core::ReportTool,
+    run: &DisclosureEnvelope,
+    source_command: &[String],
+    cwd: &Path,
+) -> Result<GeneratedBy> {
+    let payload = run
+        .observation
+        .as_ref()
+        .and_then(|observation| observation.observation_id.as_deref())
+        .and_then(|id| store.get_observation(id).transpose())
+        .transpose()?
+        .and_then(|observation| store.get_payload(&observation.payload_hash).transpose())
+        .transpose()?;
+    let recorded = payload
+        .as_ref()
+        .and_then(|payload| payload.as_value().get("command"));
+    let mut command = json!({
+        "argv": redact_run_argv(source_command),
+        "cwd": cwd.to_string_lossy(),
+    });
+    for key in ["success", "exit_code", "signal", "timed_out", "cancelled"] {
+        // A command prog lost track of did not succeed.
+        command[key] = recorded
+            .and_then(|recorded| recorded.get(key))
+            .cloned()
+            .unwrap_or(if key == "success" {
+                json!(false)
+            } else {
+                Value::Null
+            });
+    }
+    let stdout = payload
+        .as_ref()
+        .and_then(|payload| payload.as_value().pointer("/stdout/text"))
+        .and_then(Value::as_str)
+        .map(prog_core::strip_terminal_escapes)
+        .unwrap_or_default()
+        .into_owned();
+    Ok(GeneratedBy {
+        tool,
+        command,
+        stdout,
+        cwd: cwd.to_path_buf(),
+    })
 }
 
 fn run_exit_metadata(exit: RunExitCode) -> Value {
