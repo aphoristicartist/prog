@@ -12,7 +12,10 @@ Upgrade notes:
   version are fetched again. Existing cursors keep working.
 - `HEAD` and `OPTIONS` operations now need `--yes`; only `GET` is a proven read.
 - If you installed shims by hand, run `prog shim install` again to get the new
-  `node` shim. The Claude Code and Codex hooks do this themselves.
+  `node` shim. The Claude Code and Codex hooks do this themselves. Shims now
+  start prog directly, so run `prog shim uninstall` before you remove prog.
+- A link in place of `cache`, `profiles`, or `logs` inside a store is now an
+  error. The store directory itself may still be a link.
 
 Verdicts:
 
@@ -21,6 +24,13 @@ Verdicts:
   binary, pytest ids are read whole, and passes from retries, `test.failing`,
   or `test.fails` do not count. Result lines that a test printed itself are
   refused where prog can tell.
+- Fix: tests that share a name in a JUnit, Jest, or Vitest report, crates of one
+  name in two Cargo packages, and pytest or Go cases known only by their number
+  are kept apart, so deleting the failing one is not `fixed`. Playwright test
+  names now start with the project.
+- Fix: a result prog could not read in full is `not_proven`, not `clean`, when
+  the command can hide a failing exit code (`jest || true`). The docs say what
+  `clean` means when no test results were read.
 - Fix: a failure stays open until a run proves it fixed. Deleting, renaming, or
   skipping the test, deleting the file with the compile error, a test binary
   that exits early, or many reruns no longer clear it.
@@ -43,10 +53,19 @@ Secrets:
   tokens and webhooks, Stripe webhook secrets, Azure keys, Basic and Bearer
   values, short passwords, and values on the next line, in captured text, JSON,
   and stored arguments. `PROG_REDACTION_EXTRA_KEYWORDS` and
-  `PROG_REDACTION_ALLOWLIST` now apply to `run` and `observe`.
-- Security: `cache purge` erases removed text from the database file.
+  `PROG_REDACTION_ALLOWLIST` now apply to `run` and `observe`. Secrets in
+  coloured output, vendor tokens cut off by the capture limit, and keys stored
+  as an array of lines are found too.
+- Security: test ids, `--selection-scope`, and `--comparison-family` are redacted
+  before they are stored.
+- Security: values of `sensitive_args` are no longer stored in recorded URLs and
+  page links when an encoding changes them or they are lists.
+- Security: `cache purge` erases removed text from the database file, and prog no
+  longer follows symbolic links inside a store.
 - Security: `source add-cli`, `add-http`, and `add-mcp` refuse literal
-  credentials.
+  credentials, also in base URLs and in the server URL of an imported document.
+- Security: a text argument of a CLI source can no longer be read as an option by
+  the command.
 - Fix: only the secret is replaced. One token no longer wipes a whole log, and
   a module named `session` or `token` no longer makes a verdict NOT PROVEN.
 
@@ -54,12 +73,26 @@ Shims and hooks:
 
 - Fix: the stop gate stood aside after commands that ran no test, such as
   `cargo nextest --version` or a commit message containing `; pytest`. It now
-  reads the commands a shell line really runs.
+  reads the commands a shell line really runs. Nor does it stand aside for a test
+  command that never ran, a background start, many later captures, or a pass that
+  does not cover the failed tests.
+- Fix: beside a success claim, only a statement about the tests makes the gate
+  stand aside; "I did not run the linter" does not. The same evidence blocks
+  once, and again only when the message claims success. In Claude Code, another
+  session's failure in the same project no longer blocks.
+- Fix: a shimmed tool gets its arguments and environment unchanged, also when an
+  argument is not UTF-8 or a `PROG_*` setting does not parse. Signals and
+  terminal resizes reach it, and a slow non-blocking reader gets all output.
+- Fix: `cargo run`, `npm run dev`, and `uv run` at a terminal run directly on it.
+- Fix: `prog shim install` adds a shim only for a tool that exists, uses its
+  documented directory even with `PROG_DIR` set, and never replaces or removes a
+  file prog did not write.
 - Fix: a shimmed tool on a terminal keeps its terminal, and its colours do not
   hide its results.
 - Fix: a shimmed command returns when it exits, also when it leaves a background
   process that holds its output. Such a capture is marked incomplete.
-- Fix: a damaged or busy store never changes a shimmed tool's exit code.
+- Fix: a damaged or busy store, or a failure inside prog, never changes a shimmed
+  tool's exit code or output.
 
 Exploring output:
 
@@ -73,6 +106,12 @@ Exploring output:
   declares more results than it lists, is never `clean` and never proves a fix.
   NDJSON, SARIF, and plain diffs are recognised without `--mime`, and every
   SARIF run is read.
+- Fix: logs with commas or tabs are no longer read as tables, which dropped text,
+  and declared tables keep cells beyond the header. A byte order mark no longer
+  hides JSON, and a diff that was cut off no longer hides the files after the cut.
+- New: findings for pino and bunyan levels, OpenTelemetry severities, failed
+  `go test` events, TAP `not ok`, `success: false`, `ok: false`, and GitHub
+  `conclusion: failure`.
 - Fix: `--kind` and `--path` apply before limits, `--kind error` includes fatal
   findings, `select` handles escaped keys and reports unknown fields, and
   `search` reports the true number of matches.
@@ -91,14 +130,26 @@ Sources:
   All of it is stored up to the byte limit and can be searched.
 - Fix: `prog call --pages` reported `no_more` when a page failed. It now reports
   `fetch_failed`, `page_error`, or `unresolved`. Relative `Link` targets are
-  followed, and `--page-url` continues a chain. The suggested next action has
-  the kind `call` with a ready `argv`; it was `call_url` with only a URL.
+  followed, and `--page-url` continues a chain. `no_more` now needs a sign from
+  the source that there is nothing more; a page without one is `unresolved`. More
+  names for a next link or token are followed, and a server's own next link wins
+  over `offset` plus `limit`, which could skip records. The suggested next action
+  has the kind `call` with a ready `argv`; it was `call_url` with only a URL.
 - Fix: `source add-http` and `add-cli` accept `{name}` placeholders, which
   become required arguments. Encoded query values are sent once-encoded.
+- Fix: adding an operation to a source no longer sends its stored operations to
+  another server, and keeps the source's `auth`, headers, limits, and
+  `allow_network: false`.
+- Fix: `prog call --refresh --pages N` reads every page again, and a `304` keeps
+  the stored paging result and warnings.
+- Fix: interrupting `prog discover`, `prog source add-*`, or `prog mcp-task` stops
+  the server or command it started, and `prog mcp-task result` exits 1 when the
+  tool reported an error.
 - New: OpenAPI import reads YAML and Swagger 2.0, follows `$ref`, and sends
   optional, cookie, form, and array parameters as declared. `--base-url`
-  supplies a server the document does not name. A JSON Schema is callable with
-  `--base-url` or `--command-base`.
+  supplies a server the document does not name. The import lists the environment
+  variables that calls will send, and to which host. A JSON Schema is callable
+  with `--base-url` or `--command-base`.
 - New: MCP servers can be reached by URL (Streamable HTTP, client only), with
   credentials from environment variables only. MCP prompts and resource
   templates are callable. Provenance shows `<configured argument>` for the
