@@ -826,6 +826,8 @@ fn infer_mime(path: Option<&Path>, bytes: &[u8]) -> &'static str {
         Some("ndjson" | "jsonl" | "jsonlines") => "application/x-ndjson",
         Some("sarif") => "application/sarif+json",
         Some("diff" | "patch") => "text/x-diff",
+        Some("csv") => "text/csv",
+        Some("tsv") => "text/tab-separated-values",
         _ => sniff_mime_from_bytes(bytes),
     }
 }

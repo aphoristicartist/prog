@@ -66,15 +66,16 @@ unified diff, tables (CSV, TSV, Markdown, aligned columns), and bounded text
 fallback artifacts.
 
 Without `--mime`, the format comes from the extension where that is
-unambiguous (`.ndjson`, `.jsonl`, `.sarif`, `.diff`, `.patch`), else from the
-content: a JSON document, two or more JSON lines, or an XML prologue. `--mime`
+unambiguous (`.ndjson`, `.jsonl`, `.sarif`, `.diff`, `.patch`, `.csv`, `.tsv`),
+else from the content: a JSON document, two or more JSON lines, or an XML prologue. `--mime`
 always wins. A UTF-8 byte order mark is ignored, and colour codes do not make
 output binary.
 
-Without `--mime`, text is read as a table only when every row has as many cells
-as the header. Anything else, such as a log with commas in its messages, stays
-text. With `--mime text/csv`, `text/tab-separated-values`, or `text/markdown`, a
-row that does not fit keeps all its cells, and a warning says so.
+Text whose format is not declared is read as a table only when every row has as
+many cells as the header. Anything else, such as a log with commas in its
+messages, stays text. With a `.csv` or `.tsv` name, or `--mime text/csv`,
+`text/tab-separated-values`, or `text/markdown`, a row that does not fit keeps
+all its cells, and a warning says so.
 
 The selected parser is reported under `observation.parser`:
 

@@ -415,20 +415,19 @@ fn logs_with_commas_and_tabs_keep_every_word() {
         assert_eq!(found["matched"], 1, "{name}: {found:#}");
     }
 
-    let project = Project::new();
-    let declared = project.observe(
-        "wide.csv",
-        "a,b\n1,2,ERROR: something broke\n3\n",
-        &["--mime", "text/csv"],
-    );
-    assert_eq!(declared["observation"]["parser"]["id"], "table");
-    assert_eq!(declared["observation"]["parser"]["lossy"], true);
-    assert!(
-        warnings(&declared).contains("extra cells are kept"),
-        "{declared:#}"
-    );
-    let found = project.output(&["search", cursor(&declared), "something broke"]);
-    assert_eq!(found["hits"][0]["path"], "/rows/0/2", "{found:#}");
+    // The name of a file declares its format as `--mime` does.
+    for flags in [&["--mime", "text/csv"][..], &[]] {
+        let project = Project::new();
+        let declared = project.observe("wide.csv", "a,b\n1,2,ERROR: something broke\n3\n", flags);
+        assert_eq!(declared["observation"]["parser"]["id"], "table");
+        assert_eq!(declared["observation"]["parser"]["lossy"], true);
+        assert!(
+            warnings(&declared).contains("extra cells are kept"),
+            "{declared:#}"
+        );
+        let found = project.output(&["search", cursor(&declared), "something broke"]);
+        assert_eq!(found["hits"][0]["path"], "/rows/0/2", "{found:#}");
+    }
 }
 
 /// Windows tools start UTF-8 files with a byte order mark.
