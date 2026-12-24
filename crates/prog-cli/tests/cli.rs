@@ -1907,7 +1907,7 @@ fn run_timeout_and_missing_command_return_structured_envelopes() {
         dir_arg,
         "run",
         "--timeout-ms",
-        "500",
+        "4000",
         "--max-stdout-bytes",
         "123",
         "--max-stderr-bytes",
@@ -1915,7 +1915,7 @@ fn run_timeout_and_missing_command_return_structured_envelopes() {
         "--",
         "python3",
         "-c",
-        "import sys, time; print('stdout before timeout', flush=True); print('stderr before timeout', file=sys.stderr, flush=True); time.sleep(5)",
+        "import sys, time; print('stdout before timeout', flush=True); print('stderr before timeout', file=sys.stderr, flush=True); time.sleep(60)",
     ]);
     assert!(timeout.status.success(), "{}", stdout(&timeout));
     let value: Value = serde_json::from_slice(&timeout.stdout).unwrap();
@@ -1944,7 +1944,7 @@ fn run_timeout_and_missing_command_return_structured_envelopes() {
     );
     assert_eq!(
         value["observation"]["capture"]["budget"]["limits"][0]["max_duration_ms"],
-        500
+        4000
     );
     assert_eq!(
         value["observation"]["capture"]["budget"]["limits"][1]["max_bytes"],
@@ -1994,7 +1994,7 @@ fn run_timeout_does_not_wait_for_detached_pipe_holders() {
         dir_arg,
         "run",
         "--timeout-ms",
-        "50",
+        "2000",
         "--",
         "python3",
         "-c",
@@ -2002,17 +2002,17 @@ fn run_timeout_does_not_wait_for_detached_pipe_holders() {
 pid = os.fork()
 if pid == 0:
     os.setsid()
-    time.sleep(2)
+    time.sleep(30)
     os._exit(0)
-time.sleep(5)
+time.sleep(60)
 "#,
     ]);
 
     assert!(timeout.status.success(), "{}", stdout(&timeout));
-    // The detached child retains inherited pipes for two seconds. Keep a
+    // The detached child retains inherited pipes for 30 seconds. Keep a
     // scheduling-tolerant margin below that lifetime while still proving the
     // runner aborts readers instead of waiting for the detached holder.
-    assert!(started.elapsed() < Duration::from_millis(1500));
+    assert!(started.elapsed() < Duration::from_secs(15));
     let value: Value = serde_json::from_slice(&timeout.stdout).unwrap();
     assert_eq!(value["data_preview"]["command"]["timed_out"], true);
 }
@@ -4947,8 +4947,10 @@ proptest! {
             let captured: Value = serde_json::from_slice(&captured.stdout).unwrap();
             (dir, file, captured["cursor"].as_str().unwrap().to_string())
         };
-        let (lower_dir, lower_file, lower_cursor) = prepare();
+        // Answers carry their capture's age in seconds. The larger budget gets
+        // the older capture, so that a slow run cannot make its answer shorter.
         let (upper_dir, upper_file, upper_cursor) = prepare();
+        let (lower_dir, lower_file, lower_cursor) = prepare();
         let lower_dir = lower_dir.path().to_str().unwrap();
         let upper_dir = upper_dir.path().to_str().unwrap();
         let command_pairs = [

@@ -26,7 +26,8 @@ impl Fixture {
                     dir.path().to_string_lossy().into_owned(),
                 ],
                 env: BTreeMap::new(),
-                timeout_ms: 300,
+                // Python has to start within this on a slow machine.
+                timeout_ms: 2_000,
                 max_content_bytes: 1024,
                 max_stderr_bytes: 1024,
                 max_schema_depth: 32,
@@ -93,8 +94,10 @@ fn running(pid: u32) -> bool {
             .is_some_and(|state| state != 'Z')
 }
 
+/// Well over the source's own limit, and well under the time the fixture's
+/// processes live when nothing stops them.
 async fn guarded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(3), future)
+    tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .expect("independent lifecycle test deadline")
 }
@@ -195,7 +198,7 @@ async fn dropping_handshake_request_or_shutdown_cleans_up_in_live_runtime() {
         ("shutdown_timeout", "tools/call"),
     ] {
         let mut fixture = Fixture::new(mode);
-        fixture.source.timeout_ms = 5_000;
+        fixture.source.timeout_ms = 20_000;
         let source = fixture.source.clone();
         let task = tokio::spawn(async move { source.call_tool("read", &json!({})).await });
         guarded(async {

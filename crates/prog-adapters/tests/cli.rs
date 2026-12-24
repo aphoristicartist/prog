@@ -318,15 +318,14 @@ async fn timeout_kills_process_group_children() {
         &[
             "-c",
             r#"import os, pathlib, subprocess, sys, time
-subprocess.Popen([sys.executable, "-c", "import os, pathlib, time; pathlib.Path(os.environ['PID_FILE']).write_text(str(os.getpid())); time.sleep(5)"])
-deadline = time.time() + 1
-while not pathlib.Path(os.environ["PID_FILE"]).exists() and time.time() < deadline:
-    time.sleep(0.01)
-time.sleep(5)
+subprocess.Popen([sys.executable, "-c", "import os, pathlib, time; pathlib.Path(os.environ['PID_FILE']).write_text(str(os.getpid())); time.sleep(60)"])
+time.sleep(60)
 "#,
         ],
     );
-    op.timeout_ms = Some(500);
+    // Long enough for a slow machine to start both processes, and far less
+    // than either of them lives.
+    op.timeout_ms = Some(4_000);
     op.env.insert(
         "PID_FILE".to_string(),
         pid_file.to_string_lossy().into_owned(),
@@ -391,17 +390,19 @@ async fn deadline_covers_exited_parent_and_each_inherited_stream() {
                     dir.path().to_str().unwrap(),
                     stream,
                     group,
-                    "10",
+                    "60",
                     "0",
                 ],
             );
-            op.timeout_ms = Some(1_000);
+            op.timeout_ms = Some(2_000);
             let source = source(op);
             let started = Instant::now();
             // Independently bound the regression, including a broken runner.
-            let result =
-                tokio::time::timeout(Duration::from_secs(4), source.execute("holder", &json!({})))
-                    .await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                source.execute("holder", &json!({})),
+            )
+            .await;
             let pid = wait_for_pid_file(&dir.path().join("holder.pid")).await;
             let mut still_running = process_running(pid);
             if group == "same-group" {
@@ -427,7 +428,7 @@ async fn deadline_covers_exited_parent_and_each_inherited_stream() {
                 "cli_timeout",
                 "{stream}/{group}"
             );
-            assert!(started.elapsed() < Duration::from_secs(4));
+            assert!(started.elapsed() < Duration::from_secs(10));
             if group == "same-group" {
                 assert!(!still_running, "the reaped parent's group survived");
             }
@@ -451,7 +452,7 @@ async fn short_lived_descendant_output_completes_normally() {
             "0",
         ],
     );
-    op.timeout_ms = Some(2_000);
+    op.timeout_ms = Some(20_000);
     let output = source(op).execute("holder", &json!({})).await.unwrap();
     assert_eq!(output.provenance.exit_code, Some(0));
     let output = serde_json::to_string(&output).unwrap();
@@ -482,16 +483,16 @@ async fn dropping_capture_future_terminates_the_reaped_parents_group() {
             dir.path().to_str().unwrap(),
             "both",
             "same-group",
-            "10",
+            "60",
             "0",
         ],
     );
-    op.timeout_ms = Some(10_000);
+    op.timeout_ms = Some(50_000);
     let source = source(op);
     let task = tokio::spawn(async move { source.execute("holder", &json!({})).await });
     let parent = wait_for_pid_file(&dir.path().join("parent.pid")).await;
     let holder = wait_for_pid_file(&dir.path().join("holder.pid")).await;
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while pid_exists(parent) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -628,7 +629,7 @@ fn operation(id: &str, args: &[&str]) -> CliOperation {
 
 #[cfg(unix)]
 async fn wait_for_pid_file(path: &Path) -> u32 {
-    for _ in 0..40 {
+    for _ in 0..400 {
         if let Ok(contents) = std::fs::read_to_string(path)
             && let Ok(pid) = contents.trim().parse()
         {

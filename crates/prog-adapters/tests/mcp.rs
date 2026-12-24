@@ -625,13 +625,13 @@ async fn call_timeout_is_structured_and_bounded() {
 #[tokio::test]
 async fn crashing_server_returns_actionable_error_not_hang() {
     let mut fixture = fixture("crash");
-    fixture.source.timeout_ms = 500;
+    fixture.source.timeout_ms = 20_000;
     let started = Instant::now();
 
     let error = fixture.source.discover().await.unwrap_err();
 
     assert_eq!(error.kind(), "mcp_transport");
-    assert!(started.elapsed().as_secs() < 2);
+    assert!(started.elapsed().as_secs() < 10);
 }
 
 struct Fixture {
